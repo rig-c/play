@@ -88,6 +88,44 @@ export function createCameraHandoff(transitionSeconds: number) {
   };
 }
 
+/** @internal A scene rate integrated on the player's applied, unwrapped clock. */
+export function createSceneClock(time: number, transitionSeconds: number, inside: boolean) {
+  let phase = time;
+  let last = time;
+  let from = 1;
+  let to = inside ? 0 : 1;
+  let elapsed = 0;
+  const integral = (u: number) => u * u * u * (1 - u / 2);
+  const rate = () => {
+    const u = transitionSeconds === 0 ? 1 : Math.min(1, elapsed / transitionSeconds);
+    return from + (to - from) * u * u * (3 - 2 * u);
+  };
+  return {
+    get phase() { return phase; },
+    aim(hover: boolean) {
+      const target = hover ? 0 : 1;
+      if (target === to) return;
+      from = rate();
+      to = target;
+      elapsed = 0;
+    },
+    advance(time: number) {
+      const dt = time - last;
+      if (!(dt > 0)) return;
+      last = time;
+      const ramp = Math.min(dt, Math.max(0, transitionSeconds - elapsed));
+      if (ramp > 0) {
+        const a = elapsed / transitionSeconds;
+        elapsed += ramp;
+        const b = elapsed / transitionSeconds;
+        const advance = ramp * from + (to - from) * transitionSeconds * (integral(b) - integral(a));
+        phase += Math.min(ramp, Math.max(0, advance));
+      }
+      phase += (dt - ramp) * to;
+    },
+  };
+}
+
 export function planeOffsets(camera: Point, mode: CameraMode): Offsets {
   if (mode === 'fixed') return { background: ORIGIN, figure: ORIGIN, foreground: ORIGIN };
   return {

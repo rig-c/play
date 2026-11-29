@@ -1,13 +1,13 @@
 import { poseRawSetup, underNoSkin } from '@rig-c/core/core';
 import { CanvasRenderer, rememberComposedClip, type CanvasBackend, type CanvasViewport } from './CanvasRenderer.js';
-import { cameraLimits, createCameraHandoff, easeCamera, planeOffsets, planeShift, pointerTarget, type CameraMode } from './composed-camera.js';
+import { cameraLimits, createCameraHandoff, createSceneClock, easeCamera, planeOffsets, planeShift, pointerTarget, type CameraMode } from './composed-camera.js';
 import { loadModel, type ModelAssets, type ReadDocument } from './loadModel.js';
 import { RigPlayer, type BoneAdjust } from './player.js';
 import { frameOf, frameSource, type PosedClip, type PosedFrame, type PosedRegion, type PosedSlot } from './posedFrame.js';
 import {
-  bindSceneCameraReport, checkSceneCameraReportSize, decodeSceneCameraReport, projectSceneCamera,
+  bindSceneCameraReport, bindSceneHold, checkSceneCameraReportSize, decodeSceneCameraReport, projectSceneCamera,
   SCENE_CAMERA_REPORT_MAX_BYTES, sceneCameraDriftEvidence, sceneCameraModelDigest, sceneCameraTransform,
-  type BoundSceneCamera, type SceneCameraClock, type SceneCameraFrame, type SceneCameraRefusal,
+  type BoundSceneCamera, type SceneCameraClock, type SceneCameraFrame, type SceneCameraRefusal, type SceneHoldBinding,
 } from './scene-camera.js';
 import { discoverTurnDials, normalizedDial, type TurnDial } from './turnDials.js';
 
@@ -94,10 +94,17 @@ type TurnReadout = TurnValue & {
   readonly clamped: boolean;
 };
 
+export type SceneHandoff =
+  | { readonly behavior: 'hold'; readonly phase: number }
+  | { readonly behavior: 'additive'; readonly phase: null }
+  | { readonly behavior: 'refused'; readonly phase: null; readonly reason: string };
+
 export interface MountedTake<PlaneOffsets extends Offsets = Offsets> {
   readonly canvas: HTMLCanvasElement;
   readonly player: RigPlayer;
   readonly mode: CameraMode;
+  /** Active scene-clock behavior and, during hold mode, its unwrapped compiled seconds. */
+  readonly sceneHandoff: SceneHandoff;
   /** Displayed offsets in CSS pixels, with Y down. */
   readonly offsets: PlaneOffsets;
   readonly cameraExcursion: Point;
@@ -819,11 +826,50 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       ? discoverTurnDials((assets.document as ReadDocument).parsed, assets.animations) : [];
     const handoff = createCameraHandoff(transitionSeconds);
     let mode: CameraMode = initial;
+    let hover: number | undefined;
+    let scene: {
+      mode: CameraMode; animation: string | null; loop: boolean;
+      binding: SceneHoldBinding; clock: ReturnType<typeof createSceneClock> | null;
+    } = { mode: initial, animation: null, loop: false, binding: { behavior: 'additive' }, clock: null };
+    const dialBones = new Set(dials.map(dial => dial.bone));
+    const bindings = new Map<string, SceneHoldBinding>();
+    let replaying = false;
+    let composedTracks = false;
+    let skin: string | undefined;
+    let externalAdjust = false;
+
+    function configureScene(next: CameraMode, animation: string | null, loop: boolean, time: number, reset = false): boolean {
+      if (!reset && scene.mode === next && scene.animation === animation && scene.loop === loop) return false;
+      const wasHolding = scene.clock !== null;
+      let binding: SceneHoldBinding = { behavior: 'additive' };
+      if (next === 'parallax' && animation !== null) {
+        const key = JSON.stringify([animation, loop]);
+        binding = bindings.get(key) ?? bindSceneHold(report, (assets.document as ReadDocument).doc, animation,
+          bound?.sample(animation, { basis: 'compiled', seconds: 0 }) ?? null, loop, driftEvidence?.backdrop, dialBones);
+        bindings.set(key, binding);
+        if (composedTracks && binding.behavior === 'hold') {
+          binding = { behavior: 'refused', reason: 'scene hold requires a single unmixed animation track' };
+        } else if (skin !== undefined && binding.behavior === 'hold') {
+          binding = { behavior: 'refused', reason: `backdrop depends on unverified skin ${JSON.stringify(skin)}` };
+        } else if (externalAdjust && binding.behavior === 'hold') {
+          binding = { behavior: 'refused', reason: 'backdrop depends on an external player local adjustment' };
+        }
+      }
+      scene = { mode: next, animation, loop, binding,
+        clock: binding.behavior === 'hold' ? createSceneClock(time, transitionSeconds, hover !== undefined) : null };
+      return wasHolding || scene.clock !== null;
+    }
+
+    configureScene(initial, initialAnimation, loop, 0, true);
     let turnInput = { weight: 0, pointer: NEUTRAL };
     let posedTurnInput = turnInput;
     let turnValues: readonly TurnValue[] = [];
 
-    const adjustTurn: BoneAdjust = bones => {
+    const adjustTurn: BoneAdjust = (bones, ctx) => {
+      if (!replaying && scene.binding.behavior === 'hold' && scene.clock && ctx.animation === scene.animation && ctx.trackTime !== null) {
+        scene.clock.advance(ctx.trackTime);
+        scene.binding.apply(bones, scene.clock.phase);
+      }
       const { weight, pointer } = turnInput;
       turnValues = dials.map(dial => {
         const { axis, bone, channel, min, max } = dial;
@@ -848,11 +894,85 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       }
     }
 
+    function changedExternalAdjust(player: RigPlayer): boolean {
+      const current = player.adjust !== null && player.adjust !== adjustTurn;
+      if (current === externalAdjust) return false;
+      externalAdjust = current;
+      return true;
+    }
+
+    function syncAdjust(player: RigPlayer, changed: boolean): void {
+      const needsHook = dials.length > 0 || scene.clock !== null;
+      if (needsHook && player.adjust === null) player.adjust = adjustTurn;
+      else if (!needsHook && player.adjust === adjustTurn) player.adjust = null;
+      else if (changed || posedTurnInput !== turnInput) player.repose();
+    }
+
     Object.assign(surface.style, {
       position: 'relative', overflow: 'hidden', width: '100%', height: '100%', aspectRatio: `${stage.width} / ${stage.height}`,
     });
     root.appendChild(surface);
-    const poser = player = new RigPlayer(surface, assets, { mode: 'canvas', adjust: dials.length ? adjustTurn : null });
+    class ComposedPlayer extends RigPlayer {
+      private resetSceneAtEntry(): void {
+        changedExternalAdjust(this);
+        const entry = this.entry();
+        const changed = configureScene(mode, entry?.animation ?? null, entry?.loop ?? false, entry?.trackTime ?? 0, true);
+        syncAdjust(this, changed);
+      }
+
+      override play(name: string, options: Parameters<RigPlayer['play']>[1] = {}): void {
+        const { track = 0, mix = 0, alpha = 1, additive = false } = options;
+        replaying = true;
+        try { super.play(name, options); } finally { replaying = false; }
+        composedTracks ||= track !== 0 || mix !== 0 || alpha !== 1 || additive;
+        this.resetSceneAtEntry();
+      }
+
+      override seek(...args: Parameters<RigPlayer['seek']>): void {
+        replaying = true;
+        try { super.seek(...args); } finally { replaying = false; }
+        this.resetSceneAtEntry();
+      }
+
+      override pause(): void {
+        super.pause();
+        if (scene.clock) this.resetSceneAtEntry();
+      }
+
+      override get skin(): string | undefined { return super.skin; }
+
+      override set skin(name: string | undefined) {
+        if (name === super.skin) return;
+        replaying = true;
+        try { super.skin = name; } finally { replaying = false; }
+        skin = super.skin;
+        this.resetSceneAtEntry();
+      }
+
+      private composeWithoutScene(operation: () => void): void {
+        replaying = true;
+        try { operation(); } finally { replaying = false; }
+        composedTracks = true;
+        this.resetSceneAtEntry();
+      }
+
+      override queue(...args: Parameters<RigPlayer['queue']>): void {
+        this.composeWithoutScene(() => super.queue(...args));
+      }
+
+      override clear(...args: Parameters<RigPlayer['clear']>): void {
+        this.composeWithoutScene(() => super.clear(...args));
+      }
+
+      override queueClear(...args: Parameters<RigPlayer['queueClear']>): void {
+        this.composeWithoutScene(() => super.queueClear(...args));
+      }
+
+      override setAlpha(...args: Parameters<RigPlayer['setAlpha']>): void {
+        this.composeWithoutScene(() => super.setAlpha(...args));
+      }
+    }
+    const poser = player = new ComposedPlayer(surface, assets, { mode: 'canvas', adjust: dials.length || scene.clock ? adjustTurn : null });
     const renderer = poser.renderer as CanvasRenderer;
     const backend = options.backend ?? 'webgl';
     renderer.backend = backend;
@@ -870,7 +990,6 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     let offsets: Offsets = planeOffsets(NEUTRAL, 'fixed');
     let camera = NEUTRAL;
     let target = NEUTRAL;
-    let hover: number | undefined;
     let layout: Layout;
     let keyedAdmission: { animation: string; layout: Layout; mode: CameraMode } | undefined;
     let legacyLayoutPending = true;
@@ -1005,10 +1124,16 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       }
     }
 
-    function currentFrame(next: CameraMode, named: NamedPlanes | undefined, keyed: boolean) {
+    function syncPose(next: CameraMode): void {
       syncTurn(next);
+      const entry = poser.entry();
+      const changed = configureScene(next, entry?.animation ?? null, entry?.loop ?? false, entry?.trackTime ?? 0,
+        changedExternalAdjust(poser));
       // Paused, held or zero-time steps may retain the prior pose.
-      if (posedTurnInput !== turnInput) poser.repose();
+      syncAdjust(poser, changed);
+    }
+
+    function currentFrame(named: NamedPlanes | undefined, keyed: boolean) {
       const frame = poser.posedFrame(null);
       return { frame, backdrop: checkFrame(frame, planes, named?.backdrop, keyed) };
     }
@@ -1098,6 +1223,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
         if (next === 'parallax' && hover !== undefined) handoff.enter();
       }
       mode = next;
+      if (!namedInput && mode !== 'parallax') hover = undefined;
       if (!namedInput && switching && mode === 'fixed') camera = target = NEUTRAL;
       offsets = displayed;
       if (namedInput && mode === 'parallax') handoff.painted();
@@ -1106,11 +1232,12 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     }
 
     function select(next: CameraMode, switching: boolean, allowFallback: boolean): void {
+      syncPose(next);
       const entry = bound && poser.entry();
-      const view = entry?.animation ? cameraFor(entry.animation, entry.animationTime, entry.loop) : null;
+      const view = entry?.animation ? cameraFor(entry.animation, scene.clock?.phase ?? entry.animationTime, entry.loop) : null;
       drawingKeyed = view !== null;
       const named = view ? undefined : planesFor(entry?.animation ?? initialAnimation);
-      const { frame, backdrop } = currentFrame(next, named, drawingKeyed);
+      const { frame, backdrop } = currentFrame(named, drawingKeyed);
       try {
         drawMode(frame, backdrop, next, switching, view, named);
       } catch (error) {
@@ -1118,8 +1245,10 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
           || next === 'fixed' || (!named && !view && !allowFallback)) throw error;
         // Check the authored Fixed mode independently before presenting it.
         try {
-          const fixed = turnInput.weight === 0 ? { frame, backdrop } : currentFrame('fixed', named, drawingKeyed);
-          drawMode(fixed.frame, fixed.backdrop, 'fixed', true, view, named);
+          syncPose('fixed');
+          const fixed = currentFrame(named, drawingKeyed);
+          const fixedView = entry?.animation ? cameraFor(entry.animation, entry.animationTime, entry.loop) : null;
+          drawMode(fixed.frame, fixed.backdrop, 'fixed', true, fixedView, named);
         } catch (fixedError) {
           canvas.style.visibility = 'hidden';
           throw fixedError;
@@ -1188,13 +1317,14 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       if (autoStart) syncCamera(window.performance.now());
       hover = undefined;
       target = NEUTRAL;
+      scene.clock?.aim(false);
       if (mode === 'parallax') handoff.leave();
     }
 
     const boundaryEvent = (event: PointerEvent) => event.target === root || event.bubbles;
     const aim = (event: PointerEvent) => {
       if (!event.isPrimary || stopped) return;
-      if (namedInput) {
+      if (namedInput || scene.clock) {
         if (event.pointerType === 'touch' || (event.type === 'pointerenter' && !boundaryEvent(event))
           || (hover !== undefined && hover !== event.pointerId)) return;
         if (event.pointerType === 'pen' && event.buttons !== 0) {
@@ -1205,16 +1335,19 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       if (!Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return;
       const box = surface.getBoundingClientRect();
       if (!(box.width > 0 && box.height > 0)) return;
-      if (namedInput) {
-        if (autoStart) syncCamera(window.performance.now());
-        if (hover === undefined && mode === 'parallax') handoff.enter();
+      if (namedInput || scene.clock) {
+        if (namedInput && autoStart) syncCamera(window.performance.now());
+        if (hover === undefined && mode === 'parallax') {
+          if (namedInput) handoff.enter();
+          scene.clock?.aim(true);
+        }
         hover = event.pointerId;
       }
       target = pointerTarget(event.clientX, event.clientY, box);
     };
     const recenter = (event: PointerEvent) => {
       if (!event.isPrimary) return;
-      if (!namedInput) {
+      if (!namedInput && !scene.clock) {
         target = NEUTRAL;
         return;
       }
@@ -1224,15 +1357,19 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     const contact = (event: PointerEvent) => {
       if (event.pointerType === 'pen' && event.isPrimary && hover === event.pointerId) leave();
     };
+    const hoverEnter = (event: PointerEvent) => {
+      if (namedInput || scene.clock) aim(event);
+    };
+    const hoverLost = (event: PointerEvent) => {
+      if (namedInput || scene.clock) recenter(event);
+    };
     root.addEventListener('pointermove', aim, true);
     root.addEventListener('pointerleave', recenter, true);
     root.addEventListener('pointercancel', recenter, true);
-    if (namedInput) {
-      root.addEventListener('pointerenter', aim, true);
-      root.addEventListener('pointerdown', contact, true);
-      root.addEventListener('lostpointercapture', recenter, true);
-      window.addEventListener('blur', leave);
-    }
+    root.addEventListener('pointerenter', hoverEnter, true);
+    root.addEventListener('pointerdown', contact, true);
+    root.addEventListener('lostpointercapture', hoverLost, true);
+    window.addEventListener('blur', leave);
     const observer = new ResizeObserver(() => {
       try { render(); } catch (error) { if (!(error instanceof ComposedTakeError)) throw error; }
     });
@@ -1260,6 +1397,11 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     return {
       canvas, player: poser,
       get mode() { return mode; },
+      get sceneHandoff(): SceneHandoff {
+        if (scene.clock) return { behavior: 'hold', phase: scene.clock.phase };
+        if (scene.binding.behavior === 'refused') return { behavior: 'refused', phase: null, reason: scene.binding.reason };
+        return { behavior: 'additive', phase: null };
+      },
       get offsets() { return offsets; },
       get cameraExcursion() { return cameraExcursionFor(mode); },
       cameraExcursionFor,
@@ -1282,12 +1424,10 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
         root.removeEventListener('pointermove', aim, true);
         root.removeEventListener('pointerleave', recenter, true);
         root.removeEventListener('pointercancel', recenter, true);
-        if (namedInput) {
-          root.removeEventListener('pointerenter', aim, true);
-          root.removeEventListener('pointerdown', contact, true);
-          root.removeEventListener('lostpointercapture', recenter, true);
-          window.removeEventListener('blur', leave);
-        }
+        root.removeEventListener('pointerenter', hoverEnter, true);
+        root.removeEventListener('pointerdown', contact, true);
+        root.removeEventListener('lostpointercapture', hoverLost, true);
+        window.removeEventListener('blur', leave);
         poser.dispose();
         audit?.dispose();
         surface.remove();

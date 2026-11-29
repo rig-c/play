@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+* **composed take:** hold the keyed scene camera and declared numeric bone timelines during Parallax pointer control while character animation keeps playing ([#307](https://github.com/rig-c/play/issues/307)).
+
 ## 1.28.0
 
 ### Read before upgrading

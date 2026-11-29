@@ -1,0 +1,512 @@
+import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
+import { expect, test, type Page } from '@playwright/test';
+import { build } from 'vite';
+import type { SceneHoldWindow } from './scene-camera-harness.js';
+import { bindSceneCamera } from '../src/composed-take.js';
+
+type Probe = SceneHoldWindow['sceneHoldTest'];
+type Options = Parameters<Probe['trace']>[0];
+type Action = Parameters<Probe['trace']>[1][number];
+type Frame = Awaited<ReturnType<Probe['trace']>>[number];
+type Reference = Awaited<ReturnType<Probe['reference']>>[number];
+type Declaration = { view: boolean; timelines: string[] };
+type Sample = { frame: number; compiled_time: number; view: number[]; backdrop_quad: number[][] };
+type Report = {
+  spec: string;
+  scene_driven?: Record<string, Declaration>;
+  camera?: { model_sha256: string; tracks: Record<string, { compiled_duration: number; frames: Sample[] }> };
+};
+
+const origin = 'http://127.0.0.1:37143';
+const prefix = '/scene-hold';
+const fixtureRoot = 'tests/fixtures';
+const source = (name: string) => ({ modelUrl: `${prefix}/${name}/skeleton.model.json`, sceneReportUrl: `${prefix}/${name}/report.json` });
+const authored = source('owned');
+const eased = source('eased');
+const opts = { ...authored, animation: 'idle', loop: true, camera: 'parallax', pointerTurn: false,
+  maxDisplacement: { x: 8, y: 0 } } as const;
+const dt = 1 / 60;
+const transitionFrames = 12;
+const frames = (count: number, step = dt): Action[] => Array.from({ length: count }, () => ({ advance: step }));
+const enter = { pointerEvent: 'pointerenter' } as const;
+const leave = { pointerEvent: 'pointerleave' } as const;
+const maxDelta = (a: number[], b: number[]) => Math.max(...a.map((value, i) => Math.abs(value - b[i])));
+
+let bundled: Promise<string> | undefined;
+function compileHarness() {
+  return bundled ??= build({
+    configFile: false, logLevel: 'silent',
+    build: { write: false, minify: false, lib: { entry: resolve('tests/scene-camera-harness.ts'), formats: ['es'] } },
+  }).then(result => {
+    const output = Array.isArray(result) ? result[0] : result;
+    if (!('output' in output)) throw new Error('Expected the scene hold harness bundle');
+    const entry = output.output.find(item => item.type === 'chunk' && item.isEntry);
+    if (entry?.type !== 'chunk') throw new Error('Missing scene hold harness entry');
+    return entry.code;
+  });
+}
+
+test.use({ viewport: { width: 160, height: 160 }, deviceScaleFactor: 1, serviceWorkers: 'block' });
+test.beforeEach(async ({ page }) => {
+  const script = await compileHarness();
+  await page.route(`${origin}${prefix}/**`, route => {
+    const path = new URL(route.request().url()).pathname.slice(prefix.length + 1);
+    if (path === 'probe.html') return route.fulfill({ contentType: 'text/html', body:
+      '<!doctype html><meta charset="utf-8"><link rel="icon" href="data:,"><div id="stage" style="position:relative;width:128px;height:128px"></div><script type="module" src="./probe.js"></script>' });
+    if (path === 'probe.js') return route.fulfill({ contentType: 'application/javascript', body: script });
+    const asset = /^(owned|eased)\/(report\.json|skeleton\.model\.json|skeleton\.png)$/.exec(path);
+    if (!asset) return route.fulfill({ status: 404, body: path });
+    const fixture = asset[1] === 'owned' ? 'scene-hold' : 'scene-camera/eased';
+    return route.fulfill({ path: join(fixtureRoot, fixture, asset[2]) });
+  });
+  await page.goto(`${origin}${prefix}/probe.html`);
+  await page.waitForFunction(() => Boolean((window as SceneHoldWindow).sceneHoldTest));
+});
+
+const readReport = async (fixture = 'scene-hold'): Promise<Report> =>
+  JSON.parse(await readFile(join(fixtureRoot, fixture, 'report.json'), 'utf8'));
+
+async function plantReport(page: Page, name: string, report: Report) {
+  const sceneReportUrl = `${prefix}/plants/${name}.json`;
+  await page.route(`${origin}${sceneReportUrl}`, route => route.fulfill({ json: report }));
+  return { ...authored, sceneReportUrl };
+}
+
+function trace(page: Page, options: Options, actions: Action[]) {
+  return page.evaluate(args => (window as SceneHoldWindow).sceneHoldTest.trace(args.options, args.actions), { options, actions });
+}
+
+function reference(page: Page, rows: Frame[], source = authored) {
+  const clocks = rows.map(({ entry, handoff }) => {
+    if (entry.animation === null) throw new Error('Expected an active animation on track 0');
+    return { animation: entry.animation, loop: entry.loop, poseTime: entry.trackTime, sceneTime: handoff.phase ?? entry.animationTime };
+  });
+  return page.evaluate(args => (window as SceneHoldWindow).sceneHoldTest.reference(args.source, args.clocks), { source, clocks });
+}
+
+function close(actual: number[], expected: number[], label: string, tolerance = 0.001) {
+  expect(actual, label).toHaveLength(expected.length);
+  expect(maxDelta(actual, expected), label).toBeLessThanOrEqual(tolerance);
+}
+
+function phase(row: Frame) {
+  expect(row.handoff.behavior).toBe('hold');
+  if (row.handoff.phase === null || !Number.isFinite(row.handoff.phase)) throw new Error('Expected a finite scene phase');
+  return row.handoff.phase;
+}
+
+function refusalReason({ handoff }: Frame) {
+  if (handoff.behavior !== 'refused') throw new Error(`Expected a refusal, received ${handoff.behavior}`);
+  return handoff.reason;
+}
+
+function unshifted(row: Frame, name: string) {
+  const slot = row.draw.slots.find(slot => slot.name === name);
+  if (!slot) throw new Error(`Missing drawn slot ${name}`);
+  const shift = row.offsets[name.startsWith('actor:') ? 'figure' : name];
+  return slot.points.map((value, i) => value - (i % 2 === 0 ? shift.x : shift.y));
+}
+
+function checkPose(row: Frame, expected: Reference, label: string) {
+  expect(row.draw.slots.map(slot => slot.name), label).toEqual(expected.slots.map(slot => slot.name));
+  for (const slot of expected.slots) close(unshifted(row, slot.name), slot.points, `${label} drawn ${slot.name}`);
+  for (const [name, origin] of Object.entries(expected.bones)) close(row.bones[name], origin, `${label} world ${name}`);
+}
+
+const easedRate = (u: number) => u * u * (3 - 2 * u);
+function checkRates(rows: Frame[], rate: (u: number) => number, progress = transitionFrames) {
+  for (let i = 1; i < rows.length; i++) {
+    const previous = rows[i - 1], current = rows[i];
+    const actual = (phase(current) - phase(previous)) / (current.entry.trackTime - previous.entry.trackTime);
+    const a = rate((i - 1) / progress), b = rate(i / progress);
+    // The interval average lies between its two endpoint rates, including
+    // implementations that integrate the entire frame or sample one endpoint.
+    expect(actual, `transition step ${i} rate`).toBeGreaterThanOrEqual(Math.min(a, b) - 1e-8);
+    expect(actual, `transition step ${i} rate`).toBeLessThanOrEqual(Math.max(a, b) + 1e-8);
+  }
+}
+
+test('holds the drawn view and owned pose for 30 live frames and releases without catching up', async ({ page }) => {
+  const report = await readReport();
+  expect(report.spec).toBe('spine-parts-scene-report/2');
+  expect(report.scene_driven?.idle).toEqual({ view: true, timelines: [
+    'bone actor:placement.translate', 'bone backdrop.translate', 'bone foreground.translate',
+  ] });
+  const outsideCount = 4;
+  const holdCount = 30;
+  const run = await trace(page, opts, [
+    { seek: 1 / 12 }, ...frames(outsideCount - 1),
+    enter, ...frames(transitionFrames), ...frames(holdCount),
+    leave, ...frames(transitionFrames), ...frames(5),
+  ]);
+  const stock = await reference(page, run);
+  run.forEach((row, i) => {
+    expect(row).toMatchObject({ mode: 'parallax', refusal: null, draw: { width: 128, height: 128, backend: 'canvas2d' }, pixel: { opaque: 128 * 128 } });
+    checkPose(row, stock[i], `frame ${i}`);
+    if (i > 0 && i !== outsideCount && i !== outsideCount + 1 + transitionFrames + holdCount) {
+      expect(row.entry.trackTime - run[i - 1].entry.trackTime).toBeCloseTo(dt, 10);
+    }
+  });
+  for (const row of run.slice(0, outsideCount + 1)) {
+    expect(phase(row)).toBeCloseTo(row.entry.trackTime, 10);
+    expect(row.offsets.backdrop).toEqual({ x: 0, y: 0 });
+  }
+  const sample = report.camera!.tracks.idle.frames[1];
+  const [left, top, right, bottom] = sample.view;
+  close(unshifted(run[0], 'backdrop'), sample.backdrop_quad.flatMap(([x, y]) => [
+    128 * (x - left) / (right - left), 128 * (y - top) / (bottom - top),
+  ]), 'Parts-authored outside sample');
+  expect(maxDelta(unshifted(run[0], 'backdrop'), unshifted(run[outsideCount - 1], 'backdrop'))).toBeGreaterThan(0.5);
+
+  const holdStart = outsideCount + transitionFrames;
+  checkRates(run.slice(outsideCount, holdStart + 1), u => 1 - easedRate(u));
+  const held = run.slice(holdStart + 1, holdStart + 1 + holdCount);
+  const first = run[holdStart], last = held.at(-1)!;
+  const heldTime = phase(first);
+  expect(Math.abs(heldTime * 12 - Math.round(heldTime * 12))).toBeGreaterThan(0.05);
+  for (const [i, row] of held.entries()) {
+    expect(phase(row), `held frame ${i} phase`).toBeCloseTo(heldTime, 10);
+    for (const name of ['backdrop', 'foreground']) close(unshifted(row, name), unshifted(first, name), `held ${name} ${i}`);
+    close(row.bones['actor:placement'], first.bones['actor:placement'], `held parent ${i}`);
+    expect(maxDelta(row.bones['actor:body_ctl'], (i ? held[i - 1] : first).bones['actor:body_ctl'])).toBeGreaterThan(0.001);
+  }
+  expect(last.target).toEqual({ x: 4, y: 0 });
+  expect(last.offsets.backdrop.x).toBeGreaterThan(3.9);
+  expect(last.offsets.foreground.x).toBeLessThan(-2.1);
+  expect(maxDelta(unshifted(first, 'actor:torso'), unshifted(last, 'actor:torso'))).toBeGreaterThan(0.2);
+
+  const releaseStart = holdStart + 1 + holdCount;
+  const release = run.slice(releaseStart);
+  expect(phase(release[0])).toBeCloseTo(heldTime, 10);
+  checkRates(release.slice(0, transitionFrames + 1), easedRate);
+  // The reported clock is independently bounded above by the live delta, and
+  // the draw follows the authored track at that clock with additive shifts removed.
+  for (let i = 1; i < release.length; i++) {
+    const step = phase(release[i]) - phase(release[i - 1]);
+    expect(step).toBeGreaterThanOrEqual(0);
+    expect(step).toBeLessThanOrEqual(dt + 1e-10);
+    if (i > transitionFrames) expect(step).toBeCloseTo(dt, 10);
+  }
+  const resumed = release.at(-1)!;
+  expect(resumed.entry.trackTime - phase(resumed)).toBeGreaterThan(0.5);
+  expect(resumed.offsets.backdrop).toEqual({ x: 0, y: 0 });
+});
+
+test('ignores touch while automatic and weights the automatic sweep outside hover', async ({ page }) => {
+  const options = { ...opts, autoSweep: { periodSeconds: 2, maxDisplacement: { x: 2, y: 0 } } };
+  const run = await trace(page, options, [
+    { seek: 0.2 },
+    ...(['pointerenter', 'pointerdown', 'pointermove', 'pointercancel', 'pointerleave'] as const).map(pointerEvent => ({
+      pointerEvent, pointerType: 'touch' as const, advance: 0.1,
+    })),
+  ]);
+  const stock = await reference(page, run);
+  for (const [i, row] of run.entries()) {
+    expect(phase(row)).toBeCloseTo(row.entry.trackTime, 10);
+    expect(row.target).toEqual({ x: 0, y: 0 });
+    expect(row.offsets.backdrop.x).toBeCloseTo(2 * Math.sin(Math.PI * row.entry.trackTime), 8);
+    checkPose(row, stock[i], `automatic touch frame ${i}`);
+  }
+});
+
+test('quick re-entry starts at the current release rate and preserves the offset through the loop seam', async ({ page }) => {
+  const duration = (await readReport()).camera!.tracks.idle.compiled_duration;
+  const beforeRelease = transitionFrames + 3;
+  const reentry = beforeRelease + 3;
+  const start = duration - 0.29;
+  const run = await trace(page, opts, [
+    { seek: start }, enter, ...frames(transitionFrames + 1),
+    leave, ...frames(3), enter, ...frames(transitionFrames),
+    leave, ...frames(transitionFrames + 18),
+  ]);
+  const afterReentry = reentry + 1;
+  expect(phase(run[afterReentry])).toBeCloseTo(phase(run[reentry]), 10);
+  checkRates(run.slice(beforeRelease, reentry + 1), easedRate);
+  checkRates(run.slice(afterReentry, afterReentry + transitionFrames + 1), u => easedRate(3 / transitionFrames) * (1 - easedRate(u)));
+  const firstSceneWrap = run.findIndex(row => phase(row) >= duration);
+  const firstPlayerWrap = run.findIndex(row => row.entry.trackTime >= duration);
+  expect(firstPlayerWrap).toBeGreaterThan(0);
+  expect(firstSceneWrap).toBeGreaterThan(firstPlayerWrap);
+  expect(phase(run[firstSceneWrap]) - phase(run[firstSceneWrap - 1])).toBeGreaterThan(0);
+  expect(phase(run[firstSceneWrap]) - phase(run[firstSceneWrap - 1])).toBeLessThanOrEqual(dt + 1e-10);
+  expect(run[firstPlayerWrap].entry.animationTime).toBeLessThan(dt);
+  const stock = await reference(page, run);
+  run.forEach((row, i) => checkPose(row, stock[i], `loop frame ${i}`));
+  const before = stock[firstSceneWrap - 1].slots.find(slot => slot.name === 'backdrop')!.points;
+  const after = stock[firstSceneWrap].slots.find(slot => slot.name === 'backdrop')!.points;
+  expect(maxDelta(unshifted(run[firstSceneWrap], 'backdrop'), unshifted(run[firstSceneWrap - 1], 'backdrop')))
+    .toBeLessThanOrEqual(maxDelta(before, after) + 0.002);
+});
+
+test('freezes while paused and reanchors on seek, replay, take and mode changes', async ({ page }) => {
+  const idle = { animation: 'idle', loop: true };
+  const run = await trace(page, opts, [
+    { seek: 0.25 }, enter, ...frames(transitionFrames + 3), leave, ...frames(transitionFrames + 2),
+    { timeScale: 0.5, advance: 0.1 }, { pause: true, advance: 0.4 },
+    { pause: false, advance: 0.1 }, { timeScale: 1, seek: 0.72 },
+    enter, { advance: 0.3 }, leave, { advance: 0.3 }, { play: idle },
+    enter, { advance: 0.3 }, { camera: 'fixed' }, { camera: 'parallax' },
+    { play: { animation: 'shot', loop: false }, ...leave, advance: 0.2 }, { play: idle, advance: 0.1 },
+  ]);
+  const [scaled, paused, resumed, sought, , lagForReplay, , , replayed, , lagForMode, fixed, parallax, shot, changedBack] = run.slice(-15);
+  const beforeScale = run.at(-16)!;
+  expect(phase(scaled) - phase(beforeScale)).toBeCloseTo(0.05, 10);
+  expect(scaled.entry.trackTime - scaled.handoff.phase!).toBeGreaterThan(0.15);
+  expect(phase(paused)).toBe(paused.entry.trackTime);
+  expect(paused.entry.trackTime).toBe(scaled.entry.trackTime);
+  expect(paused.pixel).not.toEqual(scaled.pixel);
+  expect(phase(resumed) - phase(paused)).toBeCloseTo(0.05, 10);
+  expect(phase(sought)).toBeCloseTo(0.72, 10);
+  expect(lagForReplay.entry.trackTime - phase(lagForReplay)).toBeGreaterThan(0.1);
+  expect(phase(replayed)).toBe(0);
+  expect(lagForMode.entry.trackTime - phase(lagForMode)).toBeGreaterThan(0.1);
+  expect(fixed).toMatchObject({ mode: 'fixed', handoff: { behavior: 'additive', phase: null } });
+  expect(phase(parallax)).toBeCloseTo(parallax.entry.trackTime, 10);
+  expect(shot).toMatchObject({ entry: { animation: 'shot', loop: false }, handoff: { behavior: 'refused', phase: null } });
+  expect(refusalReason(shot)).toMatch(/loop/i);
+  expect(changedBack.entry.animation).toBe('idle');
+  expect(phase(changedBack)).toBeCloseTo(0.1, 10);
+  const reset = [paused, sought, replayed, fixed, parallax, shot, changedBack];
+  const stock = await reference(page, reset);
+  reset.forEach((row, i) => checkPose(row, stock[i], `reset frame ${i}`));
+});
+
+test('keeps the exact row-13 backdrop matched to the held view', async ({ page }) => {
+  const oldReport = await readReport('scene-camera/eased');
+  expect(oldReport.scene_driven).toBeUndefined();
+  const row = oldReport.camera!.tracks.idle.frames[13];
+  expect(row.compiled_time).toBe(13 / 12);
+  const { held, mixed } = await page.evaluate(args => (window as SceneHoldWindow).sceneHoldTest.row13Control(args.source, args.at),
+    { source: eased, at: row.compiled_time });
+  expect(held.outsideBacking).toBe(0);
+  expect(held.pixel.opaque).toBe(256 * 256);
+  expect(mixed.outsideBacking).toBeCloseTo(0.673, 2);
+  expect(mixed.pixel.opaque).toBeLessThan(held.pixel.opaque);
+});
+
+test('resolves a stepped camera key by its producer-mapped compiled boundary', async () => {
+  const original = await readReport('scene-camera/eased');
+  const { camera } = original;
+  expect(camera).toBeDefined();
+  const shot = camera!.tracks.shot;
+  const keyed = {
+    ...original,
+    camera: { ...camera, tracks: { shot: { ...shot, keys: [
+      { t: 0, pan: [0, 0], zoom: 1, curve: 'stepped' },
+      { t: 0.25, pan: [15, 0], zoom: 1 },
+      { t: 0.73, pan: [15, 0], zoom: 1 },
+    ] } } },
+  };
+  const binding = bindSceneCamera(keyed, {
+    sha256: camera!.model_sha256,
+    stage: { x: -64, y: 0, width: 128, height: 128 },
+    animations: [{ name: 'shot', duration: shot.compiled_duration }],
+  })!;
+  const boundary = 0.25 / 0.73 * shot.compiled_duration;
+  expect(boundary / shot.compiled_duration * 0.73).toBeLessThan(0.25);
+  const sample = (seconds: number) => binding.sample('shot', { basis: 'compiled', seconds });
+  expect(sample(boundary - Number.EPSILON)?.pan[0]).toBe(0);
+  expect(sample(boundary)).toMatchObject({ authoredSeconds: 0.25, pan: [15, 0] });
+  expect(sample(boundary + Number.EPSILON)?.pan[0]).toBe(15);
+});
+
+test('restores stock posing after leaving Parallax and refuses an external adjustment during hold', async ({ page }) => {
+  const [fixed, entered, refused, restored, replayed] = await trace(page, { ...opts, camera: 'fixed' }, [
+    { seek: 0.2 }, { camera: 'parallax' }, { externalAdjust: true, advance: 0.2 },
+    { externalAdjust: false }, { camera: 'fixed', play: { animation: 'idle', loop: true } },
+  ]);
+  expect(fixed.poser).toBe('runtime');
+  expect(entered.handoff.behavior).toBe('hold');
+  expect(refusalReason(refused)).toMatch(/external player local adjustment/);
+  close(refused.bones.backdrop, [0.4 / 1.07 * 6 + 1, -0.4 / 1.07 * 4], 'external local adjustment');
+  expect(restored.handoff.behavior).toBe('hold');
+  const [, , playedAfterFixed] = await trace(page, opts, [
+    { seek: 0.2 }, { camera: 'fixed' }, { play: { animation: 'idle', loop: true } },
+  ]);
+  expect(replayed.handoff.behavior).toBe('additive');
+  expect(playedAfterFixed.poser).toBe('runtime');
+});
+
+test('names unsupported, malformed and unresolved addresses and keeps drawing additively', async ({ page }) => {
+  const report = await readReport();
+  const { scene_driven: _owned, ...old } = report;
+  const legacy = await plantReport(page, 'no-ownership', old);
+  const actions = [{ seek: 0.2 }, enter, { advance: 0.23 }, { advance: 0.23 }];
+  const baseline = await trace(page, { ...opts, ...legacy }, actions);
+  expect(baseline.at(-1)!.offsets.backdrop.x).toBeGreaterThan(2);
+  expect(maxDelta(unshifted(baseline[0], 'backdrop'), unshifted(baseline.at(-1)!, 'backdrop'))).toBeGreaterThan(1);
+  const addresses = [
+    'bone backdrop.inherit', 'slot backdrop.rgb', 'ik arm', 'transform follow', 'path travel.position',
+    'physics sway.mix', 'slider actor:body_turn.mix', 'deform default/actor:torso/actor:torso',
+    'sequence default/actor:torso/actor:torso', 'drawOrder', 'bone back%2fdrop.translate',
+    'bone absent.translate', 'bone backdrop.rotate',
+  ];
+  for (const [i, address] of addresses.entries()) {
+    const changed = structuredClone(report);
+    changed.scene_driven!.idle.timelines.push(address);
+    changed.scene_driven!.idle.timelines.sort();
+    const plant = await plantReport(page, `address-${i}`, changed);
+    const actual = await trace(page, { ...opts, ...plant }, actions);
+    actual.forEach((row, index) => {
+      expect(row, address).toMatchObject({ mode: 'parallax', refusal: null, handoff: { behavior: 'refused', phase: null } });
+      expect(refusalReason(row), address).toContain(address);
+      expect(row.draw, address).toEqual(baseline[index].draw);
+      expect(row.pixel, address).toEqual(baseline[index].pixel);
+    });
+  }
+});
+
+test('refuses a live backdrop dependency and both directions of a view declaration mismatch', async ({ page }) => {
+  const report = await readReport();
+  const undeclared = structuredClone(report);
+  undeclared.scene_driven!.idle.timelines = undeclared.scene_driven!.idle.timelines.filter(address => address !== 'bone backdrop.translate');
+  const absentView = structuredClone(report);
+  absentView.scene_driven!.idle.view = false;
+  const missingKeys = structuredClone(report);
+  delete missingKeys.camera!.tracks.idle;
+  for (const [name, plant, reason, bakedPlates] of [
+    ['live-backdrop', undeclared, /backdrop.*live.*translate/i, false],
+    ['unowned-view', absentView, /view.*keyed camera/i, false],
+    ['missing-view', missingKeys, /view.*keyed camera/i, true],
+  ] as const) {
+    const source = await plantReport(page, name, plant);
+    const [row] = (await trace(page, { ...opts, ...source, bakedPlates, maxDisplacement: { x: 2, y: 0 } }, [
+      { seek: 0.2 }, enter, { advance: 0.3 }, { advance: 0.3 },
+    ])).slice(-1);
+    expect(row).toMatchObject({ mode: 'parallax', refusal: null, handoff: { behavior: 'refused', phase: null },
+      pixel: { opaque: 128 * 128 } });
+    expect(refusalReason(row)).toMatch(reason);
+    expect(row.offsets.backdrop.x).toBeGreaterThan(0.5);
+  }
+});
+
+test('retains Core precedence for scene-owned timelines on the same axis', async ({ page }) => {
+  const path = join(fixtureRoot, 'scene-hold', 'skeleton.model.json');
+  const model: { animations: { name: string; bones: { name: string; timelines: unknown[] }[] }[] } =
+    JSON.parse(await readFile(path, 'utf8'));
+  const parent = 'actor:placement';
+  model.animations.find(row => row.name === 'idle')!.bones.find(row => row.name === parent)!.timelines.push({
+    name: 'translatex', keys: [{ time: 0, value: 2 }, { time: 4, value: 6 }],
+  });
+  const body = JSON.stringify(model);
+  const modelUrl = `${prefix}/owned/overlap.model.json`;
+  await page.route(`${origin}${modelUrl}`, route => route.fulfill({ body, contentType: 'application/json' }));
+  const input = await readReport();
+  input.camera!.model_sha256 = createHash('sha256').update(body).digest('hex');
+  const shared = await plantReport(page, 'mixed-axis', input);
+  const [refused] = await trace(page, { ...opts, ...shared, modelUrl }, [{ seek: 0.2 }]);
+  expect(refusalReason(refused)).toContain('translatex');
+  input.scene_driven!.idle.timelines.push(`bone ${parent}.translatex`);
+  const owned = await plantReport(page, 'owned-axis', input);
+  const run = await trace(page, { ...opts, ...owned, modelUrl }, [
+    { seek: 0.2 }, enter, { advance: 0.2 }, { advance: 0.2 },
+  ]);
+  const stock = await reference(page, run, { ...owned, modelUrl });
+  run.forEach((row, i) => checkPose(row, stock[i], `overlapping scene axes ${i}`));
+  expect(phase(run.at(-1)!)).toBeCloseTo(0.3, 10);
+  close(run.at(-1)!.bones[parent], run.at(-2)!.bones[parent], 'held placement');
+});
+
+test('refuses Parallax at the same sampled margin with one backing pixel more excursion', async ({ page }) => {
+  const report = await readReport();
+  // This fixture has axis-aligned artwork apart from Core's near-zero cosine.
+  // Measure the tightest horizontal edge from the actual Parts rows. The
+  // centered take and camera report bytes are the same for both mounts.
+  const margins = report.camera!.tracks.idle.frames.map(({ frame, view: [left, , right], backdrop_quad: q }) => ({
+    frame, pixels: Math.min(left - Math.max(q[0][0], q[1][0]), Math.min(q[2][0], q[3][0]) - right) * 128 / (right - left),
+  }));
+  const limiting = margins.reduce((a, b) => a.pixels < b.pixels ? a : b);
+  expect(limiting.frame).toBe(14);
+  expect(limiting.pixels).toBeCloseTo(14.623, 2);
+  const inside = { x: limiting.pixels - 1.001, y: 0 };
+  const [admitted] = await trace(page, { ...opts, maxDisplacement: inside }, [{}]);
+  const [refused] = await trace(page, { ...opts, maxDisplacement: { x: inside.x + 1, y: 0 } }, [{}]);
+  expect(admitted).toMatchObject({ mode: 'parallax', refusal: null, handoff: { behavior: 'hold', phase: 0 } });
+  expect(refused).toMatchObject({ mode: 'fixed', refusal: 'COMPOSED_BACKDROP_COVERAGE', pixel: admitted.pixel });
+  expect(refused.refusalMessage).toContain(`sample ${limiting.frame}`);
+  expect(refused.refusalMessage).toContain('edge guard');
+});
+
+test('keeps /1 and /2 legacy behavior, Fixed and Pan against same-model controls', async ({ page }) => {
+  const report = await readReport();
+  const { scene_driven: _owned, camera: _camera, ...withoutCamera } = report;
+  const oldV1 = { ...withoutCamera, spec: 'spine-parts-scene-report/1' };
+  const old = await plantReport(page, 'legacy-v1', oldV1);
+  const poseOnly = await plantReport(page, 'pose-only-v1', {
+    ...oldV1, scene_driven: { idle: { view: false, timelines: report.scene_driven!.idle.timelines } },
+  });
+  const actions = [{ seek: 0.2 }, enter, { advance: 0.23 }, { advance: 0.23 }, leave, { advance: 0.3 }];
+  const legacyOptions = { ...opts, bakedPlates: true, maxDisplacement: { x: 2, y: 0 } };
+  const plain = await trace(page, { ...legacyOptions, sceneReportUrl: undefined }, actions);
+  const oldTrace = await trace(page, { ...legacyOptions, ...old }, actions);
+  expect(oldTrace).toEqual(plain);
+  const declined = await trace(page, { ...legacyOptions, ...poseOnly }, actions);
+  declined.forEach((row, i) => {
+    const { handoff, ...render } = row;
+    expect(handoff).toMatchObject({ behavior: 'refused', phase: null });
+    expect(refusalReason(row)).toMatch(/report \/1|view/i);
+    const { handoff: _additive, ...baseline } = plain[i];
+    expect(render).toEqual(baseline);
+  });
+
+  const oldV2 = await plantReport(page, 'legacy-v2', { ...withoutCamera, camera: report.camera });
+  const additive = await trace(page, { ...opts, ...oldV2 }, actions);
+  const stock = await reference(page, additive);
+  additive.forEach((row, i) => {
+    expect(row.handoff).toEqual({ behavior: 'additive', phase: null });
+    checkPose(row, stock[i], `legacy /2 frame ${i}`);
+  });
+  expect(additive[3].offsets.backdrop.x).toBeGreaterThan(2);
+  for (const camera of ['fixed', 'pan'] as const) {
+    const actual = await trace(page, { ...opts, camera }, actions);
+    const baseline = await trace(page, { ...opts, ...oldV2, camera }, actions);
+    expect(actual).toEqual(baseline);
+    expect(actual[3].mode).toBe(camera);
+    expect(Math.abs(actual[3].offsets.backdrop.x)).toBeGreaterThanOrEqual(camera === 'pan' ? 2 : 0);
+    if (camera === 'fixed') expect(actual[3].offsets.backdrop.x).toBe(0);
+  }
+});
+
+test('gives the pointer a bound dial while keeping its authored scene or life phase underneath', async ({ page }) => {
+  const path = join(fixtureRoot, 'scene-hold', 'skeleton.model.json');
+  const model: { animations: { name: string; bones: unknown[] }[] } = JSON.parse(await readFile(path, 'utf8'));
+  const dial = 'actor:body_yaw_dial';
+  model.animations.find(row => row.name === 'idle')!.bones.push({ name: dial, timelines: [{ name: 'rotate', keys: [
+    { time: 0, value: -6 }, { time: 2, value: 6 }, { time: 4, value: -6 },
+  ] }] });
+  const body = JSON.stringify(model);
+  const modelUrl = `${prefix}/owned/dial.model.json`;
+  await page.route(`${origin}${modelUrl}`, route => route.fulfill({ body, contentType: 'application/json' }));
+  const character = await readReport();
+  character.camera!.model_sha256 = createHash('sha256').update(body).digest('hex');
+  const scene = structuredClone(character);
+  scene.scene_driven!.idle.timelines = [...scene.scene_driven!.idle.timelines, `bone ${dial}.rotate`].sort();
+  const characterSource = await plantReport(page, 'character-dial', character);
+  const sceneSource = await plantReport(page, 'scene-dial', scene);
+  const actions = [{ seek: 0.4 }, enter, { advance: 0.2 }, { advance: 0.4 }, leave, { advance: 0.2 }];
+  const run = (options: Options) => trace(page, { ...options, modelUrl }, actions);
+  const sceneTrace = await run({ ...opts, ...sceneSource, pointerTurn: true });
+  const characterTrace = await run({ ...opts, ...characterSource, pointerTurn: true });
+  const noPointerTurn = await run({ ...opts, ...sceneSource });
+  const authoredRotation = (time: number) => -6 + 6 * time;
+  const dialUnderPointer = (row: Frame) => {
+    const value = row.turns.find(turn => turn.axis === 'body');
+    if (!value) throw new Error('Expected the fixture body-turn slider');
+    return value;
+  };
+  const held = 3, released = 5;
+  for (const [i, row] of sceneTrace.entries()) {
+    expect(dialUnderPointer(row).baked).toBeCloseTo(authoredRotation(phase(row)), 5);
+    expect(dialUnderPointer(characterTrace[i]).baked).toBeCloseTo(authoredRotation(characterTrace[i].entry.trackTime), 5);
+    expect(noPointerTurn[i].dialRotation).toBeCloseTo(authoredRotation(phase(noPointerTurn[i])), 5);
+  }
+  for (const run of [sceneTrace, characterTrace]) {
+    const { baked, value, pointer } = dialUnderPointer(run[held]);
+    expect(value).toBeCloseTo(pointer, 8);
+    expect(Math.abs(baked - value)).toBeGreaterThan(2);
+    expect(dialUnderPointer(run[released]).value).toBe(dialUnderPointer(run[released]).baked);
+  }
+  expect(maxDelta(unshifted(sceneTrace[held], 'actor:torso'), unshifted(noPointerTurn[held], 'actor:torso'))).toBeGreaterThan(0.1);
+});
