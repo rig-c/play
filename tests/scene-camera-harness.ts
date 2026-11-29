@@ -567,6 +567,7 @@ async function holdTrace({ bakedPlates, ...options }: HoldOptions, actions: Hold
       const { draw, image } = capture(player.renderer as CanvasRenderer, () => take.render(), output);
       readings.push({
         draw, bones: origins(player), entry: required(player.entry(0), 'track 0'), poser: player.poser,
+        sameRigPlayer: player.constructor === RigPlayer && Object.getPrototypeOf(player) === RigPlayer.prototype,
         handoff: { ...take.sceneHandoff }, mode: take.mode, offsets: take.offsets, target: take.cameraTarget,
         turns: take.turnReadouts, dialRotation: player.bone('actor:body_yaw_dial').rotationX,
         refusal: take.refusal?.code ?? null, refusalMessage: take.refusal?.message ?? null,

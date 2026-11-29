@@ -912,67 +912,71 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       position: 'relative', overflow: 'hidden', width: '100%', height: '100%', aspectRatio: `${stage.width} / ${stage.height}`,
     });
     root.appendChild(surface);
-    class ComposedPlayer extends RigPlayer {
-      private resetSceneAtEntry(): void {
-        changedExternalAdjust(this);
-        const entry = this.entry();
+    const poser = player = new RigPlayer(surface, assets, { mode: 'canvas', adjust: dials.length || scene.clock ? adjustTurn : null });
+    if (typeof report === 'object' && report !== null && Object.hasOwn(report, 'scene_driven')) {
+      // Wrap this take's operations while keeping its player on the public
+      // RigPlayer prototype shared by both installed package entries.
+      const base = RigPlayer.prototype;
+      function resetSceneAtEntry(): void {
+        changedExternalAdjust(poser);
+        const entry = poser.entry();
         const changed = configureScene(mode, entry?.animation ?? null, entry?.loop ?? false, entry?.trackTime ?? 0, true);
-        syncAdjust(this, changed);
+        syncAdjust(poser, changed);
       }
 
-      override play(name: string, options: Parameters<RigPlayer['play']>[1] = {}): void {
-        const { track = 0, mix = 0, alpha = 1, additive = false } = options;
-        replaying = true;
-        try { super.play(name, options); } finally { replaying = false; }
-        composedTracks ||= track !== 0 || mix !== 0 || alpha !== 1 || additive;
-        this.resetSceneAtEntry();
-      }
-
-      override seek(...args: Parameters<RigPlayer['seek']>): void {
-        replaying = true;
-        try { super.seek(...args); } finally { replaying = false; }
-        this.resetSceneAtEntry();
-      }
-
-      override pause(): void {
-        super.pause();
-        if (scene.clock) this.resetSceneAtEntry();
-      }
-
-      override get skin(): string | undefined { return super.skin; }
-
-      override set skin(name: string | undefined) {
-        if (name === super.skin) return;
-        replaying = true;
-        try { super.skin = name; } finally { replaying = false; }
-        skin = super.skin;
-        this.resetSceneAtEntry();
-      }
-
-      private composeWithoutScene(operation: () => void): void {
+      function replay(operation: () => void): void {
         replaying = true;
         try { operation(); } finally { replaying = false; }
+      }
+
+      function composeWithoutScene(operation: () => void): void {
+        replay(operation);
         composedTracks = true;
-        this.resetSceneAtEntry();
+        resetSceneAtEntry();
       }
 
-      override queue(...args: Parameters<RigPlayer['queue']>): void {
-        this.composeWithoutScene(() => super.queue(...args));
+      const methods: Pick<RigPlayer, 'play' | 'seek' | 'pause' | 'queue' | 'clear' | 'queueClear' | 'setAlpha'> = {
+        play(name, options = {}) {
+          const { track = 0, mix = 0, alpha = 1, additive = false } = options;
+          replay(() => base.play.call(poser, name, options));
+          composedTracks ||= track !== 0 || mix !== 0 || alpha !== 1 || additive;
+          resetSceneAtEntry();
+        },
+        seek(...args) {
+          replay(() => base.seek.call(poser, ...args));
+          resetSceneAtEntry();
+        },
+        pause() {
+          base.pause.call(poser);
+          if (scene.clock) resetSceneAtEntry();
+        },
+        queue(...args) {
+          composeWithoutScene(() => base.queue.call(poser, ...args));
+        },
+        clear(...args) {
+          composeWithoutScene(() => base.clear.call(poser, ...args));
+        },
+        queueClear(...args) {
+          composeWithoutScene(() => base.queueClear.call(poser, ...args));
+        },
+        setAlpha(...args) {
+          composeWithoutScene(() => base.setAlpha.call(poser, ...args));
+        },
+      };
+      for (const [name, value] of Object.entries(methods)) {
+        Object.defineProperty(poser, name, { value, configurable: true, writable: true });
       }
-
-      override clear(...args: Parameters<RigPlayer['clear']>): void {
-        this.composeWithoutScene(() => super.clear(...args));
-      }
-
-      override queueClear(...args: Parameters<RigPlayer['queueClear']>): void {
-        this.composeWithoutScene(() => super.queueClear(...args));
-      }
-
-      override setAlpha(...args: Parameters<RigPlayer['setAlpha']>): void {
-        this.composeWithoutScene(() => super.setAlpha(...args));
-      }
+      const skinProperty = Object.getOwnPropertyDescriptor(base, 'skin')!;
+      Object.defineProperty(poser, 'skin', {
+        ...skinProperty,
+        set(name: string | undefined) {
+          if (name === poser.skin) return;
+          replay(() => skinProperty.set!.call(poser, name));
+          skin = poser.skin;
+          resetSceneAtEntry();
+        },
+      });
     }
-    const poser = player = new ComposedPlayer(surface, assets, { mode: 'canvas', adjust: dials.length || scene.clock ? adjustTurn : null });
     const renderer = poser.renderer as CanvasRenderer;
     const backend = options.backend ?? 'webgl';
     renderer.backend = backend;

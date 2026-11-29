@@ -142,7 +142,8 @@ test('holds the drawn view and owned pose for 30 live frames and releases withou
   ]);
   const stock = await reference(page, run);
   run.forEach((row, i) => {
-    expect(row).toMatchObject({ mode: 'parallax', refusal: null, draw: { width: 128, height: 128, backend: 'canvas2d' }, pixel: { opaque: 128 * 128 } });
+    expect(row).toMatchObject({ mode: 'parallax', refusal: null, sameRigPlayer: true,
+      draw: { width: 128, height: 128, backend: 'canvas2d' }, pixel: { opaque: 128 * 128 } });
     checkPose(row, stock[i], `frame ${i}`);
     if (i > 0 && i !== outsideCount && i !== outsideCount + 1 + transitionFrames + holdCount) {
       expect(row.entry.trackTime - run[i - 1].entry.trackTime).toBeCloseTo(dt, 10);
