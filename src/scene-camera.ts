@@ -1,7 +1,4 @@
-import { CORE_DOCUMENT_SPEC, CoreInputError, loopedTime, poseRawAnimation, readModel, type CompiledDocument } from '@rig-c/core/core';
-// The exact bundled Core pin supplies the same local evaluator its live track
-// calls. This reads the numeric locals without opening or solving a second pose.
-import { posedBones } from '../node_modules/@rig-c/core/src/core/animation.js';
+import { CORE_DOCUMENT_SPEC, CoreInputError, openTrack, poseRawAnimation, readModel, underNoSkin, type CompiledDocument, type LiveTrack } from '@rig-c/core/core';
 import type { CanvasViewport } from './CanvasRenderer.js';
 import type { AdjustableBones, BoneLocals } from './player.js';
 
@@ -234,17 +231,36 @@ export function bindSceneHold(
     if (writesBackdrop) return reject(`backdrop ${JSON.stringify(backdrop)} depends on ${record.kind} constraint ${JSON.stringify(record.name)}`);
   }
 
-  const localDoc = { ...doc, bones: doc.bones.filter(bone => channels.has(bone.name)) };
-  const localTimelines = { ...source, bones: source.bones.flatMap(row => {
-    const properties = selected.get(row.name);
-    return properties === undefined ? [] : [{ ...row, timelines: row.timelines.filter(timeline => properties.has(timeline.kind)) }];
-  }) };
+  const owned = [...channels].map(([name, fields]) => ({ name, fields: [...fields], values: [] as number[] }));
+  const sampleDoc = underNoSkin(doc);
+  let sampler: LiveTrack | undefined;
+  const openSampler = () => openTrack(sampleDoc, name, {
+    loop: true,
+    reset: 'animation',
+    // Read authored values before the solve. The sampler has no physics history
+    // to advance and its raw poses and events are discarded.
+    clock: () => 0,
+    adjust(locals) {
+      for (const { name, fields, values } of owned) {
+        const local = locals.bone(name);
+        for (const [i, field] of fields.entries()) values[i] = local[field];
+      }
+    },
+  });
   return {
     behavior: 'hold',
     apply(bones, time) {
-      for (const pose of posedBones(localDoc, localTimelines, loopedTime(time, source.duration))) {
-        const live = bones.bone(pose.name);
-        for (const field of channels.get(pose.name)!) live[field] = pose[field]!;
+      if (owned.length === 0) return;
+      const previous = sampler?.trackTime ?? 0;
+      // Reopen after a seek, or if the sum would land on the wrong side of
+      // a stepped key. A single step from zero lands exactly on `time`.
+      if (sampler === undefined || time < previous || previous + (time - previous) !== time) {
+        sampler = openSampler();
+      }
+      if (time !== sampler.trackTime) sampler.step(time - sampler.trackTime);
+      for (const { name, fields, values } of owned) {
+        const live = bones.bone(name);
+        for (const [i, field] of fields.entries()) live[field] = values[i];
       }
     },
   };
