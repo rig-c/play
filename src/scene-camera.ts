@@ -1,5 +1,6 @@
-import { CORE_DOCUMENT_SPEC, CoreInputError, poseRawAnimation, readModel } from '@rig-c/core/core';
+import { CORE_DOCUMENT_SPEC, CoreInputError, openTrack, poseRawAnimation, readModel, underNoSkin, type CompiledDocument, type LiveTrack } from '@rig-c/core/core';
 import type { CanvasViewport } from './CanvasRenderer.js';
+import type { AdjustableBones, BoneLocals } from './player.js';
 
 export type SceneCameraClock =
   | { basis: 'authored' | 'compiled'; seconds: number; endpoint?: 'phase' }
@@ -40,7 +41,8 @@ type Track = {
   duration: number;
   compiledDuration: number;
   loop: boolean;
-  sample: (time: number) => Sample;
+  authoredTime: (compiledTime: number) => number;
+  sample: (time: number, compiledTime?: number, backdropSteps?: ReadonlySet<number>) => Sample;
 };
 
 const PAN_CURVE_LENGTH = 8;
@@ -113,6 +115,166 @@ function requireDigest(digest: unknown, refuse: Refuse): string {
 export function sceneCameraModelDigest(report: unknown, refuse: Refuse): string | null {
   const camera = readCameraHeader(report, refuse);
   return camera === null ? null : requireDigest(camera.digest, refuse);
+}
+
+const numericBoneChannels = {
+  translate: ['x', 'y'], translatex: ['x'], translatey: ['y'],
+  scale: ['scaleX', 'scaleY'], scalex: ['scaleX'], scaley: ['scaleY'],
+  shear: ['shearX', 'shearY'], shearx: ['shearX'], sheary: ['shearY'],
+  rotate: ['rotation'],
+} as const satisfies Record<string, readonly (keyof BoneLocals)[]>;
+
+const nameEscapes = { '%25': '%', '%20': ' ', '%2E': '.', '%2F': '/' } as const;
+const encodedBone = /^bone ((?:[^%. /]|%25|%20|%2E|%2F)+)\.([a-z]+)$/;
+
+/** @internal */
+export type SceneHoldBinding =
+  | { behavior: 'additive' }
+  | { behavior: 'refused'; reason: string }
+  | { behavior: 'hold'; backdropSteps: ReadonlySet<number>; apply: (bones: AdjustableBones, time: number) => void };
+
+/** @internal Resolve once per take against the exact digest-bound document. */
+export function bindSceneHold(
+  report: unknown, doc: CompiledDocument, name: string, view: SceneCameraFrame | null,
+  loop: boolean, backdrop: string | undefined, dialBones: ReadonlySet<string>,
+): SceneHoldBinding {
+  const reject = (reason: string): SceneHoldBinding => ({ behavior: 'refused', reason });
+  if (!isRecord(report) || !Object.hasOwn(report, 'scene_driven')) return { behavior: 'additive' };
+  const declaration = report.scene_driven;
+  if (!isRecord(declaration)) return reject('invalid scene_driven declaration');
+  if (!Object.hasOwn(declaration, name)) return { behavior: 'additive' };
+  const take = declaration[name];
+  if (!isRecord(take) || typeof take.view !== 'boolean' || !Array.isArray(take.timelines)) {
+    return reject(`invalid scene_driven entry for ${JSON.stringify(name)}`);
+  }
+  if (report.spec !== 'spine-parts-scene-report/2') return reject('scene report /1 has no digest-bound keyed camera');
+  if (take.view !== (view !== null)) return reject(`scene_driven.view disagrees with keyed camera for ${JSON.stringify(name)}`);
+  if (!take.view) return reject(`scene_driven.view is false for ${JSON.stringify(name)}`);
+  if (!loop) return reject(`non-looping take ${JSON.stringify(name)}`);
+  const animation = doc.animations.find(row => row.name === name);
+  if (animation === undefined) return reject(`unknown take ${JSON.stringify(name)}`);
+  const source = animation.timelines;
+  const selected = new Map<string, Set<string>>();
+  const channels = new Map<string, Set<keyof BoneLocals>>();
+  for (const address of take.timelines) {
+    const match = typeof address === 'string' ? encodedBone.exec(address) : null;
+    if (match === null || match[0] !== address || !Object.hasOwn(numericBoneChannels, match[2])) {
+      return reject(`unsupported or malformed timeline address ${JSON.stringify(address)}`);
+    }
+    const bone = match[1].replace(/%25|%20|%2E|%2F/g, escape => nameEscapes[escape as keyof typeof nameEscapes]);
+    const property = match[2] as keyof typeof numericBoneChannels;
+    const target = source.bones.find(row => row.name === bone);
+    if (!target?.timelines.some(timeline => timeline.kind === property) || selected.get(bone)?.has(property)) {
+      return reject(`unresolved or repeated timeline address ${JSON.stringify(address)}`);
+    }
+    const properties = selected.get(bone) ?? new Set<string>();
+    properties.add(property);
+    selected.set(bone, properties);
+    const fields = channels.get(bone) ?? new Set<keyof BoneLocals>();
+    for (const field of numericBoneChannels[property]) {
+      fields.add(field);
+    }
+    channels.set(bone, fields);
+  }
+
+  for (const target of source.bones) {
+    const fields = channels.get(target.name);
+    if (!fields) continue;
+    for (const { kind } of target.timelines) {
+      if (kind === 'inherit' || selected.get(target.name)?.has(kind)) continue;
+      if (numericBoneChannels[kind].some(field => fields.has(field))) {
+        return reject(`scene and life timelines share a local on bone ${JSON.stringify(target.name)}.${kind}`);
+      }
+    }
+  }
+
+  const slot = doc.slots.find(row => row.name === backdrop);
+  if (!slot) return reject(`unresolved backdrop slot ${JSON.stringify(backdrop)}`);
+  const skin = doc.skins.find(row => row.name === 'default');
+  const region = slot.setup === null ? undefined : skin?.attachments[slot.name]?.[slot.setup];
+  if (region?.kind !== 'region') return reject(`backdrop slot ${JSON.stringify(backdrop)} needs a stable setup region`);
+  const ancestry = new Set<string>();
+  const bonesByName = new Map(doc.bones.map(bone => [bone.name, bone]));
+  for (let bone = bonesByName.get(slot.bone); bone !== undefined;
+    bone = bone.parent === undefined ? undefined : bonesByName.get(bone.parent)) {
+    ancestry.add(bone.name);
+  }
+  for (const bone of ancestry) {
+    const live = source.bones.find(row => row.name === bone)?.timelines.find(timeline => !selected.get(bone)?.has(timeline.kind));
+    if (live) return reject(`backdrop ${JSON.stringify(backdrop)} depends on live bone ${JSON.stringify(bone)}.${live.kind}`);
+    if (dialBones.has(bone)) return reject(`backdrop ${JSON.stringify(backdrop)} depends on pointer dial bone ${JSON.stringify(bone)}`);
+  }
+  const slotKey = source.slots.find(row => row.name === backdrop)?.timelines[0];
+  if (slotKey) return reject(`backdrop slot ${JSON.stringify(backdrop)} has a live ${slotKey.kind} timeline`);
+  if (source.attachments.some(row => row.slot === backdrop)) {
+    return reject(`backdrop slot ${JSON.stringify(backdrop)} has a live attachment timeline`);
+  }
+  if (source.drawOrder.length) return reject('backdrop depends on live drawOrder');
+  const backdropIndex = doc.slots.indexOf(slot);
+  for (const [index, earlier] of doc.slots.slice(0, backdropIndex).entries()) {
+    for (const attachment of Object.values(skin?.attachments[earlier.name] ?? {})) {
+      const geometry = attachment.geometry;
+      if (geometry?.kind !== 'clipping') continue;
+      const end = doc.slots.findIndex(row => row.name === geometry.end);
+      if (end <= index || end >= backdropIndex) {
+        return reject(`backdrop ${JSON.stringify(backdrop)} depends on clipping slot ${JSON.stringify(earlier.name)}`);
+      }
+    }
+  }
+  for (const { record } of doc.constraints) {
+    if (record === undefined) continue;
+    const writesBackdrop = record.kind === 'slider'
+      ? record.timelines.bones.some(row => ancestry.has(row.name)) ||
+        record.timelines.slots.some(row => row.name === backdrop) ||
+        record.timelines.attachments.some(row => row.slot === backdrop) || record.timelines.drawOrder.length > 0
+      : record.kind === 'physics' ? ancestry.has(record.bone) : record.bones.some(bone => ancestry.has(bone));
+    if (writesBackdrop) return reject(`backdrop ${JSON.stringify(backdrop)} depends on ${record.kind} constraint ${JSON.stringify(record.name)}`);
+  }
+
+  // The public reader's key.time is the stored float32 phase Core applies.
+  const backdropSteps = new Set<number>();
+  for (const { name, timelines } of source.bones) {
+    if (!ancestry.has(name)) continue;
+    for (const { keys } of timelines) {
+      for (let i = 1; i < keys.length; i++) {
+        if (keys[i - 1].curve === 'stepped') backdropSteps.add(keys[i].time);
+      }
+    }
+  }
+  const owned = [...channels].map(([name, fields]) => ({ name, fields: [...fields], values: [] as number[] }));
+  const sampleDoc = underNoSkin(doc);
+  let sampler: LiveTrack | undefined;
+  const openSampler = () => openTrack(sampleDoc, name, {
+    loop: true,
+    reset: 'animation',
+    // Read authored values before the solve. The sampler has no physics history
+    // to advance and its raw poses and events are discarded.
+    clock: () => 0,
+    adjust(locals) {
+      for (const { name, fields, values } of owned) {
+        const local = locals.bone(name);
+        for (const [i, field] of fields.entries()) values[i] = local[field];
+      }
+    },
+  });
+  return {
+    behavior: 'hold',
+    backdropSteps,
+    apply(bones, time) {
+      if (owned.length === 0) return;
+      const previous = sampler?.trackTime ?? 0;
+      // Reopen after a seek, or if the sum would land on the wrong side of
+      // a stepped key. A single step from zero lands exactly on `time`.
+      if (sampler === undefined || time < previous || previous + (time - previous) !== time) {
+        sampler = openSampler();
+      }
+      if (time !== sampler.trackTime) sampler.step(time - sampler.trackTime);
+      for (const { name, fields, values } of owned) {
+        const live = bones.bone(name);
+        for (const [i, field] of fields.entries()) live[field] = values[i];
+      }
+    },
+  };
 }
 
 type ScreenShift = { x: number; y: number };
@@ -364,19 +526,32 @@ function readTrack(raw: unknown, compiled: number, stage: CanvasViewport, label:
   const easedSeam = loop && (easedStart || easedEnd);
   if (start && (easedSeam || easedStart)) cameraView(stage, start, label, refuse);
   if (end && (easedSeam || easedEnd)) cameraView(stage, end, label, refuse);
+  // Parts uses this direction to map authored coverage ticks into the model.
+  // Comparing there preserves the exact side of a step at a compiled boundary.
+  const compiledKeys = keys.map(key => key.t === duration ? compiled : key.t / duration * compiled);
+  const authoredKeys = new Map(compiledKeys.map((time, i) => [time, keys[i].t]));
   return {
     duration, compiledDuration: compiled, loop,
-    sample(time) {
+    authoredTime(time) {
+      return authoredKeys.get(time) ?? time / compiled * duration;
+    },
+    sample(time, compiledTime, backdropSteps) {
       // A mixed loop uses the same precision at both sides of its seam.
       if (time === 0 && (easedSeam || easedStart) && start) return start;
       if (time === duration && (easedSeam || easedEnd) && end) return end;
+      const sharedStep = (i: number) => i > 0 && i < keys.length - 1 && keys[i - 1].curve === 'stepped'
+        && backdropSteps?.has(Math.fround(compiledKeys[i]));
       let low = 0, high = keys.length - 1;
       while (low < high) {
         const mid = Math.ceil((low + high) / 2);
-        if (keys[mid].t <= time) low = mid;
+        const boundary = compiledTime === undefined ? keys[mid].t
+          : sharedStep(mid) ? Math.fround(compiledKeys[mid]) : compiledKeys[mid];
+        if (boundary <= (compiledTime ?? time)) low = mid;
         else high = mid - 1;
       }
       const from = keys[low], to = keys[low + 1];
+      if (compiledTime !== undefined && sharedStep(low)) time = Math.max(from.t, time);
+      if (from.curve === 'stepped' && core && compiledTime !== undefined) return core(from.t);
       if (from.curve !== undefined && core) return core(time);
       if (time === from.t || to === undefined) return from;
       const phase = (time - from.t) / (to.t - from.t);
@@ -399,7 +574,7 @@ function cameraTimes(track: Track, clock: SceneCameraClock, refuse: Refuse): { a
   const limit = authored ? duration : compiledDuration;
   const otherLimit = authored ? compiledDuration : duration;
   const time = limit === 0 || clock.seconds === 0 ? 0 : loop ? clock.seconds % limit : Math.min(clock.seconds, limit);
-  const otherTime = time === limit ? otherLimit : time / limit * otherLimit;
+  const otherTime = time === limit ? otherLimit : authored ? time / limit * otherLimit : track.authoredTime(time);
   return authored ? { authoredSeconds: time, compiledSeconds: otherTime } : { authoredSeconds: otherTime, compiledSeconds: time };
 }
 
@@ -408,7 +583,7 @@ export function bindSceneCameraReport(
   report: unknown,
   model: { sha256: string; stage: CanvasViewport | null; animations: readonly { name: string; duration: number }[] },
   refuse: Refuse,
-): BoundSceneCamera | null {
+): { sample(animation: string, clock: SceneCameraClock, backdropSteps?: ReadonlySet<number>): SceneCameraFrame | null } | null {
   const document = isReportBytes(report) ? decodeSceneCameraReport(report, refuse) : report;
   const camera = readCameraHeader(document, refuse);
   if (camera === null) return null;
@@ -440,12 +615,13 @@ export function bindSceneCameraReport(
   }
   const output = Object.freeze({ width: stage.width, height: stage.height });
   return Object.freeze({
-    sample(animation: string, clock: SceneCameraClock): SceneCameraFrame | null {
+    sample(animation: string, clock: SceneCameraClock, backdropSteps?: ReadonlySet<number>): SceneCameraFrame | null {
       if (!durations.has(animation)) refuse('SCENE_CAMERA_CLIP_MISMATCH', `unknown model animation ${JSON.stringify(animation)}`);
       const track = bound.get(animation);
       if (!track) return null;
       const times = cameraTimes(track, clock, refuse);
-      const { pan, zoom } = track.sample(times.authoredSeconds);
+      const compiledPhase = 'basis' in clock && clock.basis === 'compiled' ? times.compiledSeconds : undefined;
+      const { pan, zoom } = track.sample(times.authoredSeconds, compiledPhase, backdropSteps);
       const viewWorld = cameraView(stage, { pan, zoom }, `scene camera track ${JSON.stringify(animation)} at ${times.authoredSeconds} s`, refuse);
       return Object.freeze({
         animation, ...times, pan: Object.freeze([pan[0], pan[1]] as const), zoom,

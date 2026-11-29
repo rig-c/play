@@ -545,6 +545,40 @@ a skeletal clip shared by planes with different shifts uses a polygon moved
 with each distinct shift. Omitting the report, supplying report /1, or
 selecting an unkeyed /2 take uses the existing fixed-stage path.
 
+On a looping, digest-bound keyed take in Parallax, a Parts `scene_driven`
+declaration can give the view and the listed numeric bone timelines their
+own phase. The pointer eases their playback rate to zero over
+`transitionMs`, holds the continuous phase reached at the end of that
+transition, then eases back to full rate from that phase on leave. Life
+timelines, events and physics keep their existing clocks. Pointer turn
+continues to blend each bound axis toward the pointer. A scene-keyed dial
+blends back toward its scene sample, and a character-keyed dial toward its
+live sample. Set `pointerTurn: false` to keep each dial on its authored phase.
+Touch leaves the scene clock automatic.
+
+| Operation | Scene phase |
+| --- | --- |
+| `player.pause()` and `player.resume()` | The scene phase and player track time freeze in place and resume with the same offset. |
+| `player.seek()`, replay, or a take change | Both phases start from the resulting player track time. With the pointer inside, the scene holds immediately at that phase. |
+| Camera mode change | The scene phase starts from the current player track time when returning to Parallax. With the pointer inside, it holds immediately. Fixed and Pan follow the live pose and view. |
+
+`sceneHandoff` on the mount reports `behavior: 'hold'` with the unwrapped
+compiled `phase`, or `'additive'` with a null phase. With a declaration
+outside this mode's scope it reports `'refused'`, a null phase, and a
+`reason` naming the address or backdrop dependency when applicable. Refusals
+retain the existing camera behavior. The hold accepts numeric bone properties
+only, and the backdrop must depend on the scene phase alone. One-shots,
+pose-only declarations and report /1 do not enable this mode. Reports and
+takes without the declaration keep their existing behavior. Attachment-set
+operations that change the backdrop slot are outside the scene hold's
+coverage contract.
+
+The hold uses the same sampled-row geometric guard as automatic playback.
+A held phase can dwell between two rows where the margin is smaller. On the
+public eased fixture at 1.1333 seconds, the margin after the admitted excursion
+is 0.441 backing pixels against the one-pixel guard. The view still lies
+inside the backdrop at that phase.
+
 To drive rendering directly, import `bindSceneCamera`,
 `sceneCameraProjection` and `renderSceneCameraFrame` from
 `@rig-c/play/composed-take`. Pass `bindSceneCamera(report, model)` the stage,

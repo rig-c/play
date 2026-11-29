@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { dirname, resolve, sep } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { parseConfigFileTextToJson } from 'typescript';
+import { parseConfigFileTextToJson, preProcessFile } from 'typescript';
 import { build as viteBuild, defaultClientConditions } from 'vite';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -141,6 +141,41 @@ function specifiers(code: string): string[] {
     /(?:\bimport\b|\bexport\b)[^;'"]*?\bfrom\s*['"]([^'"]+)['"]|\bimport\s*['"]([^'"]+)['"]/g;
   return [...code.matchAll(pattern)].map((match) => (match[1] ?? match[2]) as string);
 }
+
+const corePackage = '@rig-c/core';
+const coreExports = JSON.parse(readFileSync(resolve(repoRoot, 'node_modules', corePackage, 'package.json'), 'utf8')).exports as Record<string, unknown>;
+
+function privateImports(source: string): string[] {
+  return preProcessFile(source, true, true).importedFiles.map(({ fileName }) => fileName).filter(specifier => {
+    if (specifier.split(/[\\/]/).includes('node_modules')) return true;
+    if (specifier === corePackage) return !Object.hasOwn(coreExports, '.');
+    return specifier.startsWith(corePackage + '/') && !Object.hasOwn(coreExports, '.' + specifier.slice(corePackage.length));
+  });
+}
+
+test('library source imports dependencies through public package exports', () => {
+  const sourceRoot = resolve(repoRoot, 'src');
+  const violations = readdirSync(sourceRoot, { recursive: true, withFileTypes: true })
+    .filter(entry => entry.isFile() && /\.[cm]?[jt]sx?$/.test(entry.name))
+    .flatMap(entry => {
+      const path = resolve(entry.parentPath, entry.name);
+      return privateImports(readFileSync(path, 'utf8')).map(specifier => `${path}: ${specifier}`);
+    });
+  assert.deepEqual(violations, []);
+});
+
+test('import policy catches the private Core path, undeclared subpaths and direct paths to other packages', () => {
+  const deep = '../node_modules/@rig-c/core/src/core/animation.js';
+  const undeclared = '@rig-c/core/src/core/animation.js';
+  const other = '../node_modules/example/index.js';
+  assert.deepEqual(privateImports(`
+    import { posedBones } from '${deep}';
+    const helper = import(\`${undeclared}\`);
+    export * from '${other}';
+    import type { LiveTrack } from '@rig-c/core/core';
+    import { compileRuntime } from '@rig-c/core/runtime';
+  `), [deep, undeclared, other]);
+});
 
 after(() => {
   if (sandbox) rmSync(sandbox, { recursive: true, force: true });
