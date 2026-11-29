@@ -558,9 +558,9 @@ Touch leaves the scene clock automatic.
 
 | Operation | Scene phase |
 | --- | --- |
-| `player.pause()` and `player.resume()` | Pause aligns both phases to the player track time and freezes them there. Resume starts from that phase. |
-| `player.seek()`, replay, or a take change | Both phases start from the resulting player track time. |
-| Camera mode change | The scene phase starts from the current player track time when returning to Parallax. Fixed and Pan follow the live pose and view. |
+| `player.pause()` and `player.resume()` | The scene phase and player track time freeze in place and resume with the same offset. |
+| `player.seek()`, replay, or a take change | Both phases start from the resulting player track time. With the pointer inside, the scene holds immediately at that phase. |
+| Camera mode change | The scene phase starts from the current player track time when returning to Parallax. With the pointer inside, it holds immediately. Fixed and Pan follow the live pose and view. |
 
 `sceneHandoff` on the mount reports `behavior: 'hold'` with the unwrapped
 compiled `phase`, or `'additive'` with a null phase. With a declaration
@@ -569,7 +569,9 @@ outside this mode's scope it reports `'refused'`, a null phase, and a
 retain the existing camera behavior. The hold accepts numeric bone properties
 only, and the backdrop must depend on the scene phase alone. One-shots,
 pose-only declarations and report /1 do not enable this mode. Reports and
-takes without the declaration keep their existing behavior.
+takes without the declaration keep their existing behavior. Attachment-set
+operations that change the backdrop slot are outside the scene hold's
+coverage contract.
 
 The hold uses the same sampled-row geometric guard as automatic playback.
 A held phase can dwell between two rows where the margin is smaller. On the

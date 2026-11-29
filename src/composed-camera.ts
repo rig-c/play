@@ -92,9 +92,9 @@ export function createCameraHandoff(transitionSeconds: number) {
 export function createSceneClock(time: number, transitionSeconds: number, inside: boolean) {
   let phase = time;
   let last = time;
-  let from = 1;
-  let to = inside ? 0 : 1;
-  let elapsed = 0;
+  let from = inside ? 0 : 1;
+  let to = from;
+  let elapsed = transitionSeconds;
   const integral = (u: number) => u * u * u * (1 - u / 2);
   const rate = () => {
     const u = transitionSeconds === 0 ? 1 : Math.min(1, elapsed / transitionSeconds);

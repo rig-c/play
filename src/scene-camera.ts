@@ -42,7 +42,7 @@ type Track = {
   compiledDuration: number;
   loop: boolean;
   authoredTime: (compiledTime: number) => number;
-  sample: (time: number, compiledTime?: number) => Sample;
+  sample: (time: number, compiledTime?: number, backdropSteps?: ReadonlySet<number>) => Sample;
 };
 
 const PAN_CURVE_LENGTH = 8;
@@ -131,7 +131,7 @@ const encodedBone = /^bone ((?:[^%. /]|%25|%20|%2E|%2F)+)\.([a-z]+)$/;
 export type SceneHoldBinding =
   | { behavior: 'additive' }
   | { behavior: 'refused'; reason: string }
-  | { behavior: 'hold'; apply: (bones: AdjustableBones, time: number) => void };
+  | { behavior: 'hold'; backdropSteps: ReadonlySet<number>; apply: (bones: AdjustableBones, time: number) => void };
 
 /** @internal Resolve once per take against the exact digest-bound document. */
 export function bindSceneHold(
@@ -231,6 +231,16 @@ export function bindSceneHold(
     if (writesBackdrop) return reject(`backdrop ${JSON.stringify(backdrop)} depends on ${record.kind} constraint ${JSON.stringify(record.name)}`);
   }
 
+  // The public reader's key.time is the stored float32 phase Core applies.
+  const backdropSteps = new Set<number>();
+  for (const { name, timelines } of source.bones) {
+    if (!ancestry.has(name)) continue;
+    for (const { keys } of timelines) {
+      for (let i = 1; i < keys.length; i++) {
+        if (keys[i - 1].curve === 'stepped') backdropSteps.add(keys[i].time);
+      }
+    }
+  }
   const owned = [...channels].map(([name, fields]) => ({ name, fields: [...fields], values: [] as number[] }));
   const sampleDoc = underNoSkin(doc);
   let sampler: LiveTrack | undefined;
@@ -249,6 +259,7 @@ export function bindSceneHold(
   });
   return {
     behavior: 'hold',
+    backdropSteps,
     apply(bones, time) {
       if (owned.length === 0) return;
       const previous = sampler?.trackTime ?? 0;
@@ -524,17 +535,22 @@ function readTrack(raw: unknown, compiled: number, stage: CanvasViewport, label:
     authoredTime(time) {
       return authoredKeys.get(time) ?? time / compiled * duration;
     },
-    sample(time, compiledTime) {
+    sample(time, compiledTime, backdropSteps) {
       // A mixed loop uses the same precision at both sides of its seam.
       if (time === 0 && (easedSeam || easedStart) && start) return start;
       if (time === duration && (easedSeam || easedEnd) && end) return end;
+      const sharedStep = (i: number) => i > 0 && i < keys.length - 1 && keys[i - 1].curve === 'stepped'
+        && backdropSteps?.has(Math.fround(compiledKeys[i]));
       let low = 0, high = keys.length - 1;
       while (low < high) {
         const mid = Math.ceil((low + high) / 2);
-        if (compiledTime === undefined ? keys[mid].t <= time : compiledKeys[mid] <= compiledTime) low = mid;
+        const boundary = compiledTime === undefined ? keys[mid].t
+          : sharedStep(mid) ? Math.fround(compiledKeys[mid]) : compiledKeys[mid];
+        if (boundary <= (compiledTime ?? time)) low = mid;
         else high = mid - 1;
       }
       const from = keys[low], to = keys[low + 1];
+      if (compiledTime !== undefined && sharedStep(low)) time = Math.max(from.t, time);
       if (from.curve === 'stepped' && core && compiledTime !== undefined) return core(from.t);
       if (from.curve !== undefined && core) return core(time);
       if (time === from.t || to === undefined) return from;
@@ -567,7 +583,7 @@ export function bindSceneCameraReport(
   report: unknown,
   model: { sha256: string; stage: CanvasViewport | null; animations: readonly { name: string; duration: number }[] },
   refuse: Refuse,
-): BoundSceneCamera | null {
+): { sample(animation: string, clock: SceneCameraClock, backdropSteps?: ReadonlySet<number>): SceneCameraFrame | null } | null {
   const document = isReportBytes(report) ? decodeSceneCameraReport(report, refuse) : report;
   const camera = readCameraHeader(document, refuse);
   if (camera === null) return null;
@@ -599,13 +615,13 @@ export function bindSceneCameraReport(
   }
   const output = Object.freeze({ width: stage.width, height: stage.height });
   return Object.freeze({
-    sample(animation: string, clock: SceneCameraClock): SceneCameraFrame | null {
+    sample(animation: string, clock: SceneCameraClock, backdropSteps?: ReadonlySet<number>): SceneCameraFrame | null {
       if (!durations.has(animation)) refuse('SCENE_CAMERA_CLIP_MISMATCH', `unknown model animation ${JSON.stringify(animation)}`);
       const track = bound.get(animation);
       if (!track) return null;
       const times = cameraTimes(track, clock, refuse);
       const compiledPhase = 'basis' in clock && clock.basis === 'compiled' ? times.compiledSeconds : undefined;
-      const { pan, zoom } = track.sample(times.authoredSeconds, compiledPhase);
+      const { pan, zoom } = track.sample(times.authoredSeconds, compiledPhase, backdropSteps);
       const viewWorld = cameraView(stage, { pan, zoom }, `scene camera track ${JSON.stringify(animation)} at ${times.authoredSeconds} s`, refuse);
       return Object.freeze({
         animation, ...times, pan: Object.freeze([pan[0], pan[1]] as const), zoom,

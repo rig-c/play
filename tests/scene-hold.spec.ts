@@ -254,9 +254,9 @@ test('freezes while paused and reanchors on seek, replay, take and mode changes'
   const beforeScale = run.at(-16)!;
   expect(phase(scaled) - phase(beforeScale)).toBeCloseTo(0.05, 10);
   expect(scaled.entry.trackTime - scaled.handoff.phase!).toBeGreaterThan(0.15);
-  expect(phase(paused)).toBe(paused.entry.trackTime);
+  expect(phase(paused)).toBe(phase(scaled));
   expect(paused.entry.trackTime).toBe(scaled.entry.trackTime);
-  expect(paused.pixel).not.toEqual(scaled.pixel);
+  expect(paused.pixel).toEqual(scaled.pixel);
   expect(phase(resumed) - phase(paused)).toBeCloseTo(0.05, 10);
   expect(phase(sought)).toBeCloseTo(0.72, 10);
   expect(lagForReplay.entry.trackTime - phase(lagForReplay)).toBeGreaterThan(0.1);
@@ -273,12 +273,80 @@ test('freezes while paused and reanchors on seek, replay, take and mode changes'
   reset.forEach((row, i) => checkPose(row, stock[i], `reset frame ${i}`));
 });
 
-test('keeps the exact row-13 backdrop matched to the held view', async ({ page }) => {
+test('clears hover on leave during a refused take with legacy slots', async ({ page }) => {
+  const [, inside, refused, left, idle] = await trace(page, { ...opts, legacySlots: true }, [
+    { seek: 0.2 }, enter, { play: { animation: 'shot', loop: false } }, leave,
+    { play: { animation: 'idle', loop: true }, advance: 0.4 },
+  ]);
+  expect(inside.handoff.behavior).toBe('hold');
+  expect(refused.handoff.behavior).toBe('refused');
+  expect(left.handoff.behavior).toBe('refused');
+  expect(phase(idle)).toBeCloseTo(idle.entry.trackTime, 10);
+});
+
+test('keeps a caller-cleared adjustment disabled without a scene declaration', async ({ page }) => {
+  const report = await readReport();
+  const { scene_driven: _owned, ...legacy } = report;
+  const source = await plantReport(page, 'legacy-caller-adjust', legacy);
+  const [initial, cleared, replayed] = await trace(page, { ...opts, ...source, pointerTurn: true }, [
+    {}, { externalAdjust: false, ...enter, advance: 0.4 },
+    { play: { animation: 'idle', loop: true }, advance: 0.1 },
+  ]);
+  expect(initial.hasAdjust).toBe(true);
+  expect(cleared.hasAdjust).toBe(false);
+  expect(replayed.hasAdjust).toBe(false);
+  expect(replayed.poser).toBe('runtime');
+});
+
+test('holds immediately after a seek or replay while the pointer is inside', async ({ page }) => {
+  const [, , sought, soughtAfter, replayed, replayedAfter] = await trace(page, opts, [
+    { advance: 0.2 }, enter, { seek: 0.7 }, { advance: 0.3 },
+    { play: { animation: 'idle', loop: true } }, { advance: 0.3 },
+  ]);
+  expect(phase(sought)).toBeCloseTo(0.7, 10);
+  expect(phase(soughtAfter)).toBe(phase(sought));
+  expect(phase(replayed)).toBe(0);
+  expect(phase(replayedAfter)).toBe(0);
+});
+
+test('moves the view and backdrop together across a shared float32 step', async ({ page }) => {
+  const report = await readReport();
+  const model = JSON.parse(await readFile(join(fixtureRoot, 'scene-hold', 'skeleton.model.json'), 'utf8'));
+  const idle = model.animations.find((row: { name: string }) => row.name === 'idle');
+  const backdrop = idle.bones.find((row: { name: string }) => row.name === 'backdrop');
+  const t = 0.32;
+  backdrop.timelines[0].keys = [
+    { time: 0, x: 0, y: 0, curve: 'stepped' }, { time: t, x: 3, y: 0, curve: 'stepped' }, { time: 4, x: 0, y: 0 },
+  ];
+  const body = JSON.stringify(model);
+  const modelUrl = `${prefix}/owned/shared-step.model.json`;
+  await page.route(`${origin}${modelUrl}`, route => route.fulfill({ body, contentType: 'application/json' }));
+  const camera = report.camera!;
+  const keyed = { ...report, camera: { ...camera, model_sha256: createHash('sha256').update(body).digest('hex'),
+    tracks: { ...camera.tracks, idle: { ...camera.tracks.idle, keys: [
+      { t: 0, pan: [0, 0], zoom: 1, curve: 'stepped' }, { t, pan: [5, 0], zoom: 1, curve: 'stepped' },
+      { t: 4, pan: [0, 0], zoom: 1 },
+    ] } } } };
+  const source = await plantReport(page, 'shared-step', keyed);
+  const stored = Math.fround(t);
+  const gap = (t + stored) / 2;
+  expect(stored).toBeLessThan(gap);
+  expect(gap).toBeLessThan(t);
+  const [before, between, after] = await trace(page, { ...opts, ...source, modelUrl, maxDisplacement: { x: 0, y: 0 } }, [
+    { seek: stored - 1e-9 }, { seek: gap }, { seek: t + 1e-9 },
+  ]);
+  expect(phase(between)).toBeCloseTo(gap, 13);
+  expect(between.bones.backdrop[0] - before.bones.backdrop[0]).toBeCloseTo(3, 5);
+  expect(unshifted(between, 'backdrop')[0] - unshifted(before, 'backdrop')[0]).toBeCloseTo(-2, 5);
+  close(unshifted(between, 'backdrop'), unshifted(after, 'backdrop'), 'shared step settled');
+});
+
+test('measures the stock row-13 hazard of mixing a held view and live backdrop', async ({ page }) => {
   const oldReport = await readReport('scene-camera/eased');
   expect(oldReport.scene_driven).toBeUndefined();
   const row = oldReport.camera!.tracks.idle.frames[13];
   expect(row.compiled_time).toBe(13 / 12);
-  const { held, mixed } = await page.evaluate(args => (window as SceneHoldWindow).sceneHoldTest.row13Control(args.source, args.at),
+  const { held, mixed } = await page.evaluate(args => (window as SceneHoldWindow).sceneHoldTest.measureRow13Hazard(args.source, args.at),
     { source: eased, at: row.compiled_time });
   expect(held.outsideBacking).toBe(0);
   expect(held.pixel.opaque).toBe(256 * 256);

@@ -790,10 +790,10 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
   let player: RigPlayer | undefined;
   let audit: CanvasRenderer | undefined;
   try {
-    const bound = digest === null ? null : bindSceneCamera(report, { sha256, stage: assets.stage, animations: assets.animations });
+    const bound = digest === null ? null : bindSceneCameraReport(report, { sha256, stage: assets.stage, animations: assets.animations }, refuseSceneCamera);
     const driftEvidence = bound && sceneCameraDriftEvidence(report, refuseSceneCamera);
-    function cameraFor(animation: string, animationTime: number, loop: boolean): SceneCameraFrame | null {
-      const view = bound?.sample(animation, { basis: 'compiled', seconds: animationTime }) ?? null;
+    function cameraFor(animation: string, animationTime: number, loop: boolean, backdropSteps?: ReadonlySet<number>): SceneCameraFrame | null {
+      const view = bound?.sample(animation, { basis: 'compiled', seconds: animationTime }, backdropSteps) ?? null;
       if (view && view.loop !== loop) {
         refuseSceneCamera('SCENE_CAMERA_CLIP_MISMATCH', `loop must match the authored camera track for ${JSON.stringify(animation)}`);
       }
@@ -825,6 +825,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     const dials = namedInput && options.pointerTurn !== false
       ? discoverTurnDials((assets.document as ReadDocument).parsed, assets.animations) : [];
     const handoff = createCameraHandoff(transitionSeconds);
+    const hasSceneDeclaration = typeof report === 'object' && report !== null && Object.hasOwn(report, 'scene_driven');
     let mode: CameraMode = initial;
     let hover: number | undefined;
     let scene: {
@@ -902,6 +903,10 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     }
 
     function syncAdjust(player: RigPlayer, changed: boolean): void {
+      if (!hasSceneDeclaration) {
+        if (player.adjust === adjustTurn && posedTurnInput !== turnInput) player.repose();
+        return;
+      }
       const needsHook = dials.length > 0 || scene.clock !== null;
       if (needsHook && player.adjust === null) player.adjust = adjustTurn;
       else if (!needsHook && player.adjust === adjustTurn) player.adjust = null;
@@ -913,7 +918,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     });
     root.appendChild(surface);
     const poser = player = new RigPlayer(surface, assets, { mode: 'canvas', adjust: dials.length || scene.clock ? adjustTurn : null });
-    if (typeof report === 'object' && report !== null && Object.hasOwn(report, 'scene_driven')) {
+    if (hasSceneDeclaration) {
       // Wrap this take's operations while keeping its player on the public
       // RigPlayer prototype shared by both installed package entries.
       const base = RigPlayer.prototype;
@@ -935,7 +940,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
         resetSceneAtEntry();
       }
 
-      const methods: Pick<RigPlayer, 'play' | 'seek' | 'pause' | 'queue' | 'clear' | 'queueClear' | 'setAlpha'> = {
+      const methods: Pick<RigPlayer, 'play' | 'seek' | 'queue' | 'clear' | 'queueClear' | 'setAlpha'> = {
         play(name, options = {}) {
           const { track = 0, mix = 0, alpha = 1, additive = false } = options;
           replay(() => base.play.call(poser, name, options));
@@ -945,10 +950,6 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
         seek(...args) {
           replay(() => base.seek.call(poser, ...args));
           resetSceneAtEntry();
-        },
-        pause() {
-          base.pause.call(poser);
-          if (scene.clock) resetSceneAtEntry();
         },
         queue(...args) {
           composeWithoutScene(() => base.queue.call(poser, ...args));
@@ -1238,7 +1239,8 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     function select(next: CameraMode, switching: boolean, allowFallback: boolean): void {
       syncPose(next);
       const entry = bound && poser.entry();
-      const view = entry?.animation ? cameraFor(entry.animation, scene.clock?.phase ?? entry.animationTime, entry.loop) : null;
+      const backdropSteps = scene.binding.behavior === 'hold' ? scene.binding.backdropSteps : undefined;
+      const view = entry?.animation ? cameraFor(entry.animation, scene.clock?.phase ?? entry.animationTime, entry.loop, backdropSteps) : null;
       drawingKeyed = view !== null;
       const named = view ? undefined : planesFor(entry?.animation ?? initialAnimation);
       const { frame, backdrop } = currentFrame(named, drawingKeyed);
@@ -1351,12 +1353,9 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     };
     const recenter = (event: PointerEvent) => {
       if (!event.isPrimary) return;
-      if (!namedInput && !scene.clock) {
-        target = NEUTRAL;
-        return;
-      }
       if (event.pointerType !== 'touch' && hover === event.pointerId
         && (event.type !== 'pointerleave' || boundaryEvent(event))) leave();
+      else if (!namedInput && !scene.clock) target = NEUTRAL;
     };
     const contact = (event: PointerEvent) => {
       if (event.pointerType === 'pen' && event.isPrimary && hover === event.pointerId) leave();
@@ -1365,7 +1364,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       if (namedInput || scene.clock) aim(event);
     };
     const hoverLost = (event: PointerEvent) => {
-      if (namedInput || scene.clock) recenter(event);
+      if (namedInput || scene.clock || hover !== undefined) recenter(event);
     };
     root.addEventListener('pointermove', aim, true);
     root.addEventListener('pointerleave', recenter, true);

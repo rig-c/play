@@ -508,6 +508,7 @@ export type { Clock, Draw, Point };
 // stock player never installs the mount's scene or pointer local adjustment.
 type HoldOptions = Pick<MountOptions, 'animation' | 'loop' | 'camera' | 'maxDisplacement' | 'pointerTurn' | 'autoSweep'> & Source & {
   bakedPlates?: boolean;
+  legacySlots?: boolean;
 };
 type HoldAction = Move & {
   pointerEvent?: 'pointerenter' | 'pointermove' | 'pointerleave' | 'pointerdown' | 'pointercancel';
@@ -525,18 +526,22 @@ const origins = (player: RigPlayer) => Object.fromEntries(holdBones.map(name => 
   return [name, [x, y]];
 }));
 
-async function holdTrace({ bakedPlates, ...options }: HoldOptions, actions: HoldAction[]) {
+async function holdTrace({ bakedPlates, legacySlots, ...options }: HoldOptions, actions: HoldAction[]) {
   const { sceneReportUrl, loop, ...mount } = options;
   if (!sceneReportUrl && !loop) throw new Error('A one-shot mount requires a scene report');
   const take = await mountComposedTake(stage, {
     ...mount, ...(sceneReportUrl ? { sceneReportUrl, loop } : { loop: true as const }),
-    backend: 'canvas2d', autoStart: false, transitionMs: 200,
-    planes: {
-      backdrop: { role: 'backdrop', slots: ['backdrop'], gain: -1, ...(bakedPlates && { baked: { bone: 'backdrop' } }) },
-      figure: { role: 'figure', slots: figure },
-      foreground: { role: 'overlay', slots: ['foreground'], gain: 0.55, ...(bakedPlates && { baked: { bone: 'foreground' } }) },
-    },
-  });
+    backend: 'canvas2d', autoStart: false,
+    // Legacy slots are supported at runtime but absent from the named-plane overload.
+    ...(legacySlots ? { slots: { background: ['backdrop'], figure: [...figure], foreground: ['foreground'] } } : {
+      transitionMs: 200,
+      planes: {
+        backdrop: { role: 'backdrop', slots: ['backdrop'], gain: -1, ...(bakedPlates && { baked: { bone: 'backdrop' } }) },
+        figure: { role: 'figure', slots: figure },
+        foreground: { role: 'overlay', slots: ['foreground'], gain: 0.55, ...(bakedPlates && { baked: { bone: 'foreground' } }) },
+      },
+    }),
+  } as Parameters<typeof mountComposedTake>[1]);
   try {
     const readings = [];
     for (const action of actions) {
@@ -568,6 +573,7 @@ async function holdTrace({ bakedPlates, ...options }: HoldOptions, actions: Hold
       readings.push({
         draw, bones: origins(player), entry: required(player.entry(0), 'track 0'), poser: player.poser,
         sameRigPlayer: player.constructor === RigPlayer && Object.getPrototypeOf(player) === RigPlayer.prototype,
+        hasAdjust: player.adjust !== null,
         handoff: { ...take.sceneHandoff }, mode: take.mode, offsets: take.offsets, target: take.cameraTarget,
         turns: take.turnReadouts, dialRotation: player.bone('actor:body_yaw_dial').rotationX,
         refusal: take.refusal?.code ?? null, refusalMessage: take.refusal?.message ?? null,
@@ -629,7 +635,7 @@ async function holdReference(source: Source, clocks: HoldClock[]) {
   } finally { player.dispose(); assets.dispose(); }
 }
 
-async function row13Control(source: Source, liveTime: number) {
+async function measureRow13Hazard(source: Source, liveTime: number) {
   const { model, report, assets } = await readBinding(source);
   const player = new RigPlayer(document.createElement('div'), assets, { mode: 'canvas' });
   const renderer = player.renderer as CanvasRenderer;
@@ -662,6 +668,6 @@ async function sampleCompiledKey(source: Source, report: unknown, animation: str
   } finally { assets.dispose(); }
 }
 
-const sceneHoldTest = { trace: holdTrace, reference: holdReference, row13Control, sampleCompiledKey };
+const sceneHoldTest = { trace: holdTrace, reference: holdReference, measureRow13Hazard, sampleCompiledKey };
 Object.assign(window, { sceneHoldTest });
 export type SceneHoldWindow = typeof window & { sceneHoldTest: typeof sceneHoldTest };
