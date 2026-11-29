@@ -653,6 +653,14 @@ async function row13Control(source: Source, liveTime: number) {
   } finally { player.dispose(); assets.dispose(); }
 }
 
-const sceneHoldTest = { trace: holdTrace, reference: holdReference, row13Control };
+async function sampleCompiledKey(source: Source, report: unknown, animation: string, seconds: number[]) {
+  const { model, assets } = await readBinding(source);
+  try {
+    const camera = required(bindSceneCamera(report, model), 'keyed camera');
+    return seconds.map(time => camera.sample(animation, { basis: 'compiled', seconds: time }));
+  } finally { assets.dispose(); }
+}
+
+const sceneHoldTest = { trace: holdTrace, reference: holdReference, row13Control, sampleCompiledKey };
 Object.assign(window, { sceneHoldTest });
 export type SceneHoldWindow = typeof window & { sceneHoldTest: typeof sceneHoldTest };

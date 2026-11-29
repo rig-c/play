@@ -4,7 +4,6 @@ import { join, resolve } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { build } from 'vite';
 import type { SceneHoldWindow } from './scene-camera-harness.js';
-import { bindSceneCamera } from '../src/composed-take.js';
 
 type Probe = SceneHoldWindow['sceneHoldTest'];
 type Options = Parameters<Probe['trace']>[0];
@@ -286,7 +285,7 @@ test('keeps the exact row-13 backdrop matched to the held view', async ({ page }
   expect(mixed.pixel.opaque).toBeLessThan(held.pixel.opaque);
 });
 
-test('resolves a stepped camera key by its producer-mapped compiled boundary', async () => {
+test('resolves a stepped camera key by its producer-mapped compiled boundary', async ({ page }) => {
   const original = await readReport('scene-camera/eased');
   const { camera } = original;
   expect(camera).toBeDefined();
@@ -299,17 +298,14 @@ test('resolves a stepped camera key by its producer-mapped compiled boundary', a
       { t: 0.73, pan: [15, 0], zoom: 1 },
     ] } } },
   };
-  const binding = bindSceneCamera(keyed, {
-    sha256: camera!.model_sha256,
-    stage: { x: -64, y: 0, width: 128, height: 128 },
-    animations: [{ name: 'shot', duration: shot.compiled_duration }],
-  })!;
   const boundary = 0.25 / 0.73 * shot.compiled_duration;
   expect(boundary / shot.compiled_duration * 0.73).toBeLessThan(0.25);
-  const sample = (seconds: number) => binding.sample('shot', { basis: 'compiled', seconds });
-  expect(sample(boundary - Number.EPSILON)?.pan[0]).toBe(0);
-  expect(sample(boundary)).toMatchObject({ authoredSeconds: 0.25, pan: [15, 0] });
-  expect(sample(boundary + Number.EPSILON)?.pan[0]).toBe(15);
+  const [before, exact, after] = await page.evaluate(args =>
+    (window as SceneHoldWindow).sceneHoldTest.sampleCompiledKey(args.source, args.report, 'shot', args.seconds),
+  { source: eased, report: keyed, seconds: [boundary - Number.EPSILON, boundary, boundary + Number.EPSILON] });
+  expect(before?.pan[0]).toBe(0);
+  expect(exact).toMatchObject({ authoredSeconds: 0.25, pan: [15, 0] });
+  expect(after?.pan[0]).toBe(15);
 });
 
 test('restores stock posing after leaving Parallax and refuses an external adjustment during hold', async ({ page }) => {
