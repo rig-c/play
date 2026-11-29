@@ -1,8 +1,24 @@
 # Changelog
 
-## Unreleased
+## 1.29.0
 
-* **composed take:** hold the keyed scene camera and declared numeric bone timelines during Parallax pointer control while character animation keeps playing ([#307](https://github.com/rig-c/play/issues/307)).
+### Read before upgrading
+
+* **A keyed take in Parallax can hold its scene while the pointer is on it.** This applies only when every one of these is true: the take is mounted with `camera: 'parallax'`, its report carries a `scene_driven` declaration (written by `@rig-c/parts` 2.67.0), the take loops, a keyed scene camera exists, and every listed timeline is a numeric bone address. The pointer then eases the scene camera and the listed bone timelines to rest over `transitionMs` and holds the phase they reached. On leave they ease back to full rate from that phase. Character animation, events and physics keep playing on their own clocks. Any other take keeps its 1.28.0 behaviour, and `sceneHandoff` names the reason a declaration was not applied.
+* **Coverage is still checked per sampled row.** A held phase can stay between two sampled rows, where the backdrop margin may be smaller than at either row. The guard is the same one automatic playback uses. Takes and reports without the declaration are unchanged.
+* **Stepped scene-camera keys compare on the stored key time.** For every keyed report /2 take, a stepped key now switches at the key time as the model stores it (float32), not at the authored time.
+
+### Features
+
+* **composed take:** hold scene-driven timelines while the pointer has a Parallax take. `MountedTake` gains a read-only `sceneHandoff` (type `SceneHandoff`): `behavior: 'hold'` with the unwrapped compiled `phase`, `'additive'` with a null phase, or `'refused'` with a null phase and a `reason` ([#309](https://github.com/rig-c/play/pull/309), refs [#307](https://github.com/rig-c/play/issues/307)).
+
+### Bug Fixes
+
+* **loadModel:** type the `fetch` option as its call signature, so a dependant that typechecks Play from source with Bun's types is no longer refused (TS2345). No runtime change ([#305](https://github.com/rig-c/play/pull/305), closes [#304](https://github.com/rig-c/play/issues/304)).
+
+### Tests and release tooling
+
+* a source guard refuses imports of `@rig-c/core` paths that bypass its `exports` map ([#309](https://github.com/rig-c/play/pull/309)).
 
 ## 1.28.0
 
