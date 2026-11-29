@@ -290,21 +290,22 @@ test('resolves a stepped camera key by its producer-mapped compiled boundary', a
   const { camera } = original;
   expect(camera).toBeDefined();
   const shot = camera!.tracks.shot;
+  const authoredKey = 0.32;
   const keyed = {
     ...original,
     camera: { ...camera, tracks: { shot: { ...shot, keys: [
       { t: 0, pan: [0, 0], zoom: 1, curve: 'stepped' },
-      { t: 0.25, pan: [15, 0], zoom: 1 },
+      { t: authoredKey, pan: [15, 0], zoom: 1 },
       { t: 0.73, pan: [15, 0], zoom: 1 },
     ] } } },
   };
-  const boundary = 0.25 / 0.73 * shot.compiled_duration;
-  expect(boundary / shot.compiled_duration * 0.73).toBeLessThan(0.25);
+  const boundary = authoredKey / 0.73 * shot.compiled_duration;
+  expect(boundary / shot.compiled_duration * 0.73).toBeLessThan(authoredKey);
   const [before, exact, after] = await page.evaluate(args =>
     (window as SceneHoldWindow).sceneHoldTest.sampleCompiledKey(args.source, args.report, 'shot', args.seconds),
   { source: eased, report: keyed, seconds: [boundary - Number.EPSILON, boundary, boundary + Number.EPSILON] });
   expect(before?.pan[0]).toBe(0);
-  expect(exact).toMatchObject({ authoredSeconds: 0.25, pan: [15, 0] });
+  expect(exact).toMatchObject({ authoredSeconds: authoredKey, pan: [15, 0] });
   expect(after?.pan[0]).toBe(15);
 });
 
