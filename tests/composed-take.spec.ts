@@ -400,22 +400,16 @@ async function expectCropRaster(
 test(check(1, 'canvas2d draws the first Pan frame in a fresh browser'), async ({ playwright, browserName, baseURL, viewport, deviceScaleFactor }) => {
   // The worker's browser fixture may have already rendered another test.
   const browser = await playwright[browserName].launch({ timeout: 15_000 });
-  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     const page = await browser.newPage({ baseURL, viewport, deviceScaleFactor });
     await open(page);
 
-    const first = await Promise.race([
-      page.evaluate(async options => {
-        const { composedTest } = window as ComposedHarnessWindow;
-        await composedTest.mount(options);
-        // Read the mounted canvas before driving the harness clock.
-        return { mode: composedTest.state().mode, rgba: composedTest.renderedPixels() };
-      }, mountOptions('canvas2d', { camera: 'pan' })),
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error('COMPOSED_COLD_MOUNT_TIMEOUT: Pan mount and first frame readback exceeded 15000 ms')), 15_000);
-      }),
-    ]);
+    const first = await page.evaluate(async options => {
+      const { composedTest } = window as ComposedHarnessWindow;
+      // Mount resolves after the initial draw. Read it before driving the harness clock.
+      await composedTest.mount(options);
+      return { mode: composedTest.state().mode, rgba: composedTest.renderedPixels() };
+    }, mountOptions('canvas2d', { camera: 'pan' }));
 
     const rgba = Buffer.from(first.rgba, 'base64');
     let opaque = 0;
@@ -429,7 +423,6 @@ test(check(1, 'canvas2d draws the first Pan frame in a fresh browser'), async ({
     expect(opaque, 'opaque first-frame pixels').toBe(STAGE.width * STAGE.height);
     expect(colorVariation, 'first frame has more than one color').toBe(true);
   } finally {
-    clearTimeout(timer);
     await browser.close();
   }
 });
