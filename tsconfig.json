@@ -5,6 +5,10 @@
     "moduleResolution": "bundler",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
     "strict": true,
+    // `noUnusedLocals` and `noUnusedParameters` stay off for now: Play typechecks
+    // `@rig-c/core`'s raw `.ts` source, and core's source carries unused findings
+    // until rig-c/core#1804 ships; turn both on with the first core/parts pin
+    // move that carries it (#314).
     "noUncheckedIndexedAccess": false,
     "noEmit": true,
     "isolatedModules": true,
