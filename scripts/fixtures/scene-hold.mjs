@@ -107,7 +107,7 @@ try {
   assert.equal(report.camera.tracks.idle.loop, true);
   assert.equal(report.camera.tracks.idle.frames.length, 49);
   const previous = readJson(join(eased, 'report.json'));
-  const cameraOnly = ({ figures, ...row }) => row;
+  const cameraOnly = ({ figures: _figures, ...row }) => row;
   for (const [name, track] of Object.entries(report.camera.tracks)) {
     assert.deepEqual(track.keys, previous.camera.tracks[name].keys, `${name} camera keys`);
     assert.deepEqual(track.frames.map(cameraOnly), previous.camera.tracks[name].frames.map(cameraOnly),

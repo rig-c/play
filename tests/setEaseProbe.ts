@@ -1,5 +1,4 @@
-import type { ModelAssets, RigPlayer as RigPlayerType, SlotIdentitySnapshot } from '../src/index';
-import { RigPlayer } from '../src/index';
+import { RigPlayer, type ModelAssets, type RigPlayer as RigPlayerType, type SlotIdentitySnapshot } from '../src/index';
 import type { ReadDocument } from '../src/loadModel';
 import { loadRig } from './rigFrames';
 import { dist, fnv, makeRoot, tips, type Tips } from './setPhysicsProbe';

@@ -8355,7 +8355,6 @@ async function drawnMatchProbe(rig: string, combos: Array<{ sets: string[]; stil
       const compare = (a: ModelAssets) => {
         const p = make(a);
         p.setSets(combo.sets);
-        const names = new Set(stillPose.bones.map((b) => b.name));
         const boneNameDiffs: string[] = [];
         let matrixMaxAbs = 0;
         let positionMaxAbs = 0;
