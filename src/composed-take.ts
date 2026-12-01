@@ -7,7 +7,7 @@ import { frameOf, frameSource, type PosedClip, type PosedFrame, type PosedRegion
 import {
   bindSceneCameraReport, bindSceneHold, checkSceneCameraReportSize, decodeSceneCameraReport, projectSceneCamera,
   SCENE_CAMERA_REPORT_MAX_BYTES, sceneCameraDriftEvidence, sceneCameraModelDigest, sceneCameraTransform,
-  type BoundSceneCamera, type SceneCameraClock, type SceneCameraFrame, type SceneCameraRefusal, type SceneHoldBinding,
+  type BoundSceneCamera, type SceneCameraFrame, type SceneCameraRefusal, type SceneHoldBinding,
 } from './scene-camera.js';
 import { discoverTurnDials, normalizedDial, type TurnDial } from './turnDials.js';
 

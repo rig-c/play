@@ -138,7 +138,7 @@ export async function step1ControlProbe(order: Mount[], readPixels: boolean) {
       active = undefined;
     }
     const canvases = Array.from(view.root.querySelectorAll('canvas'));
-    const { source, copies, ...work } = trace;
+    const { source: _source, copies, ...work } = trace;
     return {
       name: view.name,
       mode: isCanvas ? 'canvas' as const : 'dom' as const,

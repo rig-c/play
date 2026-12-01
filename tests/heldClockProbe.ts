@@ -1,6 +1,5 @@
 import { openTrack, physicsClockStep, underNoSkin } from '@rig-c/core/core';
-import type { RigPlayer as RigPlayerType } from '../src/index';
-import { RigPlayer } from '../src/index';
+import { RigPlayer, type RigPlayer as RigPlayerType } from '../src/index';
 import type { ReadDocument } from '../src/loadModel';
 import type { PosedFrame } from '../src/posedFrame';
 import { loadRig } from './rigFrames';

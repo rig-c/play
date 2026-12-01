@@ -1,7 +1,6 @@
 import { openTrack, type RawPose, underNoSkin } from '@rig-c/core/core';
 
-import { loadModel, type LoadModelOptions, type ModelAssets } from '../src/loadModel';
-import type { ReadDocument } from '../src/loadModel';
+import { loadModel, type LoadModelOptions, type ModelAssets, type ReadDocument } from '../src/loadModel';
 import { type FrameSource, frameOf, frameSource, type PosedFrame } from '../src/posedFrame';
 
 /**

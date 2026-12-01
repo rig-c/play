@@ -40,7 +40,7 @@ const parsed = JSON.parse(modelText), animation = 'mask';
 const view = underSkin(readModel(modelText), 'default');
 const healthy = openTrack(view, animation, { loop: true, reset: 'setup' });
 const instrumented = tool.createRigArm(modelText, parsed, 1, { label: 'rig-c' }, animation);
-const spine = tool.createSpineInstances(spineText, atlasText, 1, animation);
+tool.createSpineInstances(spineText, atlasText, 1, animation);
 for (let f = 0; f < 60; f++) {
   const a = f ? healthy.step(1 / 60) : healthy.first;
   const b = f ? instrumented.tracks[0].step(1 / 60) : instrumented.tracks[0].first;

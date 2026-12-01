@@ -1,6 +1,5 @@
-import { loadModel } from '../src/loadModel';
+import { loadModel, type ModelAssets, type ReadDocument } from '../src/loadModel';
 import { drawAtlasRegion } from '../src/DomTexture';
-import type { ModelAssets, ReadDocument } from '../src/loadModel';
 import { openTrack, underNoSkin } from '@rig-c/core/core';
 import { loadModel as loadBase, RigPlayer as BasePlayer } from './load-base.generated';
 import { RigPlayer } from '../src/player';

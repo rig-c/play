@@ -8,7 +8,7 @@ test('fresh native A/A freezes fixture empirical peak caps BEFORE scoped A/B, wi
   const serialized=JSON.stringify(calibration,null,2);
   writeFileSync(info.outputPath('native-aa.json'),serialized,{flag:'wx'});
   writeFileSync(info.outputPath('native-calibration.sha256'),createHash('sha256').update(serialized).digest('hex')+'\n',{flag:'wx'});
-  console.log('PHYSICS_SCOPE_PROTOCOL02_CALIBRATION '+JSON.stringify({rule:calibration.rule,cells:calibration.cells.map((c)=>({mode:c.mode,tracks:c.tracks,nativeAAError:c.nativeAAError,nativePeak:c.nativePeak,nativePeakFrame:c.nativePeakFrame,F:c.F,ulp:c.ulp,cap:c.cap,perConstraint:c.perConstraint.map(({perFrame,...count})=>count)}))}));
+  console.log('PHYSICS_SCOPE_PROTOCOL02_CALIBRATION '+JSON.stringify({rule:calibration.rule,cells:calibration.cells.map((c)=>({mode:c.mode,tracks:c.tracks,nativeAAError:c.nativeAAError,nativePeak:c.nativePeak,nativePeakFrame:c.nativePeakFrame,F:c.F,ulp:c.ulp,cap:c.cap,perConstraint:c.perConstraint.map(({perFrame: _perFrame,...count})=>count)}))}));
   for(const cell of calibration.cells){
     expect(cell.nativeAAError,'fresh native A/A deterministic control').toBe(0);
     expect(cell.perConstraint.every((c)=>c.F>0),'counted rotational steps before native peak').toBe(true);
@@ -17,7 +17,7 @@ test('fresh native A/A freezes fixture empirical peak caps BEFORE scoped A/B, wi
   // No floor, epsilon, rounding, trace adaptation or calibration rewrite after this point.
   const result=await page.evaluate((c)=>window.rigPlayHarness.physicsScopeAB(c),calibration);
   writeFileSync(info.outputPath('scope-ab.json'),JSON.stringify(result,null,2));
-  console.log('PHYSICS_SCOPE_AB '+JSON.stringify(result.cells.map(({rows,...cell})=>cell)));
+  console.log('PHYSICS_SCOPE_AB '+JSON.stringify(result.cells.map(({rows: _rows,...cell})=>cell)));
   for(const cell of result.cells){
     expect.soft(cell.amplitudePass,`${cell.mode}/${cell.tracks}: fixture empirical PEAK cap`).toBe(true);
     expect.soft(cell.legacyCapPass,'legacy peak excess at least1000 empirical caps').toBe(true);
