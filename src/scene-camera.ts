@@ -1,4 +1,4 @@
-import { CORE_DOCUMENT_SPEC, CoreInputError, openTrack, poseRawAnimation, readModel, underNoSkin, type CompiledDocument, type LiveTrack } from '@rig-c/core/core';
+import { CORE_DOCUMENT_SPEC, CoreInputError, f32, openTrack, poseRawAnimation, readModel, underNoSkin, type CompiledDocument, type LiveTrack } from '@rig-c/core/core';
 import type { CanvasViewport } from './CanvasRenderer.js';
 import type { AdjustableBones, BoneLocals } from './player.js';
 
@@ -356,52 +356,13 @@ export function sceneCameraDriftEvidence(report: unknown, refuse: Refuse) {
   };
 }
 
-/** Core's model format uses the shortest decimal naming a float32. Core uses
- * those stated decimals when it constructs the curve, then rounds the keys.
- * Keep the storage rule from compile.ts here so the Node compiler stays out
- * of the browser graph. Evaluation stays in the bundled Core poser.
- */
-function storedFloat32(value: number): number {
-  const rounded = Math.fround(value);
-  if (rounded === 0 || !Number.isFinite(rounded)) return rounded === 0 ? 0 : rounded;
-  const magnitude = Math.abs(rounded);
-  const sign = rounded < 0 ? '-' : '';
-  floatBits.setFloat32(0, magnitude);
-  const word = floatBits.getUint32(0);
-  const exponent = word >>> 23;
-  const significand = BigInt((word & 0x7fffff) | (exponent === 0 ? 0 : 0x800000));
-  const doubledPower = (exponent === 0 ? -149 : exponent - 150) + 1;
-  for (let digits = 1; digits <= 9; digits++) {
-    const [mantissa, power] = magnitude.toExponential(digits - 1).split('e');
-    const nearest = BigInt(mantissa.replace('.', ''));
-    const scale = Number(power) - (digits - 1);
-    const candidates = [nearest - 1n, nearest, nearest + 1n].filter(
-      candidate => candidate > 0n && Math.fround(Number(`${candidate}e${scale}`)) === magnitude,
-    );
-    if (candidates.length === 0) continue;
-    const chosen = candidates.reduce((a, b) => {
-      // Compare the exact midpoint of the two decimals to the binary float.
-      let midpoint = a + b;
-      let float = significand;
-      if (scale >= 0) midpoint *= 10n ** BigInt(scale);
-      else float *= 10n ** BigInt(-scale);
-      if (doubledPower >= 0) float <<= BigInt(doubledPower);
-      else midpoint <<= BigInt(-doubledPower);
-      return midpoint < float || (midpoint === float && b % 2n === 0n) ? b : a;
-    });
-    return Number(`${sign}${chosen}e${scale}`);
-  }
-  // Nine digits suffice for every finite float32.
-  return rounded;
-}
-
 function storedTime(time: number): number {
-  const named = storedFloat32(time);
+  const named = f32(time);
   const nearest = Math.fround(time);
   if (named === time || nearest <= time || !Number.isFinite(nearest)) return named;
   floatBits.setFloat32(0, nearest);
   floatBits.setUint32(0, floatBits.getUint32(0) - 1);
-  return storedFloat32(floatBits.getFloat32(0));
+  return f32(floatBits.getFloat32(0));
 }
 
 function coreSampler(keys: Key[], duration: number, label: string, refuse: Refuse): (time: number) => Sample {
@@ -425,11 +386,11 @@ function coreSampler(keys: Key[], duration: number, label: string, refuse: Refus
         attachments: [], drawOrder: [], events: [],
         bones: [
           { name: 'pan', timelines: [{ name: 'translate', keys: keys.map((key, i) => ({
-            time: times[i], x: storedFloat32(key.pan[0]), y: storedFloat32(key.pan[1]),
+            time: times[i], x: f32(key.pan[0]), y: f32(key.pan[1]),
             curve: Array.isArray(key.curve) ? key.curve.slice(0, PAN_CURVE_LENGTH) : key.curve,
           })) }] },
           { name: 'span', timelines: [{ name: 'translatex', keys: keys.map((key, i) => ({
-            time: times[i], value: storedFloat32(1 / key.zoom),
+            time: times[i], value: f32(1 / key.zoom),
             curve: Array.isArray(key.curve) ? key.curve.slice(PAN_CURVE_LENGTH) : key.curve,
           })) }] },
         ],
@@ -501,7 +462,7 @@ function readTrack(raw: unknown, compiled: number, stage: CanvasViewport, label:
     }
     if (curve !== undefined) {
       const validCurve = curve === 'stepped' || (Array.isArray(curve) && curve.length === 12 && [...curve].every(
-        value => finite(value) && Number.isFinite(Math.fround(value)) && storedFloat32(value) === value,
+        value => finite(value) && Number.isFinite(Math.fround(value)) && f32(value) === value,
       ));
       if (!validCurve || i === raw.keys.length - 1) {
         return refuse('SCENE_CAMERA_REPORT_INVALID', `${at} needs a nonterminal outgoing curve (stepped or twelve float32 decimals)`);
