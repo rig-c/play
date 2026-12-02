@@ -52,7 +52,7 @@ const plants = [
     'y: clamp(1 - 2 * (clientY - viewport.top) / viewport.height)',
     'y: clamp(2 * (clientY - viewport.top) / viewport.height - 1)'),
   code('pointer-per-frame', 1, clamps, 'clamp Y-up elapsed', compositor,
-    'const weight = -Math.expm1(-elapsed / TIME_CONSTANT);', 'const weight = 0.2;'),
+    'const weight = cameraEaseWeight(elapsed, TIME_CONSTANT);', 'const weight = 0.2;'),
   code('pointer-rig-delta-cap', 1, clamps, 'clamp Y-up elapsed', mount,
     'advance(Math.min(elapsed, 1 / 15), elapsed);', 'advance(Math.min(elapsed, 1 / 15));'),
   ...['pointerleave', 'pointercancel'].map(event =>
@@ -73,7 +73,7 @@ const plants = [
     replace(directory, mount, play,
       `${play}
     const stillForeground = poser.posedFrame(null).order.find(slot => slot.slot === 'foreground')!;`);
-    const checkedFrame = '      return { frame, backdrop: checkFrame(frame, planes, named?.backdrop, keyed) };';
+    const checkedFrame = '      return { frame, backdrop: checkFrame(frame, planes, named?.backdrop ?? (phaseEnabled ? backdropPlane : undefined), keyed) };';
     replace(directory, mount, checkedFrame,
       `      frame.order = frame.order.map(slot => slot.slot === 'foreground' ? stillForeground : slot);
 ${checkedFrame}`);

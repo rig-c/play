@@ -11,7 +11,7 @@ type Action = Parameters<Probe['trace']>[1][number];
 type Frame = Awaited<ReturnType<Probe['trace']>>[number];
 type Reference = Awaited<ReturnType<Probe['reference']>>[number];
 type Declaration = { view: boolean; timelines: string[] };
-type Sample = { frame: number; compiled_time: number; view: number[]; backdrop_quad: number[][] };
+type Sample = { frame: number; authored_time: number; compiled_time: number; view: number[]; backdrop_quad: number[][] };
 type Report = {
   spec: string;
   scene_driven?: Record<string, Declaration>;
@@ -24,6 +24,7 @@ const fixtureRoot = 'tests/fixtures';
 const source = (name: string) => ({ modelUrl: `${prefix}/${name}/skeleton.model.json`, sceneReportUrl: `${prefix}/${name}/report.json` });
 const authored = source('owned');
 const eased = source('eased');
+const phaseOpts = { camera: 'fixed', pointerScenePhase: 'horizontal' } as const;
 const opts = { ...authored, animation: 'idle', loop: true, camera: 'parallax', pointerTurn: false,
   maxDisplacement: { x: 8, y: 0 } } as const;
 const dt = 1 / 60;
@@ -127,7 +128,7 @@ function checkRates(rows: Frame[], rate: (u: number) => number, progress = trans
   }
 }
 
-test('holds the drawn view and owned pose for 30 live frames and releases without catching up', async ({ page }) => {
+test('legacy Parallax parity holds the drawn view and owned pose and releases without catching up', async ({ page }) => {
   const report = await readReport();
   expect(report.spec).toBe('spine-parts-scene-report/2');
   expect(report.scene_driven?.idle).toEqual({ view: true, timelines: [
@@ -140,6 +141,11 @@ test('holds the drawn view and owned pose for 30 live frames and releases withou
     enter, ...frames(transitionFrames), ...frames(holdCount),
     leave, ...frames(transitionFrames), ...frames(5),
   ]);
+  if (process.env.SCENE_HOLD_TRACE_SHA256 === '1') {
+    expect(run).toHaveLength(65);
+    const hash = createHash('sha256').update(JSON.stringify(run)).digest('hex');
+    console.log(`[scene-hold parity] ${run.length} frames sha256=${hash}`);
+  }
   const stock = await reference(page, run);
   run.forEach((row, i) => {
     expect(row).toMatchObject({ mode: 'parallax', refusal: null, sameRigPlayer: true,
@@ -684,4 +690,262 @@ test('gives the pointer a bound dial while keeping its authored scene or life ph
     expect(dialUnderPointer(run[released]).value).toBe(dialUnderPointer(run[released]).baked);
   }
   expect(maxDelta(unshifted(sceneTrace[held], 'actor:torso'), unshifted(noPointerTurn[held], 'actor:torso'))).toBeGreaterThan(0.1);
+});
+
+const phaseZoom = 16 / 15;
+const phaseHalfTravel = 20;
+const swing = (time: number) => 1 - Math.abs(2 - time);
+type PhaseVariant = 'symmetric' | 'disagreeing-arcs' | 'off-grid-rotation' | 'curve-reversal';
+
+// Derive test-only pairs from the public Parts/Core fixture. Reuse its image
+// page and life tracks. Generate the camera keys and 12 Hz rows for the new
+// swing, then bind its exact model bytes. The original Parts pair stays intact.
+async function plantPhaseFixture(page: Page, variant: PhaseVariant = 'symmetric') {
+  type BoneKeys = { name: string; timelines: { name: string; keys: unknown[] }[] };
+  const model: { animations: { name: string; bones: BoneKeys[] }[] } =
+    JSON.parse(await readFile(join(fixtureRoot, 'scene-hold', 'skeleton.model.json'), 'utf8'));
+  const idle = model.animations.find(row => row.name === 'idle')!;
+  const bone = (name: string) => idle.bones.find(row => row.name === name)!;
+  const turns = [0, 2, 4];
+  for (const [name, x, y] of [['backdrop', 2, 0], ['foreground', 3, 0], ['actor:placement', 5, -4]] as const) {
+    bone(name).timelines = [{
+      name: 'translate',
+      keys: turns.map(time => ({ time, x: x * swing(time), y: y * swing(time) })),
+    }];
+  }
+  const report = await readReport();
+  if (variant === 'disagreeing-arcs') {
+    // The asymmetry exists only between two report rows on the return arc.
+    bone('foreground').timelines[0].keys = [0, 2, 3, 3 + 1 / 32, 3 + 1 / 16, 4]
+      .map(time => ({ time, x: 3 * swing(time), y: time === 3 + 1 / 32 ? 2 : 0 }));
+  }
+  if (variant === 'off-grid-rotation') {
+    // Bump once on each arc at the same x, between the seam and its adjacent
+    // rows. Every sampled backdrop quad still agrees with the symmetric case.
+    bone('backdrop').timelines.push({
+      name: 'rotate',
+      keys: [0, 1 / 32, 1 / 16, 4 - 1 / 16, 4 - 1 / 32, 4]
+        .map(time => ({ time, value: time === 1 / 32 || time === 4 - 1 / 32 ? 1 : 0 })),
+    });
+    report.scene_driven!.idle.timelines.push('bone backdrop.rotate');
+    report.scene_driven!.idle.timelines.sort();
+  }
+  const body = JSON.stringify(model);
+  const modelUrl = `${prefix}/owned/${variant}.model.json`;
+  await page.route(`${origin}${modelUrl}`, route => route.fulfill({ body, contentType: 'application/json' }));
+  const camera = report.camera!;
+  const stockQuad = camera.tracks.idle.frames[0].backdrop_quad;
+  const keys: { t: number; pan: number[]; zoom: number; curve?: number[] }[] =
+    turns.map(t => ({ t, pan: [phaseHalfTravel * swing(t), 19 * swing(t)], zoom: phaseZoom }));
+  if (variant === 'curve-reversal') {
+    // The rising key interval stays inside the global range but reverses
+    // direction in its interior. A key-endpoint-only check would miss it.
+    keys[0].curve = [0.5, 45, 1.5, -45, 0.5, 42.75, 1.5, -42.75, 0.5, 0.9375, 1.5, 0.9375];
+  }
+  const coverageRows = camera.tracks.idle.frames.map(({ frame, compiled_time, authored_time }) => {
+    const progress = swing(compiled_time);
+    const pan = [phaseHalfTravel * progress, 19 * progress];
+    const [x, y] = pan.map(value => 64 + value);
+    const view = [x - 60, y - 60, x + 60, y + 60];
+    const backdrop_quad = stockQuad.map(([a, b]) => [a + 2 * progress, b]);
+    return { frame, compiled_time, authored_time, pan, zoom: phaseZoom, view, backdrop_quad };
+  });
+  camera.model_sha256 = createHash('sha256').update(body).digest('hex');
+  const generated = { ...report, camera: { ...camera,
+    tracks: { ...camera.tracks, idle: { ...camera.tracks.idle, keys, frames: coverageRows } },
+  } };
+  if (variant === 'curve-reversal') {
+    const samples = await page.evaluate(args => (window as SceneHoldWindow).sceneHoldTest.sampleCompiledKey(
+      args.input, args.report, 'idle', args.seconds,
+    ), { input: { ...authored, modelUrl }, report: generated, seconds: coverageRows.map(row => row.compiled_time) });
+    coverageRows.forEach((row, i) => {
+      const sample = samples[i];
+      if (!sample) throw new Error(`Expected the curved camera at row ${i}`);
+      const { viewWorld: { x, y, width, height }, pan, zoom } = sample;
+      row.pan = [...pan];
+      row.zoom = zoom;
+      row.view = [64 + x, 128 - y - height, 64 + x + width, 128 - y];
+    });
+  }
+  return { ...await plantReport(page, variant, generated), modelUrl };
+}
+
+function displayedView(row: Frame) {
+  if (!row.view) throw new Error('Expected a projected view in the pointer phase trace');
+  return row.view;
+}
+
+function backdropMargin(row: Frame) {
+  const points = unshifted(row, 'backdrop');
+  const { width, height } = row.draw;
+  const corners = [[0, 0], [width, 0], [width, height], [0, height]];
+  return Math.min(...corners.flatMap(([x, y]) => corners.map((_, edge) => {
+    const i = 2 * edge, j = (i + 2) % points.length;
+    const dx = points[j] - points[i], dy = points[j + 1] - points[i + 1];
+    return (dx * (y - points[i + 1]) - dy * (x - points[i])) / Math.hypot(dx, dy);
+  })));
+}
+
+function checkPhaseView(row: Frame, time: number, x: number) {
+  expect(phase(row)).toBeCloseTo(time, 7);
+  const view = displayedView(row);
+  expect(view.x).toBeCloseTo(x, 7);
+  expect(view.y).toBeCloseTo(64 - 19 * x / phaseHalfTravel, 7);
+  expect(view.zoom).toBeCloseTo(phaseZoom, 10);
+}
+
+test('pointer scene phase draws left, centre, right and off-grid poses at the exact minimum zoom', async ({ page }) => {
+  const input = await plantPhaseFixture(page);
+  const parallax = { ...opts, ...input, maxDisplacement: { x: 0.5, y: 0 } };
+  const [refused] = await trace(page, parallax, [{}]);
+  expect(refused).toMatchObject({ mode: 'fixed', refusal: 'COMPOSED_BACKDROP_COVERAGE' });
+  expect(refused.refusalMessage).toMatch(/edge guard/);
+
+  const pointer = (x: number, y: number) => ({ pointerEvent: 'pointermove', pointer: { x, y }, advance: 1.5 } as const);
+  const run = await trace(page, { ...parallax, ...phaseOpts }, [
+    { seek: 0.25 }, { ...pointer(0, 0.5), ...enter }, pointer(0.5, 0.1), pointer(0.5, 0.9),
+    pointer(1, 0.5), pointer(39 / 128, 0.5),
+  ]);
+  const [, left, centre, sameX, right, offGrid] = run;
+  checkPhaseView(left, 0, -20);
+  checkPhaseView(centre, 1, 0);
+  checkPhaseView(sameX, 1, 0);
+  checkPhaseView(right, 2, 20);
+  checkPhaseView(offGrid, 0.609375, -7.8125);
+  expect(Math.abs(phase(offGrid) * 12 - Math.round(phase(offGrid) * 12))).toBeGreaterThan(0.3);
+  // Both vertical extremes touch the quad. A lower zoom expands both axes
+  // and exposes an edge, even with the pointer excursion set to zero.
+  expect(backdropMargin(left)).toBeCloseTo(0, 7);
+  expect(backdropMargin(right)).toBeCloseTo(0, 7);
+  expect(backdropMargin(offGrid)).toBeGreaterThan(10);
+  close(sameX.bones['actor:placement'], centre.bones['actor:placement'], 'pointer y ignored');
+  expect(maxDelta(sameX.bones['actor:body_ctl'], centre.bones['actor:body_ctl'])).toBeGreaterThan(0.01);
+  const stock = await reference(page, run, input);
+  run.forEach((row, i) => {
+    expect(row).toMatchObject({ mode: 'fixed', refusal: null, pixel: { opaque: 128 * 128 }, offsets: {
+      backdrop: { x: 0, y: 0 }, figure: { x: 0, y: 0 }, foreground: { x: 0, y: 0 },
+    } });
+    expect(row.entry.trackTime).toBeCloseTo(0.25 + 1.5 * i, 10);
+    checkPose(row, stock[i], `pointer scene pose ${i}`);
+  });
+  console.log('[pointer scene phase extrema] ' + JSON.stringify([left, centre, right, offGrid].map(row => ({
+    phase: phase(row), ...displayedView(row), margin: backdropMargin(row),
+  }))));
+});
+
+test('pointer scene phase enters with exponential view motion and releases without catching up', async ({ page }) => {
+  const input = await plantPhaseFixture(page);
+  const options = { ...opts, ...input, ...phaseOpts };
+  // Simulated 60 Hz. All times below are input clock times.
+  const approach = 90, release = 12;
+  const run = await trace(page, options, [
+    { seek: 0 }, { ...enter, pointer: { x: 1, y: 0.25 } }, ...frames(approach),
+    leave, ...frames(release),
+  ]);
+  const start = run[0], entered = run[1], approached = run[approach + 1], left = run[approach + 2];
+  expect(entered.draw.slots).toEqual(start.draw.slots);
+  expect(entered.pixel).toEqual(start.pixel);
+  expect(left.draw.slots).toEqual(approached.draw.slots);
+  expect(left.pixel).toEqual(approached.pixel);
+  expect(phase(left)).toBe(phase(approached));
+  const normalizedSnap = 0.00001, timeConstant = 0.12;
+  const crossing = run.slice(1, approach + 2);
+  const firstAt95 = crossing.findIndex(row => displayedView(row).x >= 18);
+  const firstAtEnd = crossing.findIndex(row => displayedView(row).x >= 20 - 1e-8);
+  let entryMaxDelta = 0;
+  crossing.forEach((row, i) => {
+    const remaining = 2 * Math.exp(-i * dt / timeConstant);
+    const x = remaining <= normalizedSnap ? 20 : 20 - 20 * remaining;
+    expect(displayedView(row).x, `entry view x ${i}`).toBeCloseTo(x, 7);
+    if (i > 0) entryMaxDelta = Math.max(entryMaxDelta, displayedView(row).x - displayedView(crossing[i - 1]).x);
+  });
+  expect(firstAt95).toBe(Math.ceil(-Math.log(0.05) * timeConstant / dt));
+  expect(firstAtEnd).toBe(Math.ceil(Math.log(2 / normalizedSnap) * timeConstant / dt));
+  expect(entryMaxDelta).toBeCloseTo(40 * (1 - Math.exp(-dt / timeConstant)), 7);
+
+  const returning = run.slice(approach + 2);
+  const rampFrames = timeConstant / dt;
+  const rampEnd = Math.ceil(rampFrames);
+  checkRates(returning.slice(0, rampEnd), easedRate, rampFrames);
+  expect(phase(returning[rampEnd]) - phase(left)).toBeCloseTo(rampEnd * dt - timeConstant / 2, 10);
+  const releaseDeltas = returning.slice(1).map((row, i) => displayedView(returning[i]).x - displayedView(row).x);
+  const releaseMaxDelta = Math.max(...releaseDeltas);
+  const authoredMaxDelta = phaseHalfTravel * dt;
+  expect(releaseMaxDelta).toBeCloseTo(authoredMaxDelta, 7);
+  for (const [i, row] of run.entries()) {
+    expect(row.pixel.opaque, `raster coverage frame ${i}`).toBe(128 * 128);
+    expect(backdropMargin(row), `projected quad frame ${i}`).toBeGreaterThanOrEqual(-1e-7);
+    if (i > 0 && i !== 1 && i !== approach + 2) {
+      expect(row.entry.trackTime - run[i - 1].entry.trackTime, `life clock frame ${i}`).toBeCloseTo(dt, 10);
+    }
+  }
+  const resumed = returning.at(-1)!;
+  expect(phase(resumed)).toBeCloseTo(2 + release * dt - timeConstant / 2, 10);
+  expect(resumed.entry.trackTime).toBeCloseTo((approach + release) * dt, 10);
+  console.log('[pointer scene phase motion] ' + JSON.stringify({
+    firstAt95, firstAtEnd, secondsTo95: firstAt95 * dt, secondsToEnd: firstAtEnd * dt,
+    entryMaxDelta, releaseMaxDelta, authoredMaxDelta,
+  }));
+});
+
+test('pointer scene phase chooses the closer return arc and resumes forward across the seam', async ({ page }) => {
+  const input = await plantPhaseFixture(page);
+  const transitionMs = 200;
+  const [, centre, left, released, resumed, partial, releasedEarly, resumedEarly] =
+    await trace(page, { ...opts, ...input, ...phaseOpts, transitionMs }, [
+      { seek: 2.8 }, { ...enter, pointer: { x: 0.5, y: 0.5 }, advance: 2.5 },
+      { pointerEvent: 'pointermove', pointer: { x: 0, y: 0.5 }, advance: 2.5 },
+      leave, { advance: 0.3 },
+      { ...enter, pointer: { x: 1, y: 0.5 }, advance: 0.025 }, leave, { advance: 0.3 },
+    ]);
+  checkPhaseView(centre, 3, 0);
+  checkPhaseView(left, 4, -20);
+  checkPhaseView(released, 4, -20);
+  checkPhaseView(resumed, 4.2, -16);
+  expect(resumed.entry.trackTime).toBeCloseTo(8.1, 10);
+  const partialX = 20 - 36 * Math.exp(-0.025 / (transitionMs / 1000));
+  const partialPhase = 4 + (partialX + 20) / 20;
+  checkPhaseView(partial, partialPhase, partialX);
+  checkPhaseView(releasedEarly, partialPhase, partialX);
+  checkPhaseView(resumedEarly, partialPhase + 0.2, partialX + 4);
+});
+
+test('pointer scene phase refuses the original public stepped camera', async ({ page }) => {
+  await expect(trace(page, { ...opts, ...phaseOpts }, [{}]))
+    .rejects.toThrow(/COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE:.*step/i);
+});
+
+test('pointer scene phase refuses a reversal inside a camera Bézier interval', async ({ page }) => {
+  const input = await plantPhaseFixture(page, 'curve-reversal');
+  const report: Report = await page.evaluate(async url => (await fetch(url)).json(), input.sceneReportUrl);
+  const samples = report.camera!.tracks.idle.frames.map(({ view: [left, , right] }) => (left + right) / 2 - 64);
+  expect(samples[0]).toBe(-20);
+  expect(samples[24]).toBe(20);
+  expect(Math.min(...samples)).toBe(-20);
+  expect(Math.max(...samples)).toBe(20);
+  expect(samples[9]).toBeGreaterThan(samples[15]);
+  await expect(trace(page, { ...opts, ...input, ...phaseOpts }, [{}]))
+    .rejects.toThrow(/COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE:.*(?:monoton|revers|slope|arc)/i);
+});
+
+test('pointer scene phase refuses an owned channel that disagrees between the arcs at an off-grid knot', async ({ page }) => {
+  const input = await plantPhaseFixture(page, 'disagreeing-arcs');
+  await expect(trace(page, { ...opts, ...input, ...phaseOpts }, [{}]))
+    .rejects.toThrow(/COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE:.*(?:disagree|differs?|same x)/i);
+});
+
+test('pointer scene phase refuses symmetric backdrop rotation hidden between report rows', async ({ page }) => {
+  const input = await plantPhaseFixture(page, 'off-grid-rotation');
+  await expect(trace(page, { ...opts, ...input, ...phaseOpts }, [{}]))
+    .rejects.toThrow(/COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE:.*(?:rotate|rotation|translat)/i);
+});
+
+test('pointer scene phase names incompatible camera and hover-hold requests', async ({ page }) => {
+  const input = await plantPhaseFixture(page);
+  for (const camera of ['parallax', 'pan'] as const) {
+    await expect(trace(page, { ...opts, ...input, ...phaseOpts, camera }, [{}]))
+      .rejects.toThrow('COMPOSED_POINTER_SCENE_PHASE_UNSUPPORTED_MODE');
+  }
+  await expect(trace(page, { ...opts, ...input, ...phaseOpts, hoverHold: true }, [{}]))
+    .rejects.toThrow('COMPOSED_POINTER_SCENE_PHASE_CONFLICT');
 });

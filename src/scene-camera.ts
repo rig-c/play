@@ -1,4 +1,7 @@
-import { CORE_DOCUMENT_SPEC, CoreInputError, f32, openTrack, poseRawAnimation, readModel, underNoSkin, type CompiledDocument, type LiveTrack } from '@rig-c/core/core';
+import {
+  activeBones, bezierPolyline, CORE_DOCUMENT_SPEC, CoreInputError, documentPageLookup, drawnRegions, f32,
+  openTrack, poseRawAnimation, readModel, regionPageUvs, underNoSkin, type CompiledDocument, type LiveTrack,
+} from '@rig-c/core/core';
 import type { CanvasViewport } from './CanvasRenderer.js';
 import type { AdjustableBones, BoneLocals } from './player.js';
 
@@ -43,7 +46,12 @@ type Track = {
   loop: boolean;
   authoredTime: (compiledTime: number) => number;
   sample: (time: number, compiledTime?: number, backdropSteps?: ReadonlySet<number>) => Sample;
+  phaseKnots: (backdropSteps: ReadonlySet<number>) => Set<number>;
+  phaseLimit: (phase: number, left: boolean, backdropSteps: ReadonlySet<number>) => Sample;
 };
+
+type BoneTimeline = CompiledDocument['animations'][number]['timelines']['bones'][number]['timelines'][number];
+type RuntimeKey = BoneTimeline['keys'][number];
 
 const PAN_CURVE_LENGTH = 8;
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -130,8 +138,14 @@ const encodedBone = /^bone ((?:[^%. /]|%25|%20|%2E|%2F)+)\.([a-z]+)$/;
 /** @internal */
 export type SceneHoldBinding =
   | { behavior: 'additive' }
-  | { behavior: 'refused'; reason: string }
-  | { behavior: 'hold'; backdropSteps: ReadonlySet<number>; apply: (bones: AdjustableBones, time: number) => void };
+  | { behavior: 'refused'; reason: string; phaseKind?: 'coverage' }
+  | {
+    behavior: 'hold';
+    backdropSteps: ReadonlySet<number>;
+    channels: ReadonlyMap<string, ReadonlySet<keyof BoneLocals>>;
+    backdropAncestry: ReadonlySet<string>;
+    apply: (bones: AdjustableBones, time: number) => void;
+  };
 
 /** @internal Resolve once per take against the exact digest-bound document. */
 export function bindSceneHold(
@@ -139,6 +153,7 @@ export function bindSceneHold(
   loop: boolean, backdrop: string | undefined, dialBones: ReadonlySet<string>,
 ): SceneHoldBinding {
   const reject = (reason: string): SceneHoldBinding => ({ behavior: 'refused', reason });
+  const rejectBackdrop = (reason: string): SceneHoldBinding => ({ behavior: 'refused', reason, phaseKind: 'coverage' });
   if (!isRecord(report) || !Object.hasOwn(report, 'scene_driven')) return { behavior: 'additive' };
   const declaration = report.scene_driven;
   if (!isRecord(declaration)) return reject('invalid scene_driven declaration');
@@ -189,10 +204,10 @@ export function bindSceneHold(
   }
 
   const slot = doc.slots.find(row => row.name === backdrop);
-  if (!slot) return reject(`unresolved backdrop slot ${JSON.stringify(backdrop)}`);
+  if (!slot) return rejectBackdrop(`unresolved backdrop slot ${JSON.stringify(backdrop)}`);
   const skin = doc.skins.find(row => row.name === 'default');
   const region = slot.setup === null ? undefined : skin?.attachments[slot.name]?.[slot.setup];
-  if (region?.kind !== 'region') return reject(`backdrop slot ${JSON.stringify(backdrop)} needs a stable setup region`);
+  if (region?.kind !== 'region') return rejectBackdrop(`backdrop slot ${JSON.stringify(backdrop)} needs a stable setup region`);
   const ancestry = new Set<string>();
   const bonesByName = new Map(doc.bones.map(bone => [bone.name, bone]));
   for (let bone = bonesByName.get(slot.bone); bone !== undefined;
@@ -201,15 +216,15 @@ export function bindSceneHold(
   }
   for (const bone of ancestry) {
     const live = source.bones.find(row => row.name === bone)?.timelines.find(timeline => !selected.get(bone)?.has(timeline.kind));
-    if (live) return reject(`backdrop ${JSON.stringify(backdrop)} depends on live bone ${JSON.stringify(bone)}.${live.kind}`);
-    if (dialBones.has(bone)) return reject(`backdrop ${JSON.stringify(backdrop)} depends on pointer dial bone ${JSON.stringify(bone)}`);
+    if (live) return rejectBackdrop(`backdrop ${JSON.stringify(backdrop)} depends on live bone ${JSON.stringify(bone)}.${live.kind}`);
+    if (dialBones.has(bone)) return rejectBackdrop(`backdrop ${JSON.stringify(backdrop)} depends on pointer dial bone ${JSON.stringify(bone)}`);
   }
   const slotKey = source.slots.find(row => row.name === backdrop)?.timelines[0];
-  if (slotKey) return reject(`backdrop slot ${JSON.stringify(backdrop)} has a live ${slotKey.kind} timeline`);
+  if (slotKey) return rejectBackdrop(`backdrop slot ${JSON.stringify(backdrop)} has a live ${slotKey.kind} timeline`);
   if (source.attachments.some(row => row.slot === backdrop)) {
-    return reject(`backdrop slot ${JSON.stringify(backdrop)} has a live attachment timeline`);
+    return rejectBackdrop(`backdrop slot ${JSON.stringify(backdrop)} has a live attachment timeline`);
   }
-  if (source.drawOrder.length) return reject('backdrop depends on live drawOrder');
+  if (source.drawOrder.length) return rejectBackdrop('backdrop depends on live drawOrder');
   const backdropIndex = doc.slots.indexOf(slot);
   for (const [index, earlier] of doc.slots.slice(0, backdropIndex).entries()) {
     for (const attachment of Object.values(skin?.attachments[earlier.name] ?? {})) {
@@ -217,7 +232,7 @@ export function bindSceneHold(
       if (geometry?.kind !== 'clipping') continue;
       const end = doc.slots.findIndex(row => row.name === geometry.end);
       if (end <= index || end >= backdropIndex) {
-        return reject(`backdrop ${JSON.stringify(backdrop)} depends on clipping slot ${JSON.stringify(earlier.name)}`);
+        return rejectBackdrop(`backdrop ${JSON.stringify(backdrop)} depends on clipping slot ${JSON.stringify(earlier.name)}`);
       }
     }
   }
@@ -228,7 +243,7 @@ export function bindSceneHold(
         record.timelines.slots.some(row => row.name === backdrop) ||
         record.timelines.attachments.some(row => row.slot === backdrop) || record.timelines.drawOrder.length > 0
       : record.kind === 'physics' ? ancestry.has(record.bone) : record.bones.some(bone => ancestry.has(bone));
-    if (writesBackdrop) return reject(`backdrop ${JSON.stringify(backdrop)} depends on ${record.kind} constraint ${JSON.stringify(record.name)}`);
+    if (writesBackdrop) return rejectBackdrop(`backdrop ${JSON.stringify(backdrop)} depends on ${record.kind} constraint ${JSON.stringify(record.name)}`);
   }
 
   // The public reader's key.time is the stored float32 phase Core applies.
@@ -260,6 +275,8 @@ export function bindSceneHold(
   return {
     behavior: 'hold',
     backdropSteps,
+    channels,
+    backdropAncestry: ancestry,
     apply(bones, time) {
       if (owned.length === 0) return;
       const previous = sampler?.trackTime ?? 0;
@@ -365,7 +382,7 @@ function storedTime(time: number): number {
   return f32(floatBits.getFloat32(0));
 }
 
-function coreSampler(keys: Key[], duration: number, label: string, refuse: Refuse): (time: number) => Sample {
+function coreSampler(keys: Key[], duration: number, label: string, refuse: Refuse) {
   const times = keys.map(key => storedTime(key.t));
   for (const [i, key] of keys.entries()) {
     if (!Number.isFinite(times[i]) || (i > 0 && times[i] <= times[i - 1])
@@ -399,7 +416,7 @@ function coreSampler(keys: Key[], duration: number, label: string, refuse: Refus
       images: [], pageGrids: [], droppedStates: [], absentParts: [], meshBones: [], meshes: [], physics: [],
       deformTransforms: [], trackDerivations: [], rig: {}, pages: [], spine: { sha256: '0'.repeat(64) },
     }), label);
-    return time => {
+    const sample = (time: number): Sample => {
       try {
         const [pan, span] = poseRawAnimation(doc, name, time === 0 ? [] : [time]).at(-1)!.bones;
         const zoom = 1 / span.worldX;
@@ -412,6 +429,7 @@ function coreSampler(keys: Key[], duration: number, label: string, refuse: Refus
         return refuse('SCENE_CAMERA_VIEW_INVALID', `${label} cannot be evaluated at ${time} s`, error);
       }
     };
+    return { sample, timelines: doc.animations[0].timelines.bones.flatMap(bone => bone.timelines) };
   } catch (error) {
     if (!(error instanceof CoreInputError)) throw error;
     return refuse('SCENE_CAMERA_REPORT_INVALID', `${label} cannot be read as a Core timeline`, error);
@@ -477,7 +495,8 @@ function readTrack(raw: unknown, compiled: number, stage: CanvasViewport, label:
     refuse('SCENE_CAMERA_REPORT_INVALID', `${label} must end at its authored duration and close exactly when looped`);
   }
 
-  const core = keys.some(key => key.curve !== undefined) ? coreSampler(keys, duration, label, refuse) : undefined;
+  const sampler = keys.some(key => key.curve !== undefined) ? coreSampler(keys, duration, label, refuse) : undefined;
+  const core = sampler?.sample;
   const start = core?.(0), end = core?.(Math.fround(storedTime(duration)));
   if (start && end && loop && !matchesSample(start, end)) {
     refuse('SCENE_CAMERA_REPORT_INVALID', `${label} must close exactly at the Core-evaluated loop endpoints`);
@@ -491,33 +510,67 @@ function readTrack(raw: unknown, compiled: number, stage: CanvasViewport, label:
   // Comparing there preserves the exact side of a step at a compiled boundary.
   const compiledKeys = keys.map(key => key.t === duration ? compiled : key.t / duration * compiled);
   const authoredKeys = new Map(compiledKeys.map((time, i) => [time, keys[i].t]));
+  const authoredTime = (time: number) => authoredKeys.get(time) ?? time / compiled * duration;
+  const boundary = (i: number, steps?: ReadonlySet<number>): number => sharedStep(i, steps)
+    ? Math.fround(compiledKeys[i]) : compiledKeys[i];
+  const sharedStep = (i: number, steps?: ReadonlySet<number>): boolean => i > 0 && i < keys.length - 1
+    && keys[i - 1].curve === 'stepped' && steps?.has(Math.fround(compiledKeys[i])) === true;
+
+  function segment(time: number, compiledTime?: number, steps?: ReadonlySet<number>, left = false): number {
+    let low = 0, high = keys.length - 1;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      const start = compiledTime === undefined ? keys[mid].t : boundary(mid, steps);
+      const at = compiledTime ?? time;
+      if (start < at || (start === at && !left)) low = mid;
+      else high = mid - 1;
+    }
+    return low;
+  }
+
+  function sampleSegment(low: number, time: number, compiledTime?: number, steps?: ReadonlySet<number>): Sample {
+    const from = keys[low], to = keys[low + 1];
+    if (compiledTime !== undefined && sharedStep(low, steps)) time = Math.max(from.t, time);
+    if (from.curve === 'stepped' && core && compiledTime !== undefined) return core(from.t);
+    if (from.curve !== undefined && core) return core(time);
+    if (time === from.t || to === undefined) return from;
+    const phase = (time - from.t) / (to.t - from.t);
+    const mix = (a: number, b: number): number => a + (b - a) * phase;
+    return { pan: [mix(from.pan[0], to.pan[0]), mix(from.pan[1], to.pan[1])], zoom: 1 / mix(1 / from.zoom, 1 / to.zoom) };
+  }
+
   return {
-    duration, compiledDuration: compiled, loop,
-    authoredTime(time) {
-      return authoredKeys.get(time) ?? time / compiled * duration;
-    },
+    duration, compiledDuration: compiled, loop, authoredTime,
     sample(time, compiledTime, backdropSteps) {
       // A mixed loop uses the same precision at both sides of its seam.
       if (time === 0 && (easedSeam || easedStart) && start) return start;
       if (time === duration && (easedSeam || easedEnd) && end) return end;
-      const sharedStep = (i: number) => i > 0 && i < keys.length - 1 && keys[i - 1].curve === 'stepped'
-        && backdropSteps?.has(Math.fround(compiledKeys[i]));
-      let low = 0, high = keys.length - 1;
-      while (low < high) {
-        const mid = Math.ceil((low + high) / 2);
-        const boundary = compiledTime === undefined ? keys[mid].t
-          : sharedStep(mid) ? Math.fround(compiledKeys[mid]) : compiledKeys[mid];
-        if (boundary <= (compiledTime ?? time)) low = mid;
-        else high = mid - 1;
+      return sampleSegment(segment(time, compiledTime, backdropSteps), time, compiledTime, backdropSteps);
+    },
+    phaseKnots(steps) {
+      const knots = new Set(compiledKeys);
+      let previous = -Infinity;
+      for (const [i, key] of keys.entries()) {
+        const at = boundary(i, steps);
+        if (at <= previous) throw new PhaseRefusal('unavailable', `${label} has collapsed camera key times`);
+        if (key.curve === 'stepped' && !matchesSample(key, keys[i + 1])) {
+          throw new PhaseRefusal('unavailable', `${label} has a changing camera step at ${boundary(i + 1, steps)} compiled s`);
+        }
+        knots.add(at);
+        previous = at;
       }
-      const from = keys[low], to = keys[low + 1];
-      if (compiledTime !== undefined && sharedStep(low)) time = Math.max(from.t, time);
-      if (from.curve === 'stepped' && core && compiledTime !== undefined) return core(from.t);
-      if (from.curve !== undefined && core) return core(time);
-      if (time === from.t || to === undefined) return from;
-      const phase = (time - from.t) / (to.t - from.t);
-      const mix = (a: number, b: number): number => a + (b - a) * phase;
-      return { pan: [mix(from.pan[0], to.pan[0]), mix(from.pan[1], to.pan[1])], zoom: 1 / mix(1 / from.zoom, 1 / to.zoom) };
+      for (const timeline of sampler?.timelines ?? []) {
+        for (let channel = 0; channel < timeline.keys[0].values.length; channel++) {
+          for (const time of runtimeKnots(timeline.keys, channel, label)) {
+            if (time > 0 && time < duration) knots.add(time / duration * compiled);
+          }
+        }
+      }
+      return knots;
+    },
+    phaseLimit(phase, left, steps) {
+      const time = authoredTime(phase);
+      return sampleSegment(segment(time, phase, steps, left), time, phase, steps);
     },
   };
 }
@@ -611,4 +664,423 @@ export function projectSceneCamera(frame: SceneCameraFrame, refuse: Refuse) {
     outputToWorld: ({ x, y }: { x: number; y: number }) => ({ x: origin.x + x / zoom, y: origin.y - y / zoom }),
     outputClip: { x: 0, y: 0, width, height },
   };
+}
+
+type PhaseFailure = { ok: false; kind: 'unavailable' | 'coverage'; reason: string };
+type PhaseResult = PhaseFailure | {
+  ok: true;
+  range: readonly [number, number];
+  xAt(phase: number): number;
+  phaseAt(x: number, near: number): number;
+};
+
+type PhaseInput = {
+  report: unknown;
+  doc: CompiledDocument;
+  animation: string;
+  /** Compiled seconds, with a distinct terminal view at exactly the duration. */
+  viewAt: (phase: number) => SceneCameraFrame | null;
+  backdrop: string;
+  pageImages: ReadonlyMap<string, HTMLImageElement>;
+  binding: Extract<SceneHoldBinding, { behavior: 'hold' }>;
+};
+
+class PhaseRefusal extends Error {
+  constructor(readonly kind: PhaseFailure['kind'], reason: string) {
+    super(reason);
+  }
+}
+
+function runtimeKnots(keys: readonly RuntimeKey[], channel: number, label: string): number[] {
+  const knots: number[] = [];
+  for (const [i, key] of keys.entries()) {
+    if (!finite(key.time) || !finite(key.values[channel]) || (i > 0 && !(keys[i - 1].time < key.time))) {
+      throw new PhaseRefusal('unavailable', `${label} has invalid Core key times or values`);
+    }
+    knots.push(key.time);
+    if (!Array.isArray(key.curve)) continue;
+    const to = keys[i + 1];
+    const [x1, y1, x2, y2] = key.curve.slice(channel * 4, channel * 4 + 4);
+    const points = bezierPolyline(key.stated.time, key.stated.values[channel], x1, y1, x2, y2,
+      to.stated.time, to.stated.values[channel]);
+    for (let j = 0; j < points.length; j += 2) {
+      const time = points[j];
+      if (!(knots[knots.length - 1] < time && time < to.time) || !finite(points[j + 1])) {
+        throw new PhaseRefusal('unavailable', `${label} has unordered or nonfinite Core curve knots`);
+      }
+      knots.push(time);
+    }
+  }
+  return knots;
+}
+
+type OwnedChannel = { bone: string; field: keyof BoneLocals; timeline: BoneTimeline; channel: number };
+
+function effectiveChannels(source: CompiledDocument['animations'][number], binding: PhaseInput['binding']): OwnedChannel[] {
+  const effective: OwnedChannel[] = [];
+  for (const { name, timelines } of source.timelines.bones) {
+    const fields = binding.channels.get(name);
+    if (fields === undefined) continue;
+    const found = new Set<keyof BoneLocals>();
+    // Core writes every keyed local in timeline order, including before a
+    // timeline's first key. Only the last writer for each field is effective.
+    for (const timeline of [...timelines].reverse()) {
+      if (timeline.kind === 'inherit') continue;
+      for (const [channel, field] of numericBoneChannels[timeline.kind].entries()) {
+        if (!fields.has(field) || found.has(field)) continue;
+        found.add(field);
+        effective.push({ bone: name, field, timeline, channel });
+      }
+    }
+  }
+  return effective;
+}
+
+type PhaseKnot = { time: number; x: number; values: readonly number[] };
+type PhaseNode = { x: number; first: number; last: number; values: readonly number[] };
+
+// Absolute tolerance on each Core local (in its native units), view y in
+// scene pixels, and the reciprocal zoom. A piecewise affine channel remains
+// within this tolerance between checks on the union of both arcs' x knots.
+const SCENE_PHASE_CHANNEL_TOLERANCE = 1e-5;
+const matchesChannels = (a: readonly number[], b: readonly number[]) =>
+  a.every((value, i) => Math.abs(value - b[i]) <= SCENE_PHASE_CHANNEL_TOLERANCE);
+
+const edgeTolerance = (...values: number[]) => 4 * Number.EPSILON * Math.max(1, ...values.map(Math.abs));
+const matchesLimits = (a: readonly number[], b: readonly number[]) =>
+  a.every((value, i) => Math.abs(value - b[i]) <= edgeTolerance(value, b[i]));
+const viewValues = ({ pan, zoom }: Sample): readonly number[] => [pan[0], pan[1], 1 / zoom];
+
+function bracket<T>(nodes: readonly T[], target: number, value: (node: T) => number): number {
+  let low = 0, high = nodes.length - 1;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (value(nodes[mid]) <= target) low = mid;
+    else high = mid - 1;
+  }
+  return low;
+}
+
+function between(a: number, b: number, u: number): number {
+  return a + (b - a) * u;
+}
+
+function sceneArcs(knots: readonly PhaseKnot[], duration: number) {
+  const last = knots.length - 1;
+  const edges = knots.slice(0, last).flatMap((knot, i) => {
+    const sign = Math.sign(knots[i + 1].x - knot.x);
+    return sign === 0 ? [] : [{ i, sign }];
+  });
+  const changes = edges.filter((edge, j) => edge.sign !== edges[(j + edges.length - 1) % edges.length].sign);
+  if (changes.length !== 2) throw new PhaseRefusal('unavailable', 'view-centre x needs exactly two monotonic arcs');
+  const min = changes.find(edge => edge.sign === 1)!.i;
+  const max = changes.find(edge => edge.sign === -1)!.i;
+  if (!positive(knots[max].x - knots[min].x)) {
+    throw new PhaseRefusal('unavailable', 'view-centre x has an invalid travel range');
+  }
+
+  function arc(start: number, end: number): PhaseNode[] {
+    const walk: PhaseKnot[] = [];
+    for (let index = start; index <= end; index++) {
+      const knot = knots[index % last];
+      walk.push({ ...knot, time: knot.time + (index >= last ? duration : 0) });
+    }
+    if (start === max) walk.reverse();
+    const nodes: PhaseNode[] = [];
+    for (const knot of walk) {
+      const node = nodes[nodes.length - 1];
+      if (!node || knot.x !== node.x) {
+        nodes.push({ x: knot.x, first: knot.time, last: knot.time, values: knot.values });
+        continue;
+      }
+      if (!matchesLimits(knot.values, node.values)) {
+        throw new PhaseRefusal('unavailable', `scene-driven channels change at fixed view-centre x ${knot.x}`);
+      }
+      node.first = Math.min(node.first, knot.time);
+      node.last = Math.max(node.last, knot.time);
+    }
+    return nodes;
+  }
+
+  const rising = arc(min, max > min ? max : max + last);
+  const falling = arc(max, min > max ? min : min + last);
+  for (const [arc, other] of [[rising, falling], [falling, rising]]) {
+    for (const node of arc) {
+      const i = bracket(other, node.x, point => point.x);
+      const a = other[i], b = other[i + 1];
+      const values = node.x === a.x || b === undefined ? a.values
+        : a.values.map((value, j) => between(value, b.values[j], (node.x - a.x) / (b.x - a.x)));
+      if (!matchesChannels(node.values, values)) {
+        throw new PhaseRefusal('unavailable', `scene-driven channels disagree between arcs at view-centre x ${node.x}`);
+      }
+    }
+  }
+  return { rising, falling };
+}
+
+function proveOpaqueBackdrop(
+  doc: CompiledDocument, pose: LiveTrack['first'], backdrop: string, pageImages: PhaseInput['pageImages'],
+): void {
+  const slot = doc.slots.find(slot => slot.name === backdrop);
+  const attachment = slot?.setup == null ? undefined
+    : doc.skins.find(skin => skin.name === 'default')?.attachments[backdrop]?.[slot.setup];
+  const drawn = pose.drawn.find(drawn => drawn.slot === backdrop);
+  const row = pose.slots.find(row => row[0] === backdrop);
+  if (!slot || !activeBones(doc).has(slot.bone) || attachment?.kind !== 'region' || attachment.sequenceCount !== undefined
+    || drawn?.kind !== 'region' || drawn.colour[3] !== 1 || row?.[5] !== 1 || row[8] !== 'Normal' || doc.pages === null) {
+    throw new PhaseRefusal('coverage', `backdrop ${JSON.stringify(backdrop)} needs a stable opaque normal-blend region`);
+  }
+  const { drawn: regions } = drawnRegions(doc, pose.shown, [backdrop], {
+    lookup: documentPageLookup(doc.pages), sequences: new Map(),
+  });
+  const found = regions?.[0]?.found;
+  const image = found && pageImages.get(found.page.name);
+  if (!found || !image || !positive(image.naturalWidth) || !positive(image.naturalHeight)) {
+    throw new PhaseRefusal('coverage', 'the backdrop atlas page has no loaded image');
+  }
+
+  const uv = regionPageUvs(found.region, found.page);
+  const xs = uv.filter((_, i) => i % 2 === 0), ys = uv.filter((_, i) => i % 2 === 1);
+  function footprint(values: number[], size: number): [number, number] {
+    const lo = Math.min(...values), hi = Math.max(...values);
+    if (!(0 <= lo && lo < hi && hi <= 1)) throw new PhaseRefusal('coverage', 'invalid backdrop atlas UV bounds');
+    // Sample positions are relative to texel centres. Include both bilinear
+    // taps at each limit; WebGL clamps at the page edge.
+    const float32Guard = 4 * 2 ** -24 * size;
+    return [
+      Math.max(0, Math.floor(lo * size - 0.5 - float32Guard)),
+      Math.min(size, Math.floor(hi * size - 0.5 + float32Guard) + 2),
+    ];
+  }
+  const [left, right] = footprint(xs, image.naturalWidth);
+  const [top, bottom] = footprint(ys, image.naturalHeight);
+  const width = right - left, height = bottom - top;
+  const canvas = image.ownerDocument.createElement('canvas');
+  try {
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext('2d', { willReadFrequently: true });
+    if (context === null) throw new Error('no 2D context');
+    context.drawImage(image, left, top, width, height, 0, 0, width, height);
+    const pixels = context.getImageData(0, 0, width, height).data;
+    for (let i = 3; i < pixels.length; i += 4) {
+      if (pixels[i] !== 255) throw new PhaseRefusal('coverage', 'the backdrop atlas region or its bilinear support has nonopaque texels');
+    }
+  } catch (error) {
+    if (error instanceof PhaseRefusal) throw error;
+    throw new PhaseRefusal('coverage', 'the backdrop atlas pixels could not be read');
+  } finally {
+    canvas.width = canvas.height = 0;
+  }
+}
+
+function coverageProof(quad: readonly number[]) {
+  if (quad.length !== 8 || !quad.every(finite)) throw new PhaseRefusal('coverage', 'invalid backdrop quad');
+  const edges = [0, 2, 4, 6].map((i) => {
+    const next = (i + 2) % 8;
+    const dx = quad[next] - quad[i], dy = quad[next + 1] - quad[i + 1];
+    const length = Math.hypot(dx, dy);
+    const nx = -dy / length, ny = dx / length;
+    const opposite = (i + 4) % 8, far = (i + 6) % 8;
+    const winding = Math.sign(nx * (quad[opposite] - quad[i]) + ny * (quad[opposite + 1] - quad[i + 1]));
+    if (!positive(length) || winding === 0 ||
+      !(winding * (nx * (quad[far] - quad[i]) + ny * (quad[far + 1] - quad[i + 1])) > 0)) {
+      throw new PhaseRefusal('coverage', 'backdrop needs a convex, nondegenerate quad');
+    }
+    return { i, x: nx * winding, y: ny * winding, dx, dy };
+  });
+  return (at: number, corners: readonly number[], view: CanvasViewport, output: SceneCameraFrame['output'], zoom: number) => {
+    const left = view.x, top = view.y + view.height;
+    const right = left + output.width / zoom, bottom = top - output.height / zoom;
+    if (corners.length !== 8 || !corners.every(finite) || ![left, top, right, bottom].every(finite) ||
+      !(left < right && bottom < top)) {
+      throw new PhaseRefusal('coverage', `nonfinite backdrop or view at ${at} compiled s`);
+    }
+    const tolerance = edgeTolerance(left, top, right, bottom, ...corners, ...quad);
+    for (const { i, x, y, dx, dy } of edges) {
+      const next = (i + 2) % 8;
+      if (Math.abs(corners[next] - corners[i] - dx) > tolerance ||
+        Math.abs(corners[next + 1] - corners[i + 1] - dy) > tolerance) {
+        throw new PhaseRefusal('coverage', `backdrop quad changes shape at ${at} compiled s`);
+      }
+      const a = x >= 0 ? left : right, b = y >= 0 ? bottom : top;
+      const margin = x * (a - corners[i]) + y * (b - corners[i + 1]);
+      if (!finite(margin) || margin < -tolerance) {
+        throw new PhaseRefusal('coverage', `backdrop edge ${i / 2} has margin ${margin} scene px at ${at} compiled s`);
+      }
+    }
+  };
+}
+
+function sceneInverse(knots: readonly PhaseKnot[], duration: number, rising: PhaseNode[], falling: PhaseNode[]): PhaseResult {
+  const range = [rising[0].x, rising[rising.length - 1].x] as const;
+  function nearest(arc: PhaseNode[], x: number, near: number, ascending: boolean): number {
+    const i = bracket(arc, x, point => point.x);
+    const a = arc[i], b = arc[i + 1];
+    let { first, last } = a;
+    if (x !== a.x) {
+      first = last = between(ascending ? a.last : a.first, ascending ? b.first : b.last, (x - a.x) / (b.x - a.x));
+    }
+    const turn = Math.floor((near - first) / duration);
+    const before = Math.min(near, last + turn * duration);
+    const after = first + (turn + 1) * duration;
+    return near - before <= after - near ? before : after;
+  }
+  return {
+    ok: true, range,
+    xAt(phase) {
+      const time = phase % duration;
+      const i = bracket(knots, time, knot => knot.time);
+      const a = knots[i], b = knots[i + 1];
+      return time === a.time ? a.x : between(a.x, b.x, (time - a.time) / (b.time - a.time));
+    },
+    phaseAt(x, near) {
+      x = Math.max(range[0], Math.min(range[1], x));
+      const a = nearest(rising, x, near, true), b = nearest(falling, x, near, false);
+      const phase = Math.abs(a - near) <= Math.abs(b - near) ? a : b;
+      // Keep the closest branch across the seam at time zero. The player
+      // accepts only nonnegative track time, so use its equivalent phase.
+      return phase < 0 ? phase + Math.ceil(-phase / duration) * duration : phase;
+    },
+  };
+}
+
+/** @internal Certify horizontal phase travel on a digest-bound scene hold. */
+export function buildScenePhase({ report, doc, animation, viewAt, backdrop, pageImages, binding }: PhaseInput): PhaseResult {
+  try {
+    const refuse: Refuse = (_code, reason) => {
+      throw new PhaseRefusal('unavailable', reason);
+    };
+    const header = readCameraHeader(report, refuse);
+    const stage = doc.stated?.stage;
+    const source = doc.animations.find(take => take.name === animation);
+    const duration = source?.timelines.duration;
+    if (!source || !positive(duration) || !header || header.backdrop !== backdrop || !validViewport(stage)) {
+      return { ok: false, kind: 'unavailable', reason: 'horizontal travel needs a keyed, positive-duration scene camera loop' };
+    }
+    const camera = readTrack(header.tracks[animation], duration, stage, `scene camera track ${JSON.stringify(animation)}`, refuse);
+    if (!camera.loop) return { ok: false, kind: 'unavailable', reason: 'horizontal travel needs a looping camera track' };
+    const steps = binding.backdropSteps;
+    const cameraKnots = camera.phaseKnots(steps);
+    const times = new Set(cameraKnots);
+    const modelKeys = new Set<number>();
+    const modelSteps = new Map<number, number[]>();
+    const owned = effectiveChannels(source, binding);
+    for (const [index, { bone, timeline, channel }] of owned.entries()) {
+      const label = `bone ${JSON.stringify(bone)}.${timeline.kind}`;
+      for (const at of runtimeKnots(timeline.keys, channel, label)) {
+        if (at >= 0 && at <= duration) times.add(at);
+      }
+      for (const [i, { time }] of timeline.keys.entries()) {
+        if (time <= 0) continue;
+        modelKeys.add(time);
+        if (i > 0 && timeline.keys[i - 1].curve !== 'stepped') continue;
+        const fields = modelSteps.get(time) ?? [];
+        fields.push(index);
+        modelSteps.set(time, fields);
+      }
+    }
+
+    const poseDoc = underNoSkin(doc);
+    let track: LiveTrack | undefined;
+    let values: readonly number[] = [];
+    let leftAt: number | undefined;
+    function poseAt(at: number, left: boolean) {
+      leftAt = left ? at : undefined;
+      const previous = track?.trackTime ?? 0;
+      if (!track || at <= previous || previous + (at - previous) !== at) {
+        track = openTrack(poseDoc, animation, {
+          loop: false, reset: 'animation', clock: () => 0,
+          adjust(locals) {
+            values = owned.map(({ bone, field }) => locals.bone(bone)[field]);
+          },
+        }, {
+          search(keys, time) {
+            // Ask Core to evaluate the exact one-sided limit at its key,
+            // with the previous effective key or the setup value before it.
+            let lo = -1, hi = keys.length;
+            while (hi - lo > 1) {
+              const mid = (lo + hi) >>> 1;
+              if (keys[mid].time < time || (keys[mid].time === time && time !== leftAt)) lo = mid;
+              else hi = mid;
+            }
+            return lo;
+          },
+        });
+      }
+      const pose = at === 0 ? track.first : track.step(at - track.trackTime);
+      return { pose, values };
+    }
+
+    const firstPose = poseAt(0, false);
+    const knots: PhaseKnot[] = [];
+    const coverage: {
+      at: number; quad: readonly number[]; view: CanvasViewport; output: SceneCameraFrame['output']; zoom: number;
+    }[] = [];
+    let rotating = false;
+    const fixed = owned.map(({ bone, field }) => binding.backdropAncestry.has(bone) && field !== 'x' && field !== 'y');
+    const centreX = stage.x + stage.width / 2;
+    let previousLimit: Sample | undefined;
+    for (const at of [...times].sort((a, b) => a - b)) {
+      const view = viewAt(at);
+      if (view === null || view.animation !== animation || !view.loop || view.compiledSeconds !== at) {
+        throw new PhaseRefusal('unavailable', `missing compiled camera view at ${at} s`);
+      }
+      const actual = viewValues(view);
+      const right = at === 0 ? firstPose : poseAt(at, false);
+      const steppedFields = modelSteps.get(at);
+      const left = modelKeys.has(at) ? poseAt(at, true) : right;
+      if (steppedFields?.some(i => left.values[i] !== right.values[i]) || !matchesLimits(left.values, right.values)) {
+        throw new PhaseRefusal('unavailable', `scene-driven channels have a step at ${at} compiled s`);
+      }
+      rotating ||= fixed.some((mustBeFixed, i) => mustBeFixed &&
+        (left.values[i] !== firstPose.values[i] || right.values[i] !== firstPose.values[i]));
+      const x = centreX + actual[0];
+      const quad = right.pose.drawn.find(row => row.slot === backdrop)?.vertices ?? [];
+      if (at > 0) {
+        const sample = cameraKnots.has(at) ? camera.phaseLimit(at, true, steps) : view;
+        if (!matchesLimits(viewValues(sample), actual)) {
+          throw new PhaseRefusal('unavailable', `camera has a discontinuity before ${at} compiled s`);
+        }
+        const sign = Math.sign(sample.pan[0] - previousLimit!.pan[0]);
+        if (sign !== Math.sign(x - knots[knots.length - 1].x)) {
+          throw new PhaseRefusal('unavailable', `the camera slope cannot be resolved at ${at} compiled s`);
+        }
+        const leftQuad = left.pose.drawn.find(row => row.slot === backdrop)?.vertices ?? [];
+        coverage.push({ at, quad: leftQuad, view: cameraView(stage, sample, animation, refuse), output: view.output, zoom: sample.zoom });
+      }
+      if (at < duration) {
+        const sample = cameraKnots.has(at) ? camera.phaseLimit(at, false, steps) : view;
+        if (!matchesLimits(viewValues(sample), actual)) {
+          throw new PhaseRefusal('unavailable', `camera has a discontinuity after ${at} compiled s`);
+        }
+        previousLimit = sample;
+        coverage.push({ at, quad, view: cameraView(stage, sample, animation, refuse), output: view.output, zoom: sample.zoom });
+      }
+      coverage.push({ at, quad, view: view.viewWorld, output: view.output, zoom: view.zoom });
+      knots.push({ time: at, x, values: [actual[1], actual[2], ...right.values] });
+    }
+
+    const first = knots[0], terminal = knots[knots.length - 1];
+    if (!matchesLimits([first.x, ...first.values], [terminal.x, ...terminal.values])) {
+      throw new PhaseRefusal('unavailable', 'view and scene-driven channels need a continuous loop seam');
+    }
+    terminal.x = first.x;
+    const { rising, falling } = sceneArcs(knots, duration);
+    if (rotating) throw new PhaseRefusal('coverage', 'backdrop ancestry needs constant rotation, scale and shear');
+    proveOpaqueBackdrop(poseDoc, firstPose.pose, backdrop, pageImages);
+
+    // With a fixed basis throughout the admitted ancestry, only the
+    // translated world origins can change. Those origins, the view centre
+    // and its half-spans (linear in reciprocal zoom) are affine on each
+    // interval of this joint partition. Every inward edge margin is affine
+    // there too, so checking both limits suffices for all interior phases.
+    const proveCoverage = coverageProof(coverage[0].quad);
+    for (const { at, quad, view, output, zoom } of coverage) proveCoverage(at, quad, view, output, zoom);
+    return sceneInverse(knots, duration, rising, falling);
+  } catch (error) {
+    if (error instanceof PhaseRefusal) return { ok: false, kind: error.kind, reason: error.message };
+    if (error instanceof CoreInputError) return { ok: false, kind: 'unavailable', reason: error.message };
+    throw error;
+  }
 }

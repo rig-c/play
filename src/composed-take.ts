@@ -1,11 +1,11 @@
 import { poseRawSetup, underNoSkin } from '@rig-c/core/core';
 import { CanvasRenderer, rememberComposedClip, type CanvasBackend, type CanvasViewport } from './CanvasRenderer.js';
-import { cameraLimits, createCameraHandoff, createSceneClock, easeCamera, planeOffsets, planeShift, pointerTarget, type CameraMode } from './composed-camera.js';
+import { cameraLimits, createCameraHandoff, createPointerSceneClock, createSceneClock, easeCamera, planeOffsets, planeShift, pointerTarget, type CameraMode } from './composed-camera.js';
 import { loadModel, type ModelAssets, type ReadDocument } from './loadModel.js';
 import { RigPlayer, type BoneAdjust } from './player.js';
 import { frameOf, frameSource, type PosedClip, type PosedFrame, type PosedRegion, type PosedSlot } from './posedFrame.js';
 import {
-  bindSceneCameraReport, bindSceneHold, checkSceneCameraReportSize, decodeSceneCameraReport, projectSceneCamera,
+  bindSceneCameraReport, bindSceneHold, buildScenePhase, checkSceneCameraReportSize, decodeSceneCameraReport, projectSceneCamera,
   SCENE_CAMERA_REPORT_MAX_BYTES, sceneCameraDriftEvidence, sceneCameraModelDigest, sceneCameraTransform,
   type BoundSceneCamera, type SceneCameraFrame, type SceneCameraRefusal, type SceneHoldBinding,
 } from './scene-camera.js';
@@ -40,7 +40,7 @@ interface TakeOptions {
 }
 
 type TakeLoop = { loop: true; sceneReportUrl?: string } | { loop: boolean; sceneReportUrl: string };
-type LegacyTakeOptions = TakeOptions & TakeLoop & { slots: Bindings; planes?: never; autoSweep?: never; transitionMs?: never; pointerTurn?: never; hoverHold?: never };
+type LegacyTakeOptions = TakeOptions & TakeLoop & { slots: Bindings; planes?: never; autoSweep?: never; transitionMs?: never; pointerTurn?: never; hoverHold?: never; pointerScenePhase?: never };
 export type ComposedTakeOptions = TakeOptions & TakeLoop & {
   planes: Readonly<Record<string, ComposedPlane>>;
   autoSweep?: { periodSeconds: number; maxDisplacement: Point };
@@ -49,13 +49,18 @@ export type ComposedTakeOptions = TakeOptions & TakeLoop & {
   pointerTurn?: boolean;
   /** Hold the authored scene phase on hover. Defaults to enabled in Parallax only. */
   hoverHold?: boolean;
+  /** In Fixed, select a certified authored scene phase with horizontal pointer position. */
+  pointerScenePhase?: 'horizontal';
 };
 type RuntimeTakeOptions = LegacyTakeOptions | (ComposedTakeOptions & { slots?: never });
 
 type Refusal = 'COMPOSED_STAGE_REQUIRED' | 'COMPOSED_LOOP_REQUIRED' | 'COMPOSED_SLOT_PARTITION'
   | 'COMPOSED_CROSS_PLANE_CLIP' | 'COMPOSED_BACKDROP_COVERAGE' | 'COMPOSED_INVALID_DISPLACEMENT'
   | 'COMPOSED_INVALID_CAMERA' | 'COMPOSED_PLATE_TRACK' | 'COMPOSED_HOVER_HOLD_UNSUPPORTED_MODE'
-  | 'COMPOSED_HOVER_HOLD_UNAVAILABLE' | SceneCameraRefusal;
+  | 'COMPOSED_HOVER_HOLD_UNAVAILABLE'
+  | 'COMPOSED_POINTER_SCENE_PHASE_UNSUPPORTED_MODE' | 'COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE'
+  | 'COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE' | 'COMPOSED_POINTER_SCENE_PHASE_CONFLICT'
+  | SceneCameraRefusal;
 
 export class ComposedTakeError extends Error {
   constructor(readonly code: Refusal, detail: string, cause?: unknown) {
@@ -745,7 +750,23 @@ export function mountComposedTake(root: HTMLElement, options: ComposedTakeOption
 export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeOptions): Promise<MountedTake> {
   const initial = options.camera ?? 'fixed';
   checkMode(initial);
-  const { hoverHold } = options;
+  const { hoverHold, pointerScenePhase } = options;
+  const phaseEnabled = pointerScenePhase !== undefined;
+  function phaseUnavailable(reason: string): never {
+    throw new ComposedTakeError('COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE', reason);
+  }
+  function checkPointerSceneMode(mode: CameraMode): void {
+    if (phaseEnabled && mode !== 'fixed') {
+      throw new ComposedTakeError('COMPOSED_POINTER_SCENE_PHASE_UNSUPPORTED_MODE', 'pointerScenePhase requires Fixed');
+    }
+  }
+  checkPointerSceneMode(initial);
+  if (phaseEnabled && hoverHold === true) {
+    throw new ComposedTakeError('COMPOSED_POINTER_SCENE_PHASE_CONFLICT', 'pointerScenePhase and hoverHold cannot both control the scene phase');
+  }
+  if (phaseEnabled && (pointerScenePhase !== 'horizontal' || options.planes === undefined)) {
+    phaseUnavailable('pointerScenePhase requires horizontal selection on a named-plane take');
+  }
   function checkHoverHoldMode(mode: CameraMode): void {
     if (hoverHold === true && mode === 'pan') {
       throw new ComposedTakeError('COMPOSED_HOVER_HOLD_UNSUPPORTED_MODE', 'Pan does not support hover-hold');
@@ -753,6 +774,9 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
   }
   checkHoverHoldMode(initial);
   const { loop, sceneReportUrl } = options;
+  if (phaseEnabled && (loop !== true || sceneReportUrl === undefined)) {
+    phaseUnavailable('pointerScenePhase requires a looping digest-bound keyed take');
+  }
   if (loop !== true && (loop !== false || sceneReportUrl === undefined)) {
     throw new ComposedTakeError('COMPOSED_LOOP_REQUIRED', 'declare the existing take as loop: true');
   }
@@ -805,6 +829,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     function cameraFor(animation: string, animationTime: number, loop: boolean, backdropSteps?: ReadonlySet<number>): SceneCameraFrame | null {
       const view = bound?.sample(animation, { basis: 'compiled', seconds: animationTime }, backdropSteps) ?? null;
       if (view && view.loop !== loop) {
+        if (phaseEnabled) phaseUnavailable('pointerScenePhase requires a looping authored camera track');
         refuseSceneCamera('SCENE_CAMERA_CLIP_MISMATCH', `loop must match the authored camera track for ${JSON.stringify(animation)}`);
       }
       return view;
@@ -838,12 +863,15 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     const hasSceneDeclaration = typeof report === 'object' && report !== null && Object.hasOwn(report, 'scene_driven');
     let mode: CameraMode = initial;
     let hover: number | undefined;
+    let phasePointerX = 0;
     let scene: {
       mode: CameraMode; animation: string | null; loop: boolean;
       binding: SceneHoldBinding; clock: ReturnType<typeof createSceneClock> | null;
     } = { mode: initial, animation: null, loop: false, binding: { behavior: 'additive' }, clock: null };
-    const dialBones = new Set(dials.map(dial => dial.bone));
+    // Fixed phase selection never replaces a scene-owned dial with pointer turn.
+    const dialBones = new Set(phaseEnabled ? [] : dials.map(dial => dial.bone));
     const bindings = new Map<string, SceneHoldBinding>();
+    const travels = new Map<string, Extract<ReturnType<typeof buildScenePhase>, { ok: true }>>();
     let replaying = false;
     let composedTracks = false;
     let skin: string | undefined;
@@ -855,6 +883,42 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       throw new ComposedTakeError('COMPOSED_HOVER_HOLD_UNAVAILABLE', detail);
     }
 
+    function sceneBinding(animation: string, loop: boolean): SceneHoldBinding {
+      const key = JSON.stringify([animation, loop]);
+      const existing = bindings.get(key);
+      if (existing) return existing;
+      const view = phaseEnabled ? cameraFor(animation, 0, loop)
+        : bound?.sample(animation, { basis: 'compiled', seconds: 0 }) ?? null;
+      const binding = bindSceneHold(report, (assets.document as ReadDocument).doc, animation, view, loop,
+        driftEvidence?.backdrop, dialBones);
+      bindings.set(key, binding);
+      return binding;
+    }
+
+    function pointerTravel(animation: string, loop: boolean, binding: SceneHoldBinding) {
+      if (!bound || binding.behavior !== 'hold') {
+        phaseUnavailable(binding.behavior === 'refused' ? binding.reason : 'the take needs a digest-bound scene_driven binding');
+      }
+      const cached = travels.get(animation);
+      if (cached) return cached;
+      const backdrop = driftEvidence?.backdrop;
+      if (backdrop === undefined || planes.get(backdrop) !== backdropPlane) {
+        throw new ComposedTakeError('COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE', 'the sampled slot must belong to the backdrop plane');
+      }
+      const duration = assets.animations.find(take => take.name === animation)?.duration;
+      const result = buildScenePhase({
+        report, doc: (assets.document as ReadDocument).doc, animation, backdrop, pageImages: assets.pageImages, binding,
+        viewAt: phase => phase === duration ? bound.sample(animation, { endpoint: 'terminal' })
+          : cameraFor(animation, phase, loop, binding.backdropSteps),
+      });
+      if (!result.ok) {
+        if (result.kind === 'unavailable') phaseUnavailable(result.reason);
+        throw new ComposedTakeError('COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE', result.reason);
+      }
+      travels.set(animation, result);
+      return result;
+    }
+
     function configureScene(next: CameraMode, animation: string | null, loop: boolean, time: number,
       reset = false, selecting = false): boolean {
       if (!reset && scene.mode === next && scene.animation === animation && scene.loop === loop) {
@@ -863,11 +927,8 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       }
       const wasHolding = scene.clock !== null;
       let binding: SceneHoldBinding = { behavior: 'additive' };
-      if (next !== 'pan' && (hoverHold ?? next === 'parallax') && animation !== null) {
-        const key = JSON.stringify([animation, loop]);
-        binding = bindings.get(key) ?? bindSceneHold(report, (assets.document as ReadDocument).doc, animation,
-          bound?.sample(animation, { basis: 'compiled', seconds: 0 }) ?? null, loop, driftEvidence?.backdrop, dialBones);
-        bindings.set(key, binding);
+      if ((phaseEnabled || (next !== 'pan' && (hoverHold ?? next === 'parallax'))) && animation !== null) {
+        binding = sceneBinding(animation, loop);
         if (composedTracks && binding.behavior === 'hold') {
           binding = { behavior: 'refused', reason: 'scene hold requires a single unmixed animation track' };
         } else if (skin !== undefined && binding.behavior === 'hold') {
@@ -877,8 +938,14 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
         }
       }
       if (selecting) requireFixedHold(next, binding);
+      let travel: ReturnType<typeof pointerTravel> | null = null;
+      if (phaseEnabled) {
+        if (animation === null) phaseUnavailable('pointerScenePhase needs an active take');
+        travel = pointerTravel(animation, loop, binding);
+      }
       scene = { mode: next, animation, loop, binding,
-        clock: binding.behavior === 'hold' ? createSceneClock(time, transitionSeconds, hover !== undefined) : null };
+        clock: travel ? createPointerSceneClock(time, transitionSeconds, hover !== undefined, travel, () => phasePointerX)
+          : binding.behavior === 'hold' ? createSceneClock(time, transitionSeconds, hover !== undefined) : null };
       return wasHolding || scene.clock !== null;
     }
 
@@ -956,6 +1023,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       }
 
       function composeWithoutScene(operation: () => void): void {
+        if (phaseEnabled) phaseUnavailable('pointerScenePhase requires a single unmixed animation track');
         replay(operation);
         composedTracks = true;
         resetSceneAtEntry();
@@ -964,6 +1032,12 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       const methods: Pick<RigPlayer, 'play' | 'seek' | 'queue' | 'clear' | 'queueClear' | 'setAlpha'> = {
         play(name, options = {}) {
           const { track = 0, mix = 0, alpha = 1, additive = false } = options;
+          if (phaseEnabled) {
+            if (track !== 0 || mix !== 0 || alpha !== 1 || additive || options.loop === false) {
+              phaseUnavailable('pointerScenePhase requires a single unmixed looping animation track');
+            }
+            pointerTravel(name, true, sceneBinding(name, true));
+          }
           replay(() => base.play.call(poser, name, options));
           composedTracks ||= track !== 0 || mix !== 0 || alpha !== 1 || additive;
           resetSceneAtEntry();
@@ -993,6 +1067,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
         ...skinProperty,
         set(name: string | undefined) {
           if (name === poser.skin) return;
+          if (phaseEnabled) phaseUnavailable('pointerScenePhase requires the certified backdrop skin');
           replay(() => skinProperty.set!.call(poser, name));
           skin = poser.skin;
           resetSceneAtEntry();
@@ -1054,6 +1129,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     }
 
     function cameraExcursionFor(next: CameraMode): Point {
+      if (phaseEnabled) return NEUTRAL;
       const { excursion } = layout;
       // In Parallax the vertical pointer axis drives the turn; Pan keeps both axes.
       return next === 'parallax' && dials.length ? { x: excursion.x, y: 0 } : excursion;
@@ -1161,7 +1237,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
 
     function currentFrame(named: NamedPlanes | undefined, keyed: boolean) {
       const frame = poser.posedFrame(null);
-      return { frame, backdrop: checkFrame(frame, planes, named?.backdrop, keyed) };
+      return { frame, backdrop: checkFrame(frame, planes, named?.backdrop ?? (phaseEnabled ? backdropPlane : undefined), keyed) };
     }
 
     function requireKeyedCoverage(view: SceneCameraFrame, next: CameraMode, excursion: Point): void {
@@ -1265,6 +1341,10 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       drawingKeyed = view !== null;
       const named = view ? undefined : planesFor(entry?.animation ?? initialAnimation);
       const { frame, backdrop } = currentFrame(named, drawingKeyed);
+      if (phaseEnabled && !backdrop.some(slot => slot.slot === driftEvidence?.backdrop && slot.kind === 'region'
+        && slot.tint[3] === 1 && slot.blend === 'Normal' && !slot.clip)) {
+        throw new ComposedTakeError('COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE', 'the certified opaque backdrop must remain drawn');
+      }
       try {
         drawMode(frame, backdrop, next, switching, view, named);
       } catch (error) {
@@ -1303,6 +1383,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       if (disposed || stopped) return;
       try {
         checkMode(next);
+        checkPointerSceneMode(next);
         checkHoverHoldMode(next);
         measure();
         select(next, true, false);
@@ -1363,7 +1444,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
           return;
         }
       }
-      if (!Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return;
+      if (!Number.isFinite(event.clientX) || (!phaseEnabled && !Number.isFinite(event.clientY))) return;
       const box = surface.getBoundingClientRect();
       if (!(box.width > 0 && box.height > 0)) return;
       if (namedInput || scene.clock) {
@@ -1374,7 +1455,8 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
         }
         hover = event.pointerId;
       }
-      target = pointerTarget(event.clientX, event.clientY, box);
+      if (phaseEnabled) phasePointerX = pointerTarget(event.clientX, box.top, box).x;
+      else target = pointerTarget(event.clientX, event.clientY, box);
     };
     const recenter = (event: PointerEvent) => {
       if (!event.isPrimary) return;
