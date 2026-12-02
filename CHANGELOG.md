@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.31.1
+
+### Bug Fixes
+
+* **composed take:** `pointerScenePhase` now admits a clip that repeats its swing. 1.31.0 required exactly two monotonic arcs per clip and refused a clip that repeats one swing several times. It now admits an even number of arcs, two or more, when every arc runs between the same two extremes (within `1e-5`) and every pair of arcs agrees at the same view-centre x. Arcs are compared by x, never by key time. The agreement tolerance per channel is `1e-5 + 2 * S * Q`. `S` is the channel's largest slope over the compared segments and any neighbouring interval within `Q`. `Q` is one float32 step at the compiled duration plus one unit of the finest decimal place written in the scene report's camera key times. This covers the rounding between the report's written times and the model's float32 times. A refusal now names the channel, the x, both values, the difference and the allowed tolerance. Takes without `pointerScenePhase` are unchanged ([#323](https://github.com/rig-c/play/pull/323), closes [#322](https://github.com/rig-c/play/issues/322)).
+
 ## 1.31.0
 
 ### Read before upgrading
