@@ -591,11 +591,17 @@ Parallax pointer-turn blend, so each dial follows its scene or life clock.
 The effective horizontal track must complete an even number of continuous
 monotonic arcs, with at least two arcs. Each arc must traverse the same global
 horizontal extremes within an absolute tolerance of `1e-5`. At the same
-horizontal position, every pair of arcs must agree on each view and scene-owned
-bone channel within an absolute tolerance of `1e-5`. Play selects the solved
-phase closest to the current phase across adjacent loop copies. An exact tie
-favors a rising arc. For candidates in the same direction, an exact tie favors
-the earlier unwrapped phase. Play verifies the opaque,
+horizontal position, every pair of arcs must agree on view Y, reciprocal zoom
+and each scene-owned numeric local channel. The absolute tolerance for each
+channel is `1e-5` plus `Q` times the larger absolute slope of that channel in
+the two compared affine segments, where `Q` is one float32 step at the compiled
+duration plus one unit at the finest fractional place written in the camera key times
+(zero if no fractional place is written), with trailing zeros retained and
+exponents accounted for when determining the unit before converting it from
+authored time to compiled seconds.
+Play selects the solved phase closest to the current phase across adjacent loop
+copies. An exact tie favors a rising arc. For candidates in the same direction,
+an exact tie favors the earlier unwrapped phase. Play verifies the opaque,
 translating backdrop over the interpolation segments of the loop, including
 phases between the report rows. The acquisition uses exponential smoothing
 in view-X space with `transitionMs` as its time constant. It settles at the
@@ -716,7 +722,7 @@ successful `setCamera()` clears that status.
 | `COMPOSED_HOVER_HOLD_UNSUPPORTED_MODE` | `hoverHold: true` with Pan |
 | `COMPOSED_HOVER_HOLD_UNAVAILABLE` | Selecting Fixed with `hoverHold: true` and a missing or refused scene hold binding |
 | `COMPOSED_POINTER_SCENE_PHASE_UNSUPPORTED_MODE` | Phase selection with Parallax or Pan, including a later `setCamera()` |
-| `COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE` | Phase selection needs an eligible looping, digest-bound scene with an even count of at least two continuous monotonic arcs. Each arc must traverse the same global horizontal extremes within absolute `1e-5`, and every pair of arcs must agree at the same horizontal position within absolute `1e-5` per view and scene-owned bone channel. |
+| `COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE` | Phase selection needs an eligible looping, digest-bound scene with an even count of at least two continuous monotonic arcs. Each arc must traverse the same global horizontal extremes within absolute `1e-5`. At the same horizontal position every pair must agree on view Y, reciprocal zoom and each scene-owned numeric local channel within an absolute tolerance of `1e-5` plus `Q` times the larger absolute channel slope of the two compared affine segments, where `Q` is one float32 step at the compiled duration plus one unit at the finest fractional place written in the camera key times (zero if no fractional place is written), with trailing zeros retained and exponents accounted for when determining the unit before converting it from authored time to compiled seconds. |
 | `COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE` | The opaque translating backdrop and its continuous coverage could not be verified |
 | `COMPOSED_POINTER_SCENE_PHASE_CONFLICT` | Phase selection with `hoverHold: true` |
 | `COMPOSED_PLATE_TRACK` | Unsupported plate track or gain binding, or a sweep combined with baked travel |

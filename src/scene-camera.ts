@@ -57,6 +57,7 @@ const PAN_CURVE_LENGTH = 8;
 const SHA256 = /^[a-f0-9]{64}$/;
 const floatBits = new DataView(new ArrayBuffer(4));
 const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const phaseKeyTimeUnits = new WeakMap<object, number>();
 
 function isReportBytes(value: unknown): value is Uint8Array {
   return ArrayBuffer.isView(value) && Reflect.get(typedArrayPrototype, Symbol.toStringTag, value) === 'Uint8Array';
@@ -71,7 +72,7 @@ export function checkSceneCameraReportSize(byteLength: number, refuse: Refuse): 
 }
 
 /** @internal Decode the exact bounded byte range as UTF-8 JSON. */
-export function decodeSceneCameraReport(bytes: Uint8Array, refuse: Refuse): unknown {
+export function decodeSceneCameraReport(bytes: Uint8Array, refuse: Refuse, observePhaseKeyTimes = false): unknown {
   const byteLength = Reflect.get(typedArrayPrototype, 'byteLength', bytes) as number;
   checkSceneCameraReportSize(byteLength, refuse);
   try {
@@ -79,7 +80,10 @@ export function decodeSceneCameraReport(bytes: Uint8Array, refuse: Refuse): unkn
     const buffer = Reflect.get(typedArrayPrototype, 'buffer', bytes) as ArrayBufferLike;
     const byteOffset = Reflect.get(typedArrayPrototype, 'byteOffset', bytes) as number;
     const view = new Uint8Array(buffer, byteOffset, byteLength);
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(view)) as unknown;
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(view);
+    const report: unknown = JSON.parse(text);
+    if (observePhaseKeyTimes) recordPhaseKeyTimeUnits(report, text);
+    return report;
   } catch (error) {
     return refuse('SCENE_CAMERA_REPORT_INVALID', 'the scene report is not valid UTF-8 JSON', error);
   }
@@ -94,6 +98,35 @@ const usableZoom = (zoom: unknown): zoom is number => positive(zoom) && positive
 const isDigest = (value: unknown): value is string => typeof value === 'string' && SHA256.test(value);
 const matchesSample = (a: Sample, b: Sample): boolean =>
   a.pan[0] === b.pan[0] && a.pan[1] === b.pan[1] && a.zoom === b.zoom;
+
+function recordPhaseKeyTimeUnits(report: unknown, text: string): void {
+  if (!isRecord(report) || report.spec !== 'spine-parts-scene-report/2' || !isRecord(report.camera)
+    || !isRecord(report.camera.tracks)) return;
+
+  // Quote t tokens with a fraction or exponent in the already validated JSON.
+  // This preserves trailing zeroes without reviver context.source. The other
+  // alternative consumes whole JSON strings, including escaped quotes.
+  const quoted = text.replace(/("(?:t|\\u0074)"\s*:\s*)(-?\d+(?:\.\d+(?:[eE][+-]?\d+)?|[eE][+-]?\d+))|"[^"\\]*(?:\\[\s\S][^"\\]*)*"/g,
+    (token, prefix: string | undefined, source: string | undefined) => source === undefined ? token : `${prefix}"${source}"`);
+  if (quoted === text) return;
+  const written = JSON.parse(quoted) as { camera: { tracks: Record<string, unknown> } };
+  for (const [name, track] of Object.entries(report.camera.tracks)) {
+    const writtenTrack = written.camera.tracks[name];
+    if (!isRecord(track) || !Array.isArray(track.keys) || !isRecord(writtenTrack) || !Array.isArray(writtenTrack.keys)) continue;
+    // Use the finest fractional place visible anywhere in this track. Bare
+    // integer keys give no evidence of rounding and contribute no report unit.
+    let place = 0;
+    for (const [i, key] of track.keys.entries()) {
+      if (!isRecord(key) || !finite(key.t)) continue;
+      const writtenKey: unknown = writtenTrack.keys[i];
+      if (!isRecord(writtenKey) || typeof writtenKey.t !== 'string') continue;
+      const [mantissa, exponent = '0'] = writtenKey.t.split(/[eE]/);
+      const fraction = mantissa.split('.')[1]?.length ?? 0;
+      place = Math.min(place, Number(exponent) - fraction);
+    }
+    if (place < 0) phaseKeyTimeUnits.set(track, 10 ** place);
+  }
+}
 
 function readCameraHeader(report: unknown, refuse: Refuse) {
   if (isRecord(report) && report.spec === 'spine-parts-scene-report/1') return null;
@@ -739,14 +772,10 @@ function effectiveChannels(source: CompiledDocument['animations'][number], bindi
 type PhaseKnot = { time: number; x: number; values: readonly number[] };
 type PhaseNode = { x: number; first: number; last: number; values: readonly number[] };
 type PhaseArc = { rising: boolean; nodes: readonly PhaseNode[] };
+type PhaseSegment = { from: PhaseKnot; to: PhaseKnot };
 
-// Absolute tolerance on each Core local (in its native units), view y in
-// scene pixels, and the reciprocal zoom. A piecewise affine channel remains
-// within this tolerance between checks on the union of each pair's x knots.
 const SCENE_PHASE_CHANNEL_TOLERANCE = 1e-5;
 const SCENE_PHASE_ENDPOINT_TOLERANCE = 1e-5;
-const matchesChannels = (a: readonly number[], b: readonly number[]) =>
-  a.every((value, i) => Math.abs(value - b[i]) <= SCENE_PHASE_CHANNEL_TOLERANCE);
 
 const edgeTolerance = (...values: number[]) => 4 * Number.EPSILON * Math.max(1, ...values.map(Math.abs));
 const matchesLimits = (a: readonly number[], b: readonly number[]) =>
@@ -767,7 +796,47 @@ function between(a: number, b: number, u: number): number {
   return a + (b - a) * u;
 }
 
-function sceneArcs(knots: readonly PhaseKnot[], duration: number) {
+function compareArcChannels(
+  a: readonly PhaseSegment[], b: readonly PhaseSegment[], min: number, max: number,
+  channels: readonly string[], timeQuantum: number,
+): void {
+  function valueAt({ from, to }: PhaseSegment, x: number, channel: number): number {
+    if (x === from.x) return from.values[channel];
+    if (x === to.x) return to.values[channel];
+    return between(from.values[channel], to.values[channel], (x - from.x) / (to.x - from.x));
+  }
+
+  function slope({ from, to }: PhaseSegment, channel: number): number {
+    const seconds = Math.abs(to.time - from.time);
+    return seconds === 0 ? 0 : Math.abs(to.values[channel] - from.values[channel]) / seconds;
+  }
+
+  // Walk the union of both arcs' x boundaries. The difference is affine
+  // inside each interval and its allowance is constant for that segment pair.
+  let i = 0, j = 0, left = min;
+  while (left < max) {
+    const first = a[i], second = b[j];
+    const right = Math.min(first.to.x, second.to.x);
+    const boundaries = [left, right];
+    for (const [channel, name] of channels.entries()) {
+      const maxSlope = Math.max(slope(first, channel), slope(second, channel));
+      const tolerance = SCENE_PHASE_CHANNEL_TOLERANCE + maxSlope * timeQuantum;
+      for (const x of boundaries) {
+        const firstValue = valueAt(first, x, channel), secondValue = valueAt(second, x, channel);
+        const difference = Math.abs(firstValue - secondValue);
+        if (!finite(tolerance) || !finite(difference) || difference > tolerance) {
+          throw new PhaseRefusal('unavailable',
+            `scene-driven channels disagree between arcs at view-centre x ${x}. ${name} values ${firstValue} and ${secondValue}, difference ${difference}, allowed tolerance ${tolerance}`);
+        }
+      }
+    }
+    left = right;
+    if (right === first.to.x) i++;
+    if (right === second.to.x) j++;
+  }
+}
+
+function sceneArcs(knots: readonly PhaseKnot[], duration: number, channels: readonly string[], timeQuantum: number) {
   const last = knots.length - 1;
   const edges = knots.slice(0, last).flatMap((knot, i) => {
     const sign = Math.sign(knots[i + 1].x - knot.x);
@@ -786,13 +855,22 @@ function sceneArcs(knots: readonly PhaseKnot[], duration: number) {
     throw new PhaseRefusal('unavailable', 'view-centre x has an invalid travel range');
   }
 
-  function arcNodes(start: number, end: number, rising: boolean): PhaseNode[] {
+  function buildArc(start: number, end: number, rising: boolean): PhaseArc & { segments: PhaseSegment[] } {
     const walk: PhaseKnot[] = [];
+    const segments: PhaseSegment[] = [];
     for (let index = start; index <= end; index++) {
-      const knot = knots[index % last];
+      const i = index % last;
+      const knot = knots[i];
       walk.push({ ...knot, time: knot.time + (index >= last ? duration : 0) });
+      // Use the original compiled interval for slope, including the terminal
+      // knot at the seam and the adjacent end of any plateau.
+      const next = knots[i + 1];
+      if (index < end && knot.x !== next.x) segments.push(rising ? { from: knot, to: next } : { from: next, to: knot });
     }
-    if (!rising) walk.reverse();
+    if (!rising) {
+      walk.reverse();
+      segments.reverse();
+    }
     const nodes: PhaseNode[] = [];
     for (const knot of walk) {
       const node = nodes[nodes.length - 1];
@@ -806,7 +884,11 @@ function sceneArcs(knots: readonly PhaseKnot[], duration: number) {
       node.first = Math.min(node.first, knot.time);
       node.last = Math.max(node.last, knot.time);
     }
-    return nodes;
+    // Outside the arc's endpoints the inverse clamps to a fixed phase.
+    const left = segments[0].from, right = segments[segments.length - 1].to;
+    if (min < left.x) segments.unshift({ from: { ...left, x: min }, to: left });
+    if (right.x < max) segments.push({ from: right, to: { ...right, x: max } });
+    return { rising, nodes, segments };
   }
 
   // Each turn is shared by two arcs. Splitting at the outgoing edge leaves
@@ -817,27 +899,13 @@ function sceneArcs(knots: readonly PhaseKnot[], duration: number) {
       throw new PhaseRefusal('unavailable', `view-centre x arc endpoint ${x} does not reach its global extremum`);
     }
   }
-  const arcs = changes.map(({ i, sign }, j): PhaseArc => {
+  const arcs = changes.map(({ i, sign }, j) => {
     const next = changes[(j + 1) % changes.length].i;
-    const rising = sign === 1;
-    return { rising, nodes: arcNodes(i, next > i ? next : next + last, rising) };
+    return buildArc(i, next > i ? next : next + last, sign === 1);
   });
-  for (const [i, { nodes }] of arcs.entries()) {
+  for (const [i, { segments }] of arcs.entries()) {
     for (let j = i + 1; j < arcs.length; j++) {
-      const other = arcs[j].nodes;
-      // Check knots in both directions. Outside an arc's own endpoints its
-      // channels are constant, as in the inverse's endpoint clamp.
-      for (const [source, target] of [[nodes, other], [other, nodes]]) {
-        for (const { x, values } of source) {
-          const k = bracket(target, x, point => point.x);
-          const a = target[k], b = target[k + 1];
-          const expected = x <= a.x || b === undefined ? a.values
-            : a.values.map((value, channel) => between(value, b.values[channel], (x - a.x) / (b.x - a.x)));
-          if (!matchesChannels(values, expected)) {
-            throw new PhaseRefusal('unavailable', `scene-driven channels disagree between arcs at view-centre x ${x}`);
-          }
-        }
-      }
+      compareArcChannels(segments, arcs[j].segments, min, max, channels, timeQuantum);
     }
   }
   return { arcs, range: [min, max] as const };
@@ -1002,7 +1070,8 @@ export function buildScenePhase({ report, doc, animation, viewAt, backdrop, page
     if (!source || !positive(duration) || !header || header.backdrop !== backdrop || !validViewport(stage)) {
       return { ok: false, kind: 'unavailable', reason: 'horizontal travel needs a keyed, positive-duration scene camera loop' };
     }
-    const camera = readTrack(header.tracks[animation], duration, stage, `scene camera track ${JSON.stringify(animation)}`, refuse);
+    const rawTrack = header.tracks[animation];
+    const camera = readTrack(rawTrack, duration, stage, `scene camera track ${JSON.stringify(animation)}`, refuse);
     if (!camera.loop) return { ok: false, kind: 'unavailable', reason: 'horizontal travel needs a looping camera track' };
     const steps = binding.backdropSteps;
     const cameraKnots = camera.phaseKnots(steps);
@@ -1110,7 +1179,11 @@ export function buildScenePhase({ report, doc, animation, viewAt, backdrop, page
       throw new PhaseRefusal('unavailable', 'view and scene-driven channels need a continuous loop seam');
     }
     terminal.x = first.x;
-    const { arcs, range } = sceneArcs(knots, duration);
+    const coreTimeUnit = 2 ** Math.max(-149, Math.floor(Math.log2(duration)) - 23);
+    const authoredTimeUnit = isRecord(rawTrack) ? phaseKeyTimeUnits.get(rawTrack) : undefined;
+    const timeQuantum = coreTimeUnit + ((authoredTimeUnit ?? 0) / camera.duration) * duration;
+    const channels = ['view y', 'reciprocal zoom', ...owned.map(({ bone, field }) => `${bone}.${field}`)];
+    const { arcs, range } = sceneArcs(knots, duration, channels, timeQuantum);
     if (rotating) throw new PhaseRefusal('coverage', 'backdrop ancestry needs constant rotation, scale and shear');
     proveOpaqueBackdrop(poseDoc, firstPose.pose, backdrop, pageImages);
 

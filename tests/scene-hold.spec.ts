@@ -696,16 +696,48 @@ const phaseZoom = 16 / 15;
 const phaseHalfTravel = 20;
 const swing = (time: number) => 1 - Math.abs(2 - time);
 const repeatedDuration = 30;
-// Core's compiled key spellings for i * 30 / 18. For a time that does not
-// already name a float32, the compiler stores the float32 at or below it and
-// writes its shortest decimal. The reader's Math.fround recovers that float.
-const repeatedTurns = [
-  0, 1.6666666, 3.3333333, 5, 6.6666665, 8.333333, 10, 11.666666, 13.333333, 15,
-  16.666666, 18.333332, 20, 21.666666, 23.333332, 25, 26.666666, 28.333332, 30,
+const repeatedArc = [-1, -0.5625, 0, 0.5625, 1];
+const segmentsPerArc = repeatedArc.length - 1;
+// Core's compiled spellings of the global quarter-arc times i * 30 / 72.
+// Core reads these shortest decimals as float32. The camera report rounds
+// authored key times to six decimal places, so the grids drift independently.
+const repeatedModelTimes = [
+  0, 0.41666666, 0.8333333, 1.25, 1.6666666, 2.0833333, 2.5, 2.9166665,
+  3.3333333, 3.75, 4.1666665, 4.583333, 5, 5.4166665, 5.833333, 6.25,
+  6.6666665, 7.083333, 7.5, 7.9166665, 8.333333, 8.75, 9.166666, 9.583333,
+  10, 10.416666, 10.833333, 11.25, 11.666666, 12.083333, 12.5, 12.916666,
+  13.333333, 13.75, 14.166666, 14.583333, 15, 15.416666, 15.833333, 16.25,
+  16.666666, 17.083332, 17.5, 17.916666, 18.333332, 18.75, 19.166666, 19.583332,
+  20, 20.416666, 20.833332, 21.25, 21.666666, 22.083332, 22.5, 22.916666,
+  23.333332, 23.75, 24.166666, 24.583332, 25, 25.416666, 25.833332, 26.25,
+  26.666666, 27.083332, 27.5, 27.916666, 28.333332, 28.75, 29.166666, 29.583332,
+  30,
 ];
-const latePeak = 15;
+const latePeak = 15 * segmentsPerArc;
+const channelFloor = 1e-5;
+const repeatedTimeQuantum = 2 ** (Math.floor(Math.log2(repeatedDuration)) - 23) + 1e-6;
+const bumpSpan = Math.min(
+  Math.fround(repeatedModelTimes[latePeak]) - Math.fround(repeatedModelTimes[latePeak - 1]),
+  Math.fround(repeatedModelTimes[latePeak + 1]) - Math.fround(repeatedModelTimes[latePeak]),
+);
+// With zero neighbours, the largest adjacent slope is bump / bumpSpan.
+// Solve bump = 2 * (channelFloor + bump / bumpSpan * repeatedTimeQuantum).
+// Seven significant digits give this key its shortest float32 spelling.
+const foregroundBump = Number((2 * channelFloor / (1 - 2 * repeatedTimeQuantum / bumpSpan)).toPrecision(7));
 type PhaseVariant = 'symmetric' | 'disagreeing-arcs' | 'off-grid-rotation' | 'curve-reversal'
   | 'repeated' | 'repeated-disagreeing-channel' | 'repeated-short-cycle';
+
+function repeatedCameraKeys(shortCycle = false) {
+  return repeatedModelTimes.map((_, i) => {
+    const arc = Math.floor(i / segmentsPerArc);
+    const knot = i % segmentsPerArc;
+    const value = arc % 2 === 0 ? repeatedArc[knot] : repeatedArc[segmentsPerArc - knot];
+    return {
+      time: Number((i * repeatedDuration / (repeatedModelTimes.length - 1)).toFixed(6)),
+      value: shortCycle && i === latePeak ? 0.9 : value,
+    };
+  });
+}
 
 function linearSample(keys: readonly { time: number; value: number }[], time: number) {
   const next = keys.findIndex(key => key.time > time);
@@ -726,20 +758,19 @@ async function plantPhaseFixture(page: Page, variant: PhaseVariant = 'symmetric'
   const bone = (name: string) => idle.bones.find(row => row.name === name)!;
   const repeated = variant.startsWith('repeated');
   const duration = repeated ? repeatedDuration : idle.duration;
-  const turns = (repeated ? repeatedTurns : [0, 2, 4]).map((time, i) => ({
-    time,
-    value: i % 2 === 0 ? -1 : variant === 'repeated-short-cycle' && i === latePeak ? 0.9 : 1,
-  }));
+  const cameraKeys = repeated ? repeatedCameraKeys(variant === 'repeated-short-cycle')
+    : [0, 2, 4].map(time => ({ time, value: swing(time) }));
+  const modelKeys = repeated ? cameraKeys.map(({ value }, i) => ({ time: repeatedModelTimes[i], value })) : cameraKeys;
   idle.duration = duration;
-  const backdropX = turns.map(({ time, value }) => ({
+  const backdropX = modelKeys.map(({ time, value }) => ({
     time: Math.fround(time), value: Math.fround(2 * value),
   }));
   for (const [name, x, y] of [['backdrop', 2, 0], ['foreground', 3, 0], ['actor:placement', 5, -4]] as const) {
     bone(name).timelines = [{
       name: 'translate',
-      keys: turns.map(({ time, value }, i) => ({
+      keys: modelKeys.map(({ time, value }, i) => ({
         time, x: x * value,
-        y: variant === 'repeated-disagreeing-channel' && name === 'foreground' && i === latePeak ? 2 : y * value,
+        y: variant === 'repeated-disagreeing-channel' && name === 'foreground' && i === latePeak ? foregroundBump : y * value,
       })),
     }];
   }
@@ -766,7 +797,7 @@ async function plantPhaseFixture(page: Page, variant: PhaseVariant = 'symmetric'
   const camera = report.camera!;
   const stockQuad = camera.tracks.idle.frames[0].backdrop_quad;
   const keys: { t: number; pan: number[]; zoom: number; curve?: number[] }[] =
-    turns.map(({ time: t, value }) => ({ t, pan: [phaseHalfTravel * value, 19 * value], zoom: phaseZoom }));
+    cameraKeys.map(({ time: t, value }) => ({ t, pan: [phaseHalfTravel * value, 19 * value], zoom: phaseZoom }));
   if (variant === 'curve-reversal') {
     // The rising key interval stays inside the global range but reverses
     // direction in its interior. A key-endpoint-only check would miss it.
@@ -777,7 +808,7 @@ async function plantPhaseFixture(page: Page, variant: PhaseVariant = 'symmetric'
     return { frame, authored_time, compiled_time: authored_time / duration * duration };
   }) : camera.tracks.idle.frames;
   const coverageRows = sampleTimes.map(({ frame, compiled_time, authored_time }) => {
-    const progress = repeated ? linearSample(turns, authored_time) : swing(compiled_time);
+    const progress = repeated ? linearSample(cameraKeys, authored_time) : swing(compiled_time);
     const pan = [phaseHalfTravel * progress, 19 * progress];
     const [x, y] = pan.map(value => 64 + value);
     const view = [x - 60, y - 60, x + 60, y + 60];
@@ -956,24 +987,31 @@ test('nine exact-minimum swings match the single swing and resume forward on a l
   const compare = [{ seek: 0.25 }, { ...pointer(0), ...enter }, pointer(0.5), pointer(1)];
   const baseline = await trace(page, { ...options, ...single }, compare);
 
-  const peak = repeatedTurns[latePeak], nextTrough = repeatedTurns[latePeak + 1];
+  const cameraKeys = repeatedCameraKeys();
+  const peak = cameraKeys[latePeak].time;
   const lateStart = peak + 0.4;
-  const lateCentre = (peak + nextTrough) / 2;
+  const lateCentre = cameraKeys[latePeak + segmentsPerArc / 2].time;
+  const lateEnd = cameraKeys[latePeak + segmentsPerArc].time;
   const run = await trace(page, { ...options, ...repeated }, [
     ...compare, leave, { seek: lateStart }, { ...enter, pointer: { x: 0.5, y: 0.5 } }, pointer(0.5), leave,
     { advance: 0.2 }, { advance: 0.1 },
   ]);
   for (const [i, x] of [-20, 0, 20].entries()) {
     const original = baseline[i + 1], actual = run[i + 1];
+    const knot = i * segmentsPerArc / 2;
     checkPhaseView(original, i, x);
-    checkPhaseView(actual, i * repeatedTurns[1] / 2, x);
+    checkPhaseView(actual, cameraKeys[knot].time, x);
     expect(actual.entry.trackTime).toBe(original.entry.trackTime);
+    // At these three x coordinates the report and stored key times differ
+    // by at most 0.4 μs. The owned translations move at under 7 units/s,
+    // giving under 3e-6 projected px at this zoom within the pose allowance.
+    expect(Math.abs(cameraKeys[knot].time - Math.fround(repeatedModelTimes[knot]))).toBeLessThan(0.4e-6);
     checkPose(actual, { slots: original.draw.slots, bones: original.bones }, `single vs repeated at x=${x}`, 1e-5);
     if (x !== 0) expect(backdropMargin(actual)).toBeCloseTo(0, 7);
   }
 
   const [outside, entered, centred, released, resumed, forward] = run.slice(-6);
-  const returnX = (time: number) => 20 - 40 * (time - peak) / (nextTrough - peak);
+  const returnX = (time: number) => phaseHalfTravel * linearSample(cameraKeys, time);
   checkPhaseView(outside, lateStart, returnX(lateStart));
   checkPhaseView(entered, lateStart, returnX(lateStart));
   expect(entered.draw.slots).toEqual(outside.draw.slots);
@@ -985,6 +1023,9 @@ test('nine exact-minimum swings match the single swing and resume forward on a l
   const resumedAt = lateCentre + 0.2 - transitionMs / 2000;
   checkPhaseView(resumed, resumedAt, returnX(resumedAt));
   checkPhaseView(forward, resumedAt + 0.1, returnX(resumedAt + 0.1));
+  expect(phase(resumed)).toBeGreaterThan(phase(released));
+  expect(phase(forward)).toBeGreaterThan(phase(resumed));
+  expect(phase(forward)).toBeLessThan(lateEnd);
   expect(displayedView(forward).x).toBeLessThan(displayedView(resumed).x);
 
   const stock = await reference(page, run.slice(-6), repeated);
@@ -997,8 +1038,26 @@ test('nine exact-minimum swings match the single swing and resume forward on a l
 
 test('pointer scene phase names a channel that disagrees in just one swing', async ({ page }) => {
   const input = await plantPhaseFixture(page, 'repeated-disagreeing-channel');
-  await expect(trace(page, { ...opts, ...input, ...phaseOpts }, [{}]))
-    .rejects.toThrow(/COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE:.*(?:channels?.*(?:disagree|differ)|same x)/i);
+  const error = await trace(page, { ...opts, ...input, ...phaseOpts }, [{}]).catch((error: unknown) => error);
+  expect(error).toBeInstanceOf(Error);
+  const { message } = error as Error;
+  expect(message).toContain('COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE:');
+  const number = /(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)/.source;
+  const diagnostic = message.match(new RegExp([
+    /view-centre x /, /\. foreground\.y values /, / and /, /, difference /, /, allowed tolerance /,
+  ].map(field => field.source + number).join('')));
+  expect(diagnostic, message).not.toBeNull();
+  const [x, first, second, diff, tolerance] = diagnostic!.slice(1).map(Number);
+  const [zero, bumped] = [first, second].sort((a, b) => a - b);
+  const storedBump = Math.fround(foregroundBump);
+  const localBound = channelFloor + storedBump / bumpSpan * repeatedTimeQuantum;
+  expect(Math.abs(x - phaseHalfTravel)).toBeLessThan(1e-4);
+  expect(zero).toBe(0);
+  // The first offending union knot can be just below the peak's x.
+  expect(Math.abs(bumped - storedBump)).toBeLessThan(3e-10);
+  expect(diff).toBeCloseTo(bumped - zero, 13);
+  expect(tolerance).toBeCloseTo(localBound, 12);
+  expect(diff / tolerance).toBeCloseTo(2, 4);
 });
 
 test('pointer scene phase names a swing that stops short of the common extremum', async ({ page }) => {
