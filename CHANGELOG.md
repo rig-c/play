@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.30.0
+
+### Read before upgrading
+
+* **A Fixed take can hold its scene on hover.** `mountComposedTake` accepts `hoverHold?: boolean`. Omitted, nothing changes: Parallax holds as in 1.29.0, Fixed and Pan do not. `hoverHold: true` with `camera: 'fixed'` holds the scene-driven timelines while the pointer is on the take and resumes on leave, with no pointer displacement. It needs the same scene hold binding Parallax needs; without one the mount is refused with `COMPOSED_HOVER_HOLD_UNAVAILABLE`, naming what is missing. `hoverHold: true` with Pan is refused with `COMPOSED_HOVER_HOLD_UNSUPPORTED_MODE`. `hoverHold: false` turns the Parallax hold off. `COMPOSED_BACKDROP_COVERAGE` is unchanged.
+* **Built against `@rig-c/core` 3.12.0.** Play now uses core's exported `f32` for stored float32 key times, pan and zoom instead of its own copy. The values are bit-identical, and posed frames and captures match 1.29.0.
+
+### Features
+
+* **composed take:** allow hover hold with a fixed camera. New option `hoverHold` on `ComposedTakeOptions` and two refusal codes, `COMPOSED_HOVER_HOLD_UNSUPPORTED_MODE` and `COMPOSED_HOVER_HOLD_UNAVAILABLE` ([#317](https://github.com/rig-c/play/pull/317), closes [#316](https://github.com/rig-c/play/issues/316)).
+
+### Build
+
+* move `@rig-c/core` to 3.12.0 and `@rig-c/parts` to 2.70.0, and use core's `f32` in the scene camera ([#313](https://github.com/rig-c/play/pull/313), closes [#306](https://github.com/rig-c/play/issues/306)).
+
+### Tests and tooling
+
+* unused-code lint (ESLint) at pre-commit and in `bun run lint` ([#315](https://github.com/rig-c/play/pull/315), closes [#314](https://github.com/rig-c/play/issues/314)).
+* await the first Pan frame on mount in the composed-take spec ([#312](https://github.com/rig-c/play/pull/312)).
+
 ## 1.29.0
 
 ### Read before upgrading
