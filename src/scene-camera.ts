@@ -772,7 +772,7 @@ function effectiveChannels(source: CompiledDocument['animations'][number], bindi
 type PhaseKnot = { time: number; x: number; values: readonly number[] };
 type PhaseNode = { x: number; first: number; last: number; values: readonly number[] };
 type PhaseArc = { rising: boolean; nodes: readonly PhaseNode[] };
-type PhaseSegment = { from: PhaseKnot; to: PhaseKnot };
+type PhaseSegment = { from: PhaseKnot; to: PhaseKnot; slopes: readonly number[] };
 
 const SCENE_PHASE_CHANNEL_TOLERANCE = 1e-5;
 const SCENE_PHASE_ENDPOINT_TOLERANCE = 1e-5;
@@ -796,6 +796,51 @@ function between(a: number, b: number, u: number): number {
   return a + (b - a) * u;
 }
 
+function phaseSlopeWindows(knots: readonly PhaseKnot[], duration: number, timeQuantum: number) {
+  const count = knots.length - 1;
+  // A range maximum tree lets overlapping windows reuse the same compiled
+  // slopes, including stationary x intervals and both sides of the seam.
+  const tree: number[][] = new Array(2 * count);
+  for (let i = 0; i < count; i++) {
+    const from = knots[i], to = knots[i + 1];
+    tree[count + i] = from.values.map((value, channel) => Math.abs(to.values[channel] - value) / (to.time - from.time));
+  }
+  for (let i = count - 1; i > 0; i--) {
+    tree[i] = tree[2 * i].map((slope, channel) => Math.max(slope, tree[2 * i + 1][channel]));
+  }
+
+  return (first: number, last: number): readonly number[] => {
+    const slopes = knots[0].values.map(() => 0);
+    function includeNode(index: number) {
+      for (const [channel, slope] of tree[index].entries()) slopes[channel] = Math.max(slopes[channel], slope);
+    }
+    function includeRange(from: number, to: number) {
+      if (!(from < to && to > 0 && from < duration)) return;
+      const start = bracket(knots, from, knot => knot.time);
+      const end = bracket(knots, to, knot => knot.time);
+      const pastEnd = knots[end].time < to ? Math.min(count, end + 1) : end;
+      for (let left = start + count, right = pastEnd + count; left < right; left >>>= 1, right >>>= 1) {
+        if (left % 2 === 1) includeNode(left++);
+        if (right % 2 === 1) includeNode(--right);
+      }
+    }
+
+    // Indices retain the loop copy while the bounds use original compiled
+    // times. Split at the seam without subtracting unwrapped knot times.
+    const from = knots[first % count].time - timeQuantum;
+    const to = knots[last % count].time + timeQuantum;
+    if (Math.floor(first / count) !== Math.floor(last / count)) {
+      includeRange(from, duration);
+      includeRange(0, to);
+    } else {
+      includeRange(from, to);
+      if (from < 0) includeRange(duration + from, duration);
+      if (to > duration) includeRange(0, to - duration);
+    }
+    return slopes;
+  };
+}
+
 function compareArcChannels(
   a: readonly PhaseSegment[], b: readonly PhaseSegment[], min: number, max: number,
   channels: readonly string[], timeQuantum: number,
@@ -806,11 +851,6 @@ function compareArcChannels(
     return between(from.values[channel], to.values[channel], (x - from.x) / (to.x - from.x));
   }
 
-  function slope({ from, to }: PhaseSegment, channel: number): number {
-    const seconds = Math.abs(to.time - from.time);
-    return seconds === 0 ? 0 : Math.abs(to.values[channel] - from.values[channel]) / seconds;
-  }
-
   // Walk the union of both arcs' x boundaries. The difference is affine
   // inside each interval and its allowance is constant for that segment pair.
   let i = 0, j = 0, left = min;
@@ -819,8 +859,9 @@ function compareArcChannels(
     const right = Math.min(first.to.x, second.to.x);
     const boundaries = [left, right];
     for (const [channel, name] of channels.entries()) {
-      const maxSlope = Math.max(slope(first, channel), slope(second, channel));
-      const tolerance = SCENE_PHASE_CHANNEL_TOLERANCE + maxSlope * timeQuantum;
+      const maxSlope = Math.max(first.slopes[channel], second.slopes[channel]);
+      // Each arc can contribute a separate timing error of up to Q.
+      const tolerance = SCENE_PHASE_CHANNEL_TOLERANCE + 2 * (maxSlope * timeQuantum);
       for (const x of boundaries) {
         const firstValue = valueAt(first, x, channel), secondValue = valueAt(second, x, channel);
         const difference = Math.abs(firstValue - secondValue);
@@ -855,9 +896,12 @@ function sceneArcs(knots: readonly PhaseKnot[], duration: number, channels: read
     throw new PhaseRefusal('unavailable', 'view-centre x has an invalid travel range');
   }
 
+  const slopesInWindow = phaseSlopeWindows(knots, duration, timeQuantum);
+  const segmentSlopes = knots.slice(0, last).map((_, i) => slopesInWindow(i, i + 1));
   function buildArc(start: number, end: number, rising: boolean): PhaseArc & { segments: PhaseSegment[] } {
     const walk: PhaseKnot[] = [];
     const segments: PhaseSegment[] = [];
+    let lastMovingEnd = start;
     for (let index = start; index <= end; index++) {
       const i = index % last;
       const knot = knots[i];
@@ -865,7 +909,11 @@ function sceneArcs(knots: readonly PhaseKnot[], duration: number, channels: read
       // Use the original compiled interval for slope, including the terminal
       // knot at the seam and the adjacent end of any plateau.
       const next = knots[i + 1];
-      if (index < end && knot.x !== next.x) segments.push(rising ? { from: knot, to: next } : { from: next, to: knot });
+      if (index < end && knot.x !== next.x) {
+        const slopes = segmentSlopes[i];
+        segments.push(rising ? { from: knot, to: next, slopes } : { from: next, to: knot, slopes });
+        lastMovingEnd = index + 1;
+      }
     }
     if (!rising) {
       walk.reverse();
@@ -884,10 +932,17 @@ function sceneArcs(knots: readonly PhaseKnot[], duration: number, channels: read
       node.first = Math.min(node.first, knot.time);
       node.last = Math.max(node.last, knot.time);
     }
-    // Outside the arc's endpoints the inverse clamps to a fixed phase.
+    // A clamp keeps x fixed. Its nominal phase can still be anywhere on the
+    // endpoint plateau, and the timing error can reach beyond that plateau.
     const left = segments[0].from, right = segments[segments.length - 1].to;
-    if (min < left.x) segments.unshift({ from: { ...left, x: min }, to: left });
-    if (right.x < max) segments.push({ from: right, to: { ...right, x: max } });
+    if (min < left.x) {
+      const slopes = rising ? slopesInWindow(start, start) : slopesInWindow(lastMovingEnd, end);
+      segments.unshift({ from: { ...left, x: min }, to: left, slopes });
+    }
+    if (right.x < max) {
+      const slopes = rising ? slopesInWindow(lastMovingEnd, end) : slopesInWindow(start, start);
+      segments.push({ from: right, to: { ...right, x: max }, slopes });
+    }
     return { rising, nodes, segments };
   }
 
