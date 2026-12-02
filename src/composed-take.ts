@@ -40,19 +40,22 @@ interface TakeOptions {
 }
 
 type TakeLoop = { loop: true; sceneReportUrl?: string } | { loop: boolean; sceneReportUrl: string };
-type LegacyTakeOptions = TakeOptions & TakeLoop & { slots: Bindings; planes?: never; autoSweep?: never; transitionMs?: never; pointerTurn?: never };
+type LegacyTakeOptions = TakeOptions & TakeLoop & { slots: Bindings; planes?: never; autoSweep?: never; transitionMs?: never; pointerTurn?: never; hoverHold?: never };
 export type ComposedTakeOptions = TakeOptions & TakeLoop & {
   planes: Readonly<Record<string, ComposedPlane>>;
   autoSweep?: { periodSeconds: number; maxDisplacement: Point };
   transitionMs?: number;
   /** Blend compiled turn dials into the Parallax handoff by default. Set false for camera-only control. */
   pointerTurn?: boolean;
+  /** Hold the authored scene phase on hover. Defaults to enabled in Parallax only. */
+  hoverHold?: boolean;
 };
 type RuntimeTakeOptions = LegacyTakeOptions | (ComposedTakeOptions & { slots?: never });
 
 type Refusal = 'COMPOSED_STAGE_REQUIRED' | 'COMPOSED_LOOP_REQUIRED' | 'COMPOSED_SLOT_PARTITION'
   | 'COMPOSED_CROSS_PLANE_CLIP' | 'COMPOSED_BACKDROP_COVERAGE' | 'COMPOSED_INVALID_DISPLACEMENT'
-  | 'COMPOSED_INVALID_CAMERA' | 'COMPOSED_PLATE_TRACK' | SceneCameraRefusal;
+  | 'COMPOSED_INVALID_CAMERA' | 'COMPOSED_PLATE_TRACK' | 'COMPOSED_HOVER_HOLD_UNSUPPORTED_MODE'
+  | 'COMPOSED_HOVER_HOLD_UNAVAILABLE' | SceneCameraRefusal;
 
 export class ComposedTakeError extends Error {
   constructor(readonly code: Refusal, detail: string, cause?: unknown) {
@@ -742,6 +745,13 @@ export function mountComposedTake(root: HTMLElement, options: ComposedTakeOption
 export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeOptions): Promise<MountedTake> {
   const initial = options.camera ?? 'fixed';
   checkMode(initial);
+  const { hoverHold } = options;
+  function checkHoverHoldMode(mode: CameraMode): void {
+    if (hoverHold === true && mode === 'pan') {
+      throw new ComposedTakeError('COMPOSED_HOVER_HOLD_UNSUPPORTED_MODE', 'Pan does not support hover-hold');
+    }
+  }
+  checkHoverHoldMode(initial);
   const { loop, sceneReportUrl } = options;
   if (loop !== true && (loop !== false || sceneReportUrl === undefined)) {
     throw new ComposedTakeError('COMPOSED_LOOP_REQUIRED', 'declare the existing take as loop: true');
@@ -839,11 +849,21 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     let skin: string | undefined;
     let externalAdjust = false;
 
-    function configureScene(next: CameraMode, animation: string | null, loop: boolean, time: number, reset = false): boolean {
-      if (!reset && scene.mode === next && scene.animation === animation && scene.loop === loop) return false;
+    function requireFixedHold(next: CameraMode, binding: SceneHoldBinding): void {
+      if (next !== 'fixed' || hoverHold !== true || binding.behavior === 'hold') return;
+      const detail = binding.behavior === 'refused' ? binding.reason : 'the take needs a digest-bound scene_driven binding';
+      throw new ComposedTakeError('COMPOSED_HOVER_HOLD_UNAVAILABLE', detail);
+    }
+
+    function configureScene(next: CameraMode, animation: string | null, loop: boolean, time: number,
+      reset = false, selecting = false): boolean {
+      if (!reset && scene.mode === next && scene.animation === animation && scene.loop === loop) {
+        if (selecting) requireFixedHold(next, scene.binding);
+        return false;
+      }
       const wasHolding = scene.clock !== null;
       let binding: SceneHoldBinding = { behavior: 'additive' };
-      if (next === 'parallax' && animation !== null) {
+      if (next !== 'pan' && (hoverHold ?? next === 'parallax') && animation !== null) {
         const key = JSON.stringify([animation, loop]);
         binding = bindings.get(key) ?? bindSceneHold(report, (assets.document as ReadDocument).doc, animation,
           bound?.sample(animation, { basis: 'compiled', seconds: 0 }) ?? null, loop, driftEvidence?.backdrop, dialBones);
@@ -856,12 +876,13 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
           binding = { behavior: 'refused', reason: 'backdrop depends on an external player local adjustment' };
         }
       }
+      if (selecting) requireFixedHold(next, binding);
       scene = { mode: next, animation, loop, binding,
         clock: binding.behavior === 'hold' ? createSceneClock(time, transitionSeconds, hover !== undefined) : null };
       return wasHolding || scene.clock !== null;
     }
 
-    configureScene(initial, initialAnimation, loop, 0, true);
+    configureScene(initial, initialAnimation, loop, 0, true, true);
     let turnInput = { weight: 0, pointer: NEUTRAL };
     let posedTurnInput = turnInput;
     let turnValues: readonly TurnValue[] = [];
@@ -1129,11 +1150,11 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       }
     }
 
-    function syncPose(next: CameraMode): void {
-      syncTurn(next);
+    function syncPose(next: CameraMode, selecting = false): void {
       const entry = poser.entry();
       const changed = configureScene(next, entry?.animation ?? null, entry?.loop ?? false, entry?.trackTime ?? 0,
-        changedExternalAdjust(poser));
+        changedExternalAdjust(poser), selecting);
+      syncTurn(next);
       // Paused, held or zero-time steps may retain the prior pose.
       syncAdjust(poser, changed);
     }
@@ -1237,7 +1258,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     }
 
     function select(next: CameraMode, switching: boolean, allowFallback: boolean): void {
-      syncPose(next);
+      syncPose(next, switching);
       const entry = bound && poser.entry();
       const backdropSteps = scene.binding.behavior === 'hold' ? scene.binding.backdropSteps : undefined;
       const view = entry?.animation ? cameraFor(entry.animation, scene.clock?.phase ?? entry.animationTime, entry.loop, backdropSteps) : null;
@@ -1251,12 +1272,14 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
           || next === 'fixed' || (!named && !view && !allowFallback)) throw error;
         // Check the authored Fixed mode independently before presenting it.
         try {
-          syncPose('fixed');
+          syncPose('fixed', true);
           const fixed = currentFrame(named, drawingKeyed);
-          const fixedView = entry?.animation ? cameraFor(entry.animation, entry.animationTime, entry.loop) : null;
+          const fixedSteps = scene.binding.behavior === 'hold' ? scene.binding.backdropSteps : undefined;
+          const fixedView = entry?.animation ? cameraFor(entry.animation, scene.clock?.phase ?? entry.animationTime, entry.loop, fixedSteps) : null;
           drawMode(fixed.frame, fixed.backdrop, 'fixed', true, fixedView, named);
         } catch (fixedError) {
           canvas.style.visibility = 'hidden';
+          if (fixedError instanceof ComposedTakeError && fixedError.code === 'COMPOSED_HOVER_HOLD_UNAVAILABLE') throw error;
           throw fixedError;
         }
         refusal = error;
@@ -1280,12 +1303,14 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       if (disposed || stopped) return;
       try {
         checkMode(next);
+        checkHoverHoldMode(next);
         measure();
         select(next, true, false);
         refusal = null;
       } catch (error) {
         if (error instanceof ComposedTakeError) refusal = error;
-        if ((namedInput || drawingKeyed) && next === 'fixed') canvas.style.visibility = 'hidden';
+        if ((namedInput || drawingKeyed) && next === 'fixed'
+          && (!(error instanceof ComposedTakeError) || error.code !== 'COMPOSED_HOVER_HOLD_UNAVAILABLE')) canvas.style.visibility = 'hidden';
         throw error;
       }
     }
@@ -1343,8 +1368,8 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       if (!(box.width > 0 && box.height > 0)) return;
       if (namedInput || scene.clock) {
         if (namedInput && autoStart) syncCamera(window.performance.now());
-        if (hover === undefined && mode === 'parallax') {
-          if (namedInput) handoff.enter();
+        if (hover === undefined) {
+          if (namedInput && mode === 'parallax') handoff.enter();
           scene.clock?.aim(true);
         }
         hover = event.pointerId;

@@ -861,6 +861,7 @@ const CONSUMER_SOURCE = [
   "const options: ComposedTakeOptions = { modelUrl: '/take/skeleton.model.json', animation: 'idle', loop: true, planes: { backdrop, figure: { role: 'figure', slots: ['body'] } } };",
   "export async function mountNamed(root: HTMLElement, mode: CameraMode): Promise<MountedTake> { const take = await mountComposedTake(root, { ...options, camera: mode }); const player: RigPlayer = take.player; const refusal: ComposedTakeError | null = take.refusal; void player; void refusal; return take; }",
   "export const mountOneShot = (root: HTMLElement) => mountComposedTake(root, { ...options, sceneReportUrl: '/take/scene.json', loop: false });",
+  "export const mountFixedHold = (root: HTMLElement) => mountComposedTake(root, { ...options, camera: 'fixed', sceneReportUrl: '/take/scene.json', hoverHold: true });",
   'export function drawAuthored(renderer: CanvasRenderer, pose: PosedFrame, report: unknown, assets: ModelAssets, sha256: string): SceneCameraFrame | null {',
   '  const bound: BoundSceneCamera | null = bindSceneCamera(report, { sha256, stage: assets.stage, animations: assets.animations });',
   "  const clock: SceneCameraClock = { endpoint: 'terminal' };",
