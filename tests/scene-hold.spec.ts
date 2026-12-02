@@ -982,9 +982,12 @@ test('nine exact-minimum swings match the single swing and resume forward on a l
   const transitionMs = 20;
   const options = { ...opts, ...phaseOpts, transitionMs };
   const pointer = (x: number) => ({ pointerEvent: 'pointermove', pointer: { x, y: 0.5 }, advance: 0.3 } as const);
-  // Both takes retain the public idle's life keys. Keep the comparison within
-  // those keys on both clocks so the full pose can be compared at the same life time.
-  const compare = [{ seek: 0.25 }, { ...pointer(0), ...enter }, pointer(0.5), pointer(1)];
+  // Anchor each comparison inside the first rising arc. The left extremum
+  // sits on the loop seam, where either adjacent arc can be closer on the rounded grid.
+  // Keep the life times paired between the single and repeated takes.
+  const compare = [0, 0.5, 1].flatMap((x, i) => [
+    { seek: 0.25 }, { ...pointer(x), ...enter, advance: (i + 1) * 0.3 }, leave,
+  ]);
   const baseline = await trace(page, { ...options, ...single }, compare);
 
   const cameraKeys = repeatedCameraKeys();
@@ -993,11 +996,11 @@ test('nine exact-minimum swings match the single swing and resume forward on a l
   const lateCentre = cameraKeys[latePeak + segmentsPerArc / 2].time;
   const lateEnd = cameraKeys[latePeak + segmentsPerArc].time;
   const run = await trace(page, { ...options, ...repeated }, [
-    ...compare, leave, { seek: lateStart }, { ...enter, pointer: { x: 0.5, y: 0.5 } }, pointer(0.5), leave,
+    ...compare, { seek: lateStart }, { ...enter, pointer: { x: 0.5, y: 0.5 } }, pointer(0.5), leave,
     { advance: 0.2 }, { advance: 0.1 },
   ]);
   for (const [i, x] of [-20, 0, 20].entries()) {
-    const original = baseline[i + 1], actual = run[i + 1];
+    const original = baseline[i * 3 + 1], actual = run[i * 3 + 1];
     const knot = i * segmentsPerArc / 2;
     checkPhaseView(original, i, x);
     checkPhaseView(actual, cameraKeys[knot].time, x);
