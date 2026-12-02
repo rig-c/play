@@ -109,10 +109,10 @@ function unshifted(row: Frame, name: string) {
   return slot.points.map((value, i) => value - (i % 2 === 0 ? shift.x : shift.y));
 }
 
-function checkPose(row: Frame, expected: Reference, label: string) {
+function checkPose(row: Frame, expected: Pick<Reference, 'slots' | 'bones'>, label: string, tolerance = 0.001) {
   expect(row.draw.slots.map(slot => slot.name), label).toEqual(expected.slots.map(slot => slot.name));
-  for (const slot of expected.slots) close(unshifted(row, slot.name), slot.points, `${label} drawn ${slot.name}`);
-  for (const [name, origin] of Object.entries(expected.bones)) close(row.bones[name], origin, `${label} world ${name}`);
+  for (const slot of expected.slots) close(unshifted(row, slot.name), slot.points, `${label} drawn ${slot.name}`, tolerance);
+  for (const [name, origin] of Object.entries(expected.bones)) close(row.bones[name], origin, `${label} world ${name}`, tolerance);
 }
 
 const easedRate = (u: number) => u * u * (3 - 2 * u);
@@ -695,22 +695,52 @@ test('gives the pointer a bound dial while keeping its authored scene or life ph
 const phaseZoom = 16 / 15;
 const phaseHalfTravel = 20;
 const swing = (time: number) => 1 - Math.abs(2 - time);
-type PhaseVariant = 'symmetric' | 'disagreeing-arcs' | 'off-grid-rotation' | 'curve-reversal';
+const repeatedDuration = 30;
+// Core's compiled key spellings for i * 30 / 18. For a time that does not
+// already name a float32, the compiler stores the float32 at or below it and
+// writes its shortest decimal. The reader's Math.fround recovers that float.
+const repeatedTurns = [
+  0, 1.6666666, 3.3333333, 5, 6.6666665, 8.333333, 10, 11.666666, 13.333333, 15,
+  16.666666, 18.333332, 20, 21.666666, 23.333332, 25, 26.666666, 28.333332, 30,
+];
+const latePeak = 15;
+type PhaseVariant = 'symmetric' | 'disagreeing-arcs' | 'off-grid-rotation' | 'curve-reversal'
+  | 'repeated' | 'repeated-disagreeing-channel' | 'repeated-short-cycle';
+
+function linearSample(keys: readonly { time: number; value: number }[], time: number) {
+  const next = keys.findIndex(key => key.time > time);
+  if (next === 0) return keys[0].value;
+  if (next === -1) return keys[keys.length - 1].value;
+  const a = keys[next - 1], b = keys[next];
+  return a.value + (b.value - a.value) * ((time - a.time) / (b.time - a.time));
+}
 
 // Derive test-only pairs from the public Parts/Core fixture. Reuse its image
 // page and life tracks. Generate the camera keys and 12 Hz rows for the new
 // swing, then bind its exact model bytes. The original Parts pair stays intact.
 async function plantPhaseFixture(page: Page, variant: PhaseVariant = 'symmetric') {
   type BoneKeys = { name: string; timelines: { name: string; keys: unknown[] }[] };
-  const model: { animations: { name: string; bones: BoneKeys[] }[] } =
+  const model: { animations: { name: string; duration: number; bones: BoneKeys[] }[] } =
     JSON.parse(await readFile(join(fixtureRoot, 'scene-hold', 'skeleton.model.json'), 'utf8'));
   const idle = model.animations.find(row => row.name === 'idle')!;
   const bone = (name: string) => idle.bones.find(row => row.name === name)!;
-  const turns = [0, 2, 4];
+  const repeated = variant.startsWith('repeated');
+  const duration = repeated ? repeatedDuration : idle.duration;
+  const turns = (repeated ? repeatedTurns : [0, 2, 4]).map((time, i) => ({
+    time,
+    value: i % 2 === 0 ? -1 : variant === 'repeated-short-cycle' && i === latePeak ? 0.9 : 1,
+  }));
+  idle.duration = duration;
+  const backdropX = turns.map(({ time, value }) => ({
+    time: Math.fround(time), value: Math.fround(2 * value),
+  }));
   for (const [name, x, y] of [['backdrop', 2, 0], ['foreground', 3, 0], ['actor:placement', 5, -4]] as const) {
     bone(name).timelines = [{
       name: 'translate',
-      keys: turns.map(time => ({ time, x: x * swing(time), y: y * swing(time) })),
+      keys: turns.map(({ time, value }, i) => ({
+        time, x: x * value,
+        y: variant === 'repeated-disagreeing-channel' && name === 'foreground' && i === latePeak ? 2 : y * value,
+      })),
     }];
   }
   const report = await readReport();
@@ -736,23 +766,28 @@ async function plantPhaseFixture(page: Page, variant: PhaseVariant = 'symmetric'
   const camera = report.camera!;
   const stockQuad = camera.tracks.idle.frames[0].backdrop_quad;
   const keys: { t: number; pan: number[]; zoom: number; curve?: number[] }[] =
-    turns.map(t => ({ t, pan: [phaseHalfTravel * swing(t), 19 * swing(t)], zoom: phaseZoom }));
+    turns.map(({ time: t, value }) => ({ t, pan: [phaseHalfTravel * value, 19 * value], zoom: phaseZoom }));
   if (variant === 'curve-reversal') {
     // The rising key interval stays inside the global range but reverses
     // direction in its interior. A key-endpoint-only check would miss it.
     keys[0].curve = [0.5, 45, 1.5, -45, 0.5, 42.75, 1.5, -42.75, 0.5, 0.9375, 1.5, 0.9375];
   }
-  const coverageRows = camera.tracks.idle.frames.map(({ frame, compiled_time, authored_time }) => {
-    const progress = swing(compiled_time);
+  const sampleTimes = repeated ? Array.from({ length: duration * 12 + 1 }, (_, frame) => {
+    const authored_time = frame / 12;
+    return { frame, authored_time, compiled_time: authored_time / duration * duration };
+  }) : camera.tracks.idle.frames;
+  const coverageRows = sampleTimes.map(({ frame, compiled_time, authored_time }) => {
+    const progress = repeated ? linearSample(turns, authored_time) : swing(compiled_time);
     const pan = [phaseHalfTravel * progress, 19 * progress];
     const [x, y] = pan.map(value => 64 + value);
     const view = [x - 60, y - 60, x + 60, y + 60];
-    const backdrop_quad = stockQuad.map(([a, b]) => [a + 2 * progress, b]);
+    const offset = repeated ? linearSample(backdropX, compiled_time) : 2 * progress;
+    const backdrop_quad = stockQuad.map(([a, b]) => [a + offset, b]);
     return { frame, compiled_time, authored_time, pan, zoom: phaseZoom, view, backdrop_quad };
   });
   camera.model_sha256 = createHash('sha256').update(body).digest('hex');
-  const generated = { ...report, camera: { ...camera,
-    tracks: { ...camera.tracks, idle: { ...camera.tracks.idle, keys, frames: coverageRows } },
+  const generated = { ...report, idle_duration: duration, camera: { ...camera,
+    tracks: { ...camera.tracks, idle: { ...camera.tracks.idle, duration, compiled_duration: duration, keys, frames: coverageRows } },
   } };
   if (variant === 'curve-reversal') {
     const samples = await page.evaluate(args => (window as SceneHoldWindow).sceneHoldTest.sampleCompiledKey(
@@ -908,6 +943,68 @@ test('pointer scene phase chooses the closer return arc and resumes forward acro
   checkPhaseView(partial, partialPhase, partialX);
   checkPhaseView(releasedEarly, partialPhase, partialX);
   checkPhaseView(resumedEarly, partialPhase + 0.2, partialX + 4);
+});
+
+test('nine exact-minimum swings match the single swing and resume forward on a late return arc', async ({ page }) => {
+  const single = await plantPhaseFixture(page);
+  const repeated = await plantPhaseFixture(page, 'repeated');
+  const transitionMs = 20;
+  const options = { ...opts, ...phaseOpts, transitionMs };
+  const pointer = (x: number) => ({ pointerEvent: 'pointermove', pointer: { x, y: 0.5 }, advance: 0.3 } as const);
+  // Both takes retain the public idle's life keys. Keep the comparison within
+  // those keys on both clocks so the full pose can be compared at the same life time.
+  const compare = [{ seek: 0.25 }, { ...pointer(0), ...enter }, pointer(0.5), pointer(1)];
+  const baseline = await trace(page, { ...options, ...single }, compare);
+
+  const peak = repeatedTurns[latePeak], nextTrough = repeatedTurns[latePeak + 1];
+  const lateStart = peak + 0.4;
+  const lateCentre = (peak + nextTrough) / 2;
+  const run = await trace(page, { ...options, ...repeated }, [
+    ...compare, leave, { seek: lateStart }, { ...enter, pointer: { x: 0.5, y: 0.5 } }, pointer(0.5), leave,
+    { advance: 0.2 }, { advance: 0.1 },
+  ]);
+  for (const [i, x] of [-20, 0, 20].entries()) {
+    const original = baseline[i + 1], actual = run[i + 1];
+    checkPhaseView(original, i, x);
+    checkPhaseView(actual, i * repeatedTurns[1] / 2, x);
+    expect(actual.entry.trackTime).toBe(original.entry.trackTime);
+    checkPose(actual, { slots: original.draw.slots, bones: original.bones }, `single vs repeated at x=${x}`, 1e-5);
+    if (x !== 0) expect(backdropMargin(actual)).toBeCloseTo(0, 7);
+  }
+
+  const [outside, entered, centred, released, resumed, forward] = run.slice(-6);
+  const returnX = (time: number) => 20 - 40 * (time - peak) / (nextTrough - peak);
+  checkPhaseView(outside, lateStart, returnX(lateStart));
+  checkPhaseView(entered, lateStart, returnX(lateStart));
+  expect(entered.draw.slots).toEqual(outside.draw.slots);
+  expect(entered.pixel).toEqual(outside.pixel);
+  checkPhaseView(centred, lateCentre, 0);
+  checkPhaseView(released, lateCentre, 0);
+  expect(released.draw.slots).toEqual(centred.draw.slots);
+  expect(released.pixel).toEqual(centred.pixel);
+  const resumedAt = lateCentre + 0.2 - transitionMs / 2000;
+  checkPhaseView(resumed, resumedAt, returnX(resumedAt));
+  checkPhaseView(forward, resumedAt + 0.1, returnX(resumedAt + 0.1));
+  expect(displayedView(forward).x).toBeLessThan(displayedView(resumed).x);
+
+  const stock = await reference(page, run.slice(-6), repeated);
+  run.slice(-6).forEach((row, i) => checkPose(row, stock[i], `late cycle frame ${i}`));
+  for (const row of run) {
+    expect(row).toMatchObject({ mode: 'fixed', refusal: null, sameRigPlayer: true, pixel: { opaque: 128 * 128 } });
+    expect(backdropMargin(row)).toBeGreaterThanOrEqual(-1e-7);
+  }
+});
+
+test('pointer scene phase names a channel that disagrees in just one swing', async ({ page }) => {
+  const input = await plantPhaseFixture(page, 'repeated-disagreeing-channel');
+  await expect(trace(page, { ...opts, ...input, ...phaseOpts }, [{}]))
+    .rejects.toThrow(/COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE:.*(?:channels?.*(?:disagree|differ)|same x)/i);
+});
+
+test('pointer scene phase names a swing that stops short of the common extremum', async ({ page }) => {
+  const input = await plantPhaseFixture(page, 'repeated-short-cycle');
+  await expect(trace(page, { ...opts, ...input, ...phaseOpts }, [{}]))
+    .rejects.toThrow(/COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE:.*(?:extrem|range|reach|stops short)/i);
 });
 
 test('pointer scene phase refuses the original public stepped camera', async ({ page }) => {
