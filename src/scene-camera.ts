@@ -57,6 +57,7 @@ const PAN_CURVE_LENGTH = 8;
 const SHA256 = /^[a-f0-9]{64}$/;
 const floatBits = new DataView(new ArrayBuffer(4));
 const typedArrayPrototype = Object.getPrototypeOf(Uint8Array.prototype) as object;
+const phaseKeyTimeUnits = new WeakMap<object, number>();
 
 function isReportBytes(value: unknown): value is Uint8Array {
   return ArrayBuffer.isView(value) && Reflect.get(typedArrayPrototype, Symbol.toStringTag, value) === 'Uint8Array';
@@ -71,7 +72,7 @@ export function checkSceneCameraReportSize(byteLength: number, refuse: Refuse): 
 }
 
 /** @internal Decode the exact bounded byte range as UTF-8 JSON. */
-export function decodeSceneCameraReport(bytes: Uint8Array, refuse: Refuse): unknown {
+export function decodeSceneCameraReport(bytes: Uint8Array, refuse: Refuse, observePhaseKeyTimes = false): unknown {
   const byteLength = Reflect.get(typedArrayPrototype, 'byteLength', bytes) as number;
   checkSceneCameraReportSize(byteLength, refuse);
   try {
@@ -79,7 +80,10 @@ export function decodeSceneCameraReport(bytes: Uint8Array, refuse: Refuse): unkn
     const buffer = Reflect.get(typedArrayPrototype, 'buffer', bytes) as ArrayBufferLike;
     const byteOffset = Reflect.get(typedArrayPrototype, 'byteOffset', bytes) as number;
     const view = new Uint8Array(buffer, byteOffset, byteLength);
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(view)) as unknown;
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(view);
+    const report: unknown = JSON.parse(text);
+    if (observePhaseKeyTimes) recordPhaseKeyTimeUnits(report, text);
+    return report;
   } catch (error) {
     return refuse('SCENE_CAMERA_REPORT_INVALID', 'the scene report is not valid UTF-8 JSON', error);
   }
@@ -94,6 +98,35 @@ const usableZoom = (zoom: unknown): zoom is number => positive(zoom) && positive
 const isDigest = (value: unknown): value is string => typeof value === 'string' && SHA256.test(value);
 const matchesSample = (a: Sample, b: Sample): boolean =>
   a.pan[0] === b.pan[0] && a.pan[1] === b.pan[1] && a.zoom === b.zoom;
+
+function recordPhaseKeyTimeUnits(report: unknown, text: string): void {
+  if (!isRecord(report) || report.spec !== 'spine-parts-scene-report/2' || !isRecord(report.camera)
+    || !isRecord(report.camera.tracks)) return;
+
+  // Quote t tokens with a fraction or exponent in the already validated JSON.
+  // This preserves trailing zeroes without reviver context.source. The other
+  // alternative consumes whole JSON strings, including escaped quotes.
+  const quoted = text.replace(/("(?:t|\\u0074)"\s*:\s*)(-?\d+(?:\.\d+(?:[eE][+-]?\d+)?|[eE][+-]?\d+))|"[^"\\]*(?:\\[\s\S][^"\\]*)*"/g,
+    (token, prefix: string | undefined, source: string | undefined) => source === undefined ? token : `${prefix}"${source}"`);
+  if (quoted === text) return;
+  const written = JSON.parse(quoted) as { camera: { tracks: Record<string, unknown> } };
+  for (const [name, track] of Object.entries(report.camera.tracks)) {
+    const writtenTrack = written.camera.tracks[name];
+    if (!isRecord(track) || !Array.isArray(track.keys) || !isRecord(writtenTrack) || !Array.isArray(writtenTrack.keys)) continue;
+    // Use the finest fractional place visible anywhere in this track. Bare
+    // integer keys give no evidence of rounding and contribute no report unit.
+    let place = 0;
+    for (const [i, key] of track.keys.entries()) {
+      if (!isRecord(key) || !finite(key.t)) continue;
+      const writtenKey: unknown = writtenTrack.keys[i];
+      if (!isRecord(writtenKey) || typeof writtenKey.t !== 'string') continue;
+      const [mantissa, exponent = '0'] = writtenKey.t.split(/[eE]/);
+      const fraction = mantissa.split('.')[1]?.length ?? 0;
+      place = Math.min(place, Number(exponent) - fraction);
+    }
+    if (place < 0) phaseKeyTimeUnits.set(track, 10 ** place);
+  }
+}
 
 function readCameraHeader(report: unknown, refuse: Refuse) {
   if (isRecord(report) && report.spec === 'spine-parts-scene-report/1') return null;
@@ -738,13 +771,11 @@ function effectiveChannels(source: CompiledDocument['animations'][number], bindi
 
 type PhaseKnot = { time: number; x: number; values: readonly number[] };
 type PhaseNode = { x: number; first: number; last: number; values: readonly number[] };
+type PhaseArc = { rising: boolean; nodes: readonly PhaseNode[] };
+type PhaseSegment = { from: PhaseKnot; to: PhaseKnot; slopes: readonly number[] };
 
-// Absolute tolerance on each Core local (in its native units), view y in
-// scene pixels, and the reciprocal zoom. A piecewise affine channel remains
-// within this tolerance between checks on the union of both arcs' x knots.
 const SCENE_PHASE_CHANNEL_TOLERANCE = 1e-5;
-const matchesChannels = (a: readonly number[], b: readonly number[]) =>
-  a.every((value, i) => Math.abs(value - b[i]) <= SCENE_PHASE_CHANNEL_TOLERANCE);
+const SCENE_PHASE_ENDPOINT_TOLERANCE = 1e-5;
 
 const edgeTolerance = (...values: number[]) => 4 * Number.EPSILON * Math.max(1, ...values.map(Math.abs));
 const matchesLimits = (a: readonly number[], b: readonly number[]) =>
@@ -765,27 +796,129 @@ function between(a: number, b: number, u: number): number {
   return a + (b - a) * u;
 }
 
-function sceneArcs(knots: readonly PhaseKnot[], duration: number) {
+function phaseSlopeWindows(knots: readonly PhaseKnot[], duration: number, timeQuantum: number) {
+  const count = knots.length - 1;
+  // A range maximum tree lets overlapping windows reuse the same compiled
+  // slopes, including stationary x intervals and both sides of the seam.
+  const tree: number[][] = new Array(2 * count);
+  for (let i = 0; i < count; i++) {
+    const from = knots[i], to = knots[i + 1];
+    tree[count + i] = from.values.map((value, channel) => Math.abs(to.values[channel] - value) / (to.time - from.time));
+  }
+  for (let i = count - 1; i > 0; i--) {
+    tree[i] = tree[2 * i].map((slope, channel) => Math.max(slope, tree[2 * i + 1][channel]));
+  }
+
+  return (first: number, last: number): readonly number[] => {
+    const slopes = knots[0].values.map(() => 0);
+    function includeNode(index: number) {
+      for (const [channel, slope] of tree[index].entries()) slopes[channel] = Math.max(slopes[channel], slope);
+    }
+    function includeRange(from: number, to: number) {
+      if (!(from < to && to > 0 && from < duration)) return;
+      const start = bracket(knots, from, knot => knot.time);
+      const end = bracket(knots, to, knot => knot.time);
+      const pastEnd = knots[end].time < to ? Math.min(count, end + 1) : end;
+      for (let left = start + count, right = pastEnd + count; left < right; left >>>= 1, right >>>= 1) {
+        if (left % 2 === 1) includeNode(left++);
+        if (right % 2 === 1) includeNode(--right);
+      }
+    }
+
+    // Indices retain the loop copy while the bounds use original compiled
+    // times. Split at the seam without subtracting unwrapped knot times.
+    const from = knots[first % count].time - timeQuantum;
+    const to = knots[last % count].time + timeQuantum;
+    if (Math.floor(first / count) !== Math.floor(last / count)) {
+      includeRange(from, duration);
+      includeRange(0, to);
+    } else {
+      includeRange(from, to);
+      if (from < 0) includeRange(duration + from, duration);
+      if (to > duration) includeRange(0, to - duration);
+    }
+    return slopes;
+  };
+}
+
+function compareArcChannels(
+  a: readonly PhaseSegment[], b: readonly PhaseSegment[], min: number, max: number,
+  channels: readonly string[], timeQuantum: number,
+): void {
+  function valueAt({ from, to }: PhaseSegment, x: number, channel: number): number {
+    if (x === from.x) return from.values[channel];
+    if (x === to.x) return to.values[channel];
+    return between(from.values[channel], to.values[channel], (x - from.x) / (to.x - from.x));
+  }
+
+  // Walk the union of both arcs' x boundaries. The difference is affine
+  // inside each interval and its allowance is constant for that segment pair.
+  let i = 0, j = 0, left = min;
+  while (left < max) {
+    const first = a[i], second = b[j];
+    const right = Math.min(first.to.x, second.to.x);
+    const boundaries = [left, right];
+    for (const [channel, name] of channels.entries()) {
+      const maxSlope = Math.max(first.slopes[channel], second.slopes[channel]);
+      // Each arc can contribute a separate timing error of up to Q.
+      const tolerance = SCENE_PHASE_CHANNEL_TOLERANCE + 2 * (maxSlope * timeQuantum);
+      for (const x of boundaries) {
+        const firstValue = valueAt(first, x, channel), secondValue = valueAt(second, x, channel);
+        const difference = Math.abs(firstValue - secondValue);
+        if (!finite(tolerance) || !finite(difference) || difference > tolerance) {
+          throw new PhaseRefusal('unavailable',
+            `scene-driven channels disagree between arcs at view-centre x ${x}. ${name} values ${firstValue} and ${secondValue}, difference ${difference}, allowed tolerance ${tolerance}`);
+        }
+      }
+    }
+    left = right;
+    if (right === first.to.x) i++;
+    if (right === second.to.x) j++;
+  }
+}
+
+function sceneArcs(knots: readonly PhaseKnot[], duration: number, channels: readonly string[], timeQuantum: number) {
   const last = knots.length - 1;
   const edges = knots.slice(0, last).flatMap((knot, i) => {
     const sign = Math.sign(knots[i + 1].x - knot.x);
     return sign === 0 ? [] : [{ i, sign }];
   });
   const changes = edges.filter((edge, j) => edge.sign !== edges[(j + edges.length - 1) % edges.length].sign);
-  if (changes.length !== 2) throw new PhaseRefusal('unavailable', 'view-centre x needs exactly two monotonic arcs');
-  const min = changes.find(edge => edge.sign === 1)!.i;
-  const max = changes.find(edge => edge.sign === -1)!.i;
-  if (!positive(knots[max].x - knots[min].x)) {
+  if (changes.length < 2 || changes.length % 2 !== 0) {
+    throw new PhaseRefusal('unavailable', 'view-centre x needs an even number of monotonic arcs (at least two)');
+  }
+  let min = knots[0].x, max = min;
+  for (const { x } of knots) {
+    min = Math.min(min, x);
+    max = Math.max(max, x);
+  }
+  if (!positive(max - min)) {
     throw new PhaseRefusal('unavailable', 'view-centre x has an invalid travel range');
   }
 
-  function arc(start: number, end: number): PhaseNode[] {
+  const slopesInWindow = phaseSlopeWindows(knots, duration, timeQuantum);
+  const segmentSlopes = knots.slice(0, last).map((_, i) => slopesInWindow(i, i + 1));
+  function buildArc(start: number, end: number, rising: boolean): PhaseArc & { segments: PhaseSegment[] } {
     const walk: PhaseKnot[] = [];
+    const segments: PhaseSegment[] = [];
+    let lastMovingEnd = start;
     for (let index = start; index <= end; index++) {
-      const knot = knots[index % last];
+      const i = index % last;
+      const knot = knots[i];
       walk.push({ ...knot, time: knot.time + (index >= last ? duration : 0) });
+      // Use the original compiled interval for slope, including the terminal
+      // knot at the seam and the adjacent end of any plateau.
+      const next = knots[i + 1];
+      if (index < end && knot.x !== next.x) {
+        const slopes = segmentSlopes[i];
+        segments.push(rising ? { from: knot, to: next, slopes } : { from: next, to: knot, slopes });
+        lastMovingEnd = index + 1;
+      }
     }
-    if (start === max) walk.reverse();
+    if (!rising) {
+      walk.reverse();
+      segments.reverse();
+    }
     const nodes: PhaseNode[] = [];
     for (const knot of walk) {
       const node = nodes[nodes.length - 1];
@@ -799,23 +932,38 @@ function sceneArcs(knots: readonly PhaseKnot[], duration: number) {
       node.first = Math.min(node.first, knot.time);
       node.last = Math.max(node.last, knot.time);
     }
-    return nodes;
+    // A clamp keeps x fixed. Its nominal phase can still be anywhere on the
+    // endpoint plateau, and the timing error can reach beyond that plateau.
+    const left = segments[0].from, right = segments[segments.length - 1].to;
+    if (min < left.x) {
+      const slopes = rising ? slopesInWindow(start, start) : slopesInWindow(lastMovingEnd, end);
+      segments.unshift({ from: { ...left, x: min }, to: left, slopes });
+    }
+    if (right.x < max) {
+      const slopes = rising ? slopesInWindow(lastMovingEnd, end) : slopesInWindow(start, start);
+      segments.push({ from: right, to: { ...right, x: max }, slopes });
+    }
+    return { rising, nodes, segments };
   }
 
-  const rising = arc(min, max > min ? max : max + last);
-  const falling = arc(max, min > max ? min : min + last);
-  for (const [arc, other] of [[rising, falling], [falling, rising]]) {
-    for (const node of arc) {
-      const i = bracket(other, node.x, point => point.x);
-      const a = other[i], b = other[i + 1];
-      const values = node.x === a.x || b === undefined ? a.values
-        : a.values.map((value, j) => between(value, b.values[j], (node.x - a.x) / (b.x - a.x)));
-      if (!matchesChannels(node.values, values)) {
-        throw new PhaseRefusal('unavailable', `scene-driven channels disagree between arcs at view-centre x ${node.x}`);
-      }
+  // Each turn is shared by two arcs. Splitting at the outgoing edge leaves
+  // the preceding plateau on the arriving arc, including across the seam.
+  for (const { i, sign } of changes) {
+    const x = knots[i].x;
+    if (Math.abs(x - (sign === 1 ? min : max)) > SCENE_PHASE_ENDPOINT_TOLERANCE) {
+      throw new PhaseRefusal('unavailable', `view-centre x arc endpoint ${x} does not reach its global extremum`);
     }
   }
-  return { rising, falling };
+  const arcs = changes.map(({ i, sign }, j) => {
+    const next = changes[(j + 1) % changes.length].i;
+    return buildArc(i, next > i ? next : next + last, sign === 1);
+  });
+  for (const [i, { segments }] of arcs.entries()) {
+    for (let j = i + 1; j < arcs.length; j++) {
+      compareArcChannels(segments, arcs[j].segments, min, max, channels, timeQuantum);
+    }
+  }
+  return { arcs, range: [min, max] as const };
 }
 
 function proveOpaqueBackdrop(
@@ -912,19 +1060,31 @@ function coverageProof(quad: readonly number[]) {
   };
 }
 
-function sceneInverse(knots: readonly PhaseKnot[], duration: number, rising: PhaseNode[], falling: PhaseNode[]): PhaseResult {
-  const range = [rising[0].x, rising[rising.length - 1].x] as const;
-  function nearest(arc: PhaseNode[], x: number, near: number, ascending: boolean): number {
-    const i = bracket(arc, x, point => point.x);
-    const a = arc[i], b = arc[i + 1];
+function sceneInverse(
+  knots: readonly PhaseKnot[], duration: number, arcs: readonly PhaseArc[], range: readonly [number, number],
+): PhaseResult {
+  function nearest({ nodes, rising }: PhaseArc, x: number, near: number): number {
+    x = Math.max(nodes[0].x, Math.min(nodes[nodes.length - 1].x, x));
+    const i = bracket(nodes, x, point => point.x);
+    const a = nodes[i], b = nodes[i + 1];
     let { first, last } = a;
     if (x !== a.x) {
-      first = last = between(ascending ? a.last : a.first, ascending ? b.first : b.last, (x - a.x) / (b.x - a.x));
+      first = last = between(rising ? a.last : a.first, rising ? b.first : b.last, (x - a.x) / (b.x - a.x));
     }
+    // Project onto each nearby copy of the solution interval. Visit them
+    // in time order so a tie within this arc keeps the earlier copy.
     const turn = Math.floor((near - first) / duration);
-    const before = Math.min(near, last + turn * duration);
-    const after = first + (turn + 1) * duration;
-    return near - before <= after - near ? before : after;
+    let phase = near, distance = Infinity;
+    for (const copy of [turn - 1, turn, turn + 1]) {
+      const offset = copy * duration;
+      const candidate = Math.max(first + offset, Math.min(near, last + offset));
+      const delta = Math.abs(candidate - near);
+      if (delta < distance) {
+        phase = candidate;
+        distance = delta;
+      }
+    }
+    return phase;
   }
   return {
     ok: true, range,
@@ -935,9 +1095,16 @@ function sceneInverse(knots: readonly PhaseKnot[], duration: number, rising: Pha
       return time === a.time ? a.x : between(a.x, b.x, (time - a.time) / (b.time - a.time));
     },
     phaseAt(x, near) {
-      x = Math.max(range[0], Math.min(range[1], x));
-      const a = nearest(rising, x, near, true), b = nearest(falling, x, near, false);
-      const phase = Math.abs(a - near) <= Math.abs(b - near) ? a : b;
+      let phase = near, distance = Infinity, rising = false;
+      for (const arc of arcs) {
+        const candidate = nearest(arc, x, near);
+        const delta = Math.abs(candidate - near);
+        if (delta < distance || (delta === distance && (arc.rising === rising ? candidate < phase : arc.rising))) {
+          phase = candidate;
+          distance = delta;
+          rising = arc.rising;
+        }
+      }
       // Keep the closest branch across the seam at time zero. The player
       // accepts only nonnegative track time, so use its equivalent phase.
       return phase < 0 ? phase + Math.ceil(-phase / duration) * duration : phase;
@@ -958,7 +1125,8 @@ export function buildScenePhase({ report, doc, animation, viewAt, backdrop, page
     if (!source || !positive(duration) || !header || header.backdrop !== backdrop || !validViewport(stage)) {
       return { ok: false, kind: 'unavailable', reason: 'horizontal travel needs a keyed, positive-duration scene camera loop' };
     }
-    const camera = readTrack(header.tracks[animation], duration, stage, `scene camera track ${JSON.stringify(animation)}`, refuse);
+    const rawTrack = header.tracks[animation];
+    const camera = readTrack(rawTrack, duration, stage, `scene camera track ${JSON.stringify(animation)}`, refuse);
     if (!camera.loop) return { ok: false, kind: 'unavailable', reason: 'horizontal travel needs a looping camera track' };
     const steps = binding.backdropSteps;
     const cameraKnots = camera.phaseKnots(steps);
@@ -1066,7 +1234,11 @@ export function buildScenePhase({ report, doc, animation, viewAt, backdrop, page
       throw new PhaseRefusal('unavailable', 'view and scene-driven channels need a continuous loop seam');
     }
     terminal.x = first.x;
-    const { rising, falling } = sceneArcs(knots, duration);
+    const coreTimeUnit = 2 ** Math.max(-149, Math.floor(Math.log2(duration)) - 23);
+    const authoredTimeUnit = isRecord(rawTrack) ? phaseKeyTimeUnits.get(rawTrack) : undefined;
+    const timeQuantum = coreTimeUnit + ((authoredTimeUnit ?? 0) / camera.duration) * duration;
+    const channels = ['view y', 'reciprocal zoom', ...owned.map(({ bone, field }) => `${bone}.${field}`)];
+    const { arcs, range } = sceneArcs(knots, duration, channels, timeQuantum);
     if (rotating) throw new PhaseRefusal('coverage', 'backdrop ancestry needs constant rotation, scale and shear');
     proveOpaqueBackdrop(poseDoc, firstPose.pose, backdrop, pageImages);
 
@@ -1077,7 +1249,7 @@ export function buildScenePhase({ report, doc, animation, viewAt, backdrop, page
     // there too, so checking both limits suffices for all interior phases.
     const proveCoverage = coverageProof(coverage[0].quad);
     for (const { at, quad, view, output, zoom } of coverage) proveCoverage(at, quad, view, output, zoom);
-    return sceneInverse(knots, duration, rising, falling);
+    return sceneInverse(knots, duration, arcs, range);
   } catch (error) {
     if (error instanceof PhaseRefusal) return { ok: false, kind: error.kind, reason: error.message };
     if (error instanceof CoreInputError) return { ok: false, kind: 'unavailable', reason: error.message };

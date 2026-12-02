@@ -675,7 +675,7 @@ function checkPlateEnvelopes(
   }
 }
 
-async function fetchSceneReport(url: string): Promise<unknown> {
+async function fetchSceneReport(url: string, observePhaseKeyTimes: boolean): Promise<unknown> {
   if (typeof url !== 'string' || !url.trim()) {
     return refuseSceneCamera('SCENE_CAMERA_REPORT_INVALID', 'expected a scene report URL');
   }
@@ -707,7 +707,7 @@ async function fetchSceneReport(url: string): Promise<unknown> {
     } finally {
       reader.releaseLock();
     }
-    return decodeSceneCameraReport(bytes.subarray(0, total), refuseSceneCamera);
+    return decodeSceneCameraReport(bytes.subarray(0, total), refuseSceneCamera, observePhaseKeyTimes);
   } catch (error) {
     if (error instanceof ComposedTakeError) throw error;
     return refuseSceneCamera('SCENE_CAMERA_REPORT_INVALID', `could not read the scene report at ${url}`, error);
@@ -798,7 +798,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
   if (!Number.isFinite(options.transitionMs ?? DEFAULT_TRANSITION_MS) || !(transitionSeconds > 0)) {
     throw new ComposedTakeError('COMPOSED_INVALID_DISPLACEMENT', 'transitionMs must be positive and finite');
   }
-  const report = sceneReportUrl === undefined ? undefined : await fetchSceneReport(sceneReportUrl);
+  const report = sceneReportUrl === undefined ? undefined : await fetchSceneReport(sceneReportUrl, phaseEnabled);
   const digest = sceneReportUrl === undefined ? null : sceneCameraModelDigest(report, refuseSceneCamera);
   if (digest === null && loop !== true) throw new ComposedTakeError('COMPOSED_LOOP_REQUIRED', 'declare the existing take as loop: true');
   let sha256 = '';

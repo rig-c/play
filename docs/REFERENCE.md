@@ -588,10 +588,22 @@ come from the selected phase. The pointer's vertical position has no effect.
 Life timelines, events and physics keep their clocks. Fixed does not use the
 Parallax pointer-turn blend, so each dial follows its scene or life clock.
 
-The effective horizontal track must complete two continuous monotonic arcs
-between its extremes. Both arcs must agree at the same horizontal position
-on the view and scene-owned bone properties within an absolute tolerance of
-`1e-5` per channel. Play verifies the opaque,
+The effective horizontal track must complete an even number of continuous
+monotonic arcs, with at least two arcs. Each arc must traverse the same global
+horizontal extremes within an absolute tolerance of `1e-5`. At the same
+horizontal position, every pair of arcs must agree on view Y, reciprocal zoom
+and each scene-owned numeric local channel. The absolute tolerance for each
+channel is `1e-5 + 2 * S * Q`, where `S` is the maximum absolute channel slope
+across the two compared affine segments and any neighboring joint intervals
+reached within `Q` compiled seconds, and `Q` is one Core float32 step at the compiled
+duration plus one unit at the finest fractional place written in the camera key times
+(zero if no fractional place is written), with trailing zeros retained and
+exponents accounted for when determining the unit before converting it from
+authored time to compiled seconds. The two independent clock errors can each
+contribute up to `Q` compiled seconds.
+Play selects the solved phase closest to the current phase across adjacent loop
+copies. An exact tie favors a rising arc. For candidates in the same direction,
+an exact tie favors the earlier unwrapped phase. Play verifies the opaque,
 translating backdrop over the interpolation segments of the loop, including
 phases between the report rows. The acquisition uses exponential smoothing
 in view-X space with `transitionMs` as its time constant. It settles at the
@@ -712,7 +724,7 @@ successful `setCamera()` clears that status.
 | `COMPOSED_HOVER_HOLD_UNSUPPORTED_MODE` | `hoverHold: true` with Pan |
 | `COMPOSED_HOVER_HOLD_UNAVAILABLE` | Selecting Fixed with `hoverHold: true` and a missing or refused scene hold binding |
 | `COMPOSED_POINTER_SCENE_PHASE_UNSUPPORTED_MODE` | Phase selection with Parallax or Pan, including a later `setCamera()` |
-| `COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE` | Phase selection needs an eligible looping, digest-bound scene and two continuous monotonic arcs that agree on its scene-owned properties |
+| `COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE` | Phase selection needs an eligible looping, digest-bound scene with an even count of at least two continuous monotonic arcs. Each arc must traverse the same global horizontal extremes within absolute `1e-5`. At the same horizontal position every pair must agree on view Y, reciprocal zoom and each scene-owned numeric local channel within an absolute tolerance of `1e-5 + 2 * S * Q`, where `S` is the maximum absolute channel slope across the two compared affine segments and any neighboring joint intervals reached within `Q` compiled seconds, and `Q` is one Core float32 step at the compiled duration plus one unit at the finest fractional place written in the camera key times (zero if no fractional place is written), with trailing zeros retained and exponents accounted for when determining the unit before converting it from authored time to compiled seconds. |
 | `COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE` | The opaque translating backdrop and its continuous coverage could not be verified |
 | `COMPOSED_POINTER_SCENE_PHASE_CONFLICT` | Phase selection with `hoverHold: true` |
 | `COMPOSED_PLATE_TRACK` | Unsupported plate track or gain binding, or a sweep combined with baked travel |
