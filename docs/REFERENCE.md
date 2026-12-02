@@ -580,6 +580,25 @@ public eased fixture at 1.1333 seconds, the margin after the admitted excursion
 is 0.441 backing pixels against the one-pixel guard. The view still lies
 inside the backdrop at that phase.
 
+Fixed also supports `pointerScenePhase: 'horizontal'` on an eligible looping
+keyed take. Off the stage, the authored scene plays automatically. On hover,
+the pointer's horizontal position selects a view centre between the authored
+left and right extremes. The view, zoom and scene-owned bone properties all
+come from the selected phase. The pointer's vertical position has no effect.
+Life timelines, events and physics keep their clocks. Fixed does not use the
+Parallax pointer-turn blend, so each dial follows its scene or life clock.
+
+The effective horizontal track must complete two continuous monotonic arcs
+between its extremes. Both arcs must agree at the same horizontal position
+on the view and scene-owned bone properties within an absolute tolerance of
+`1e-5` per channel. Play verifies the opaque,
+translating backdrop over the interpolation segments of the loop, including
+phases between the report rows. The acquisition uses exponential smoothing
+in view-X space with `transitionMs` as its time constant. It settles at the
+target within `1e-5` on the normalized −1 to +1 pointer range. On leave, the scene
+rate eases back to full speed from the displayed phase over the same
+duration. `sceneHandoff` exposes the selected phase as `behavior: 'hold'`.
+
 To drive rendering directly, import `bindSceneCamera`,
 `sceneCameraProjection` and `renderSceneCameraFrame` from
 `@rig-c/play/composed-take`. Pass `bindSceneCamera(report, model)` the stage,
@@ -624,6 +643,7 @@ pixels.
 | `autoSweep` | Omitted. Automatic sweep is opt-in. The demo's **Automatic and pointer** setting uses a 12-second period and `{ x: 24, y: 0 }` CSS px before gains. |
 | `pointerTurn` | Enabled. Set `false` for camera-only control. |
 | `hoverHold` | Enabled in Parallax, disabled in Fixed and Pan. Set `false` to disable Parallax hold. Set `true` in Fixed to require a valid scene hold binding. Pan refuses `true`. |
+| `pointerScenePhase` | Omitted. Set `'horizontal'` in Fixed to select a phase in a certified keyed take. |
 
 Use `take.setCamera()` with `'fixed'`, `'pan'` or `'parallax'`. Fixed plays
 the authored pose with the camera at rest. Pan uses gain 1 on each plane.
@@ -691,6 +711,10 @@ successful `setCamera()` clears that status.
 | `COMPOSED_INVALID_CAMERA` | Unrecognized mode |
 | `COMPOSED_HOVER_HOLD_UNSUPPORTED_MODE` | `hoverHold: true` with Pan |
 | `COMPOSED_HOVER_HOLD_UNAVAILABLE` | Selecting Fixed with `hoverHold: true` and a missing or refused scene hold binding |
+| `COMPOSED_POINTER_SCENE_PHASE_UNSUPPORTED_MODE` | Phase selection with Parallax or Pan, including a later `setCamera()` |
+| `COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE` | Phase selection needs an eligible looping, digest-bound scene and two continuous monotonic arcs that agree on its scene-owned properties |
+| `COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE` | The opaque translating backdrop and its continuous coverage could not be verified |
+| `COMPOSED_POINTER_SCENE_PHASE_CONFLICT` | Phase selection with `hoverHold: true` |
 | `COMPOSED_PLATE_TRACK` | Unsupported plate track or gain binding, or a sweep combined with baked travel |
 | `SCENE_CAMERA_REPORT_INVALID` | Missing, unreadable or malformed declared scene report or camera data |
 | `SCENE_CAMERA_REPORT_TOO_LARGE` | Raw UTF-8 report exceeds the consumer byte budget |

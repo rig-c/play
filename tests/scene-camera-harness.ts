@@ -507,7 +507,8 @@ export type { Clock, Draw, Point };
 // The scene-hold probe shares the existing capture and loader. Its independent
 // stock player never installs the mount's scene or pointer local adjustment.
 type HoldOptions = Pick<MountOptions, 'animation' | 'loop' | 'camera' | 'maxDisplacement' | 'pointerTurn' | 'autoSweep'>
-  & Pick<Parameters<typeof mountComposedTake>[1], 'hoverHold'> & Source & {
+  & Pick<Parameters<typeof mountComposedTake>[1], 'hoverHold' | 'transitionMs'> & Source & {
+  pointerScenePhase?: 'horizontal';
   bakedPlates?: boolean;
   legacySlots?: boolean;
 };
@@ -527,6 +528,23 @@ const origins = (player: RigPlayer) => Object.fromEntries(holdBones.map(name => 
   return [name, [x, y]];
 }));
 
+// Recover the camera from the stock world quad and the corners sent to the
+// renderer. The phase readout and report sampler do not enter this measurement.
+function measureFixedView(player: RigPlayer, draw: Draw) {
+  const slot = player.posedFrame(['backdrop']).order[0];
+  const projected = required(draw.slots.find(row => row.name === 'backdrop') ?? null, 'drawn backdrop');
+  if (slot?.kind !== 'region') throw new Error('Expected a rigid backdrop in the phase fixture');
+  const [blX, blY, , , urX, urY] = slot.corners;
+  const [drawBlX, drawBlY, , , drawUrX, drawUrY] = projected.points;
+  const zoom = (drawUrX - drawBlX) / (urX - blX);
+  const zoomY = (drawBlY - drawUrY) / (urY - blY);
+  return {
+    x: blX + (output.width / 2 - drawBlX) / zoom,
+    y: blY + (drawBlY - output.height / 2) / zoomY,
+    zoom,
+  };
+}
+
 async function holdTrace({ bakedPlates, legacySlots, ...options }: HoldOptions, actions: HoldAction[]) {
   const { sceneReportUrl, loop, ...mount } = options;
   if (!sceneReportUrl && !loop) throw new Error('A one-shot mount requires a scene report');
@@ -535,7 +553,7 @@ async function holdTrace({ bakedPlates, legacySlots, ...options }: HoldOptions, 
     backend: 'canvas2d', autoStart: false,
     // Legacy slots are supported at runtime but absent from the named-plane overload.
     ...(legacySlots ? { slots: { background: ['backdrop'], figure: [...figure], foreground: ['foreground'] } } : {
-      transitionMs: 200,
+      transitionMs: mount.transitionMs ?? (mount.pointerScenePhase === undefined ? 200 : undefined),
       planes: {
         backdrop: { role: 'backdrop', slots: ['backdrop'], gain: -1, ...(bakedPlates && { baked: { bone: 'backdrop' } }) },
         figure: { role: 'figure', slots: figure },
@@ -579,6 +597,7 @@ async function holdTrace({ bakedPlates, legacySlots, ...options }: HoldOptions, 
         turns: take.turnReadouts, dialRotation: player.bone('actor:body_yaw_dial').rotationX,
         refusal: take.refusal?.code ?? null, refusalMessage: take.refusal?.message ?? null,
         cameraRefusal, pixel: await readback(image),
+        ...(mount.pointerScenePhase === 'horizontal' && { view: measureFixedView(player, draw) }),
       });
     }
     return readings;

@@ -16,8 +16,12 @@ export function pointerTarget(clientX: number, clientY: number, viewport: DOMRec
   };
 }
 
+function cameraEaseWeight(elapsed: number, timeConstant: number): number {
+  return -Math.expm1(-elapsed / timeConstant);
+}
+
 export function easeCamera(current: Point, target: Point, elapsed: number): Point {
-  const weight = -Math.expm1(-elapsed / TIME_CONSTANT);
+  const weight = cameraEaseWeight(elapsed, TIME_CONSTANT);
   const ease = (value: number, goal: number) => {
     const next = value + (goal - value) * weight;
     return goal === 0 && Math.abs(next) <= NEUTRAL_THRESHOLD ? 0 : next;
@@ -89,8 +93,8 @@ export function createCameraHandoff(transitionSeconds: number) {
 }
 
 /** @internal A scene rate integrated on the player's applied, unwrapped clock. */
-export function createSceneClock(time: number, transitionSeconds: number, inside: boolean) {
-  let phase = time;
+export function createSceneClock(time: number, transitionSeconds: number, inside: boolean, initialPhase = time) {
+  let phase = initialPhase;
   let last = time;
   let from = inside ? 0 : 1;
   let to = from;
@@ -122,6 +126,52 @@ export function createSceneClock(time: number, transitionSeconds: number, inside
         phase += Math.min(ramp, Math.max(0, advance));
       }
       phase += (dt - ramp) * to;
+    },
+  };
+}
+
+/** @internal Selects an authored phase through the same exponential pointer response as Parallax. */
+export function createPointerSceneClock(
+  time: number, transitionSeconds: number, inside: boolean,
+  travel: { range: readonly [number, number]; xAt(phase: number): number; phaseAt(x: number, near: number): number },
+  pointerX: () => number,
+) {
+  const [min, max] = travel.range;
+  const span = max - min;
+  let phase = time;
+  let last = time;
+  const normalizedX = () => Math.max(-1, Math.min(1, 2 * (travel.xAt(phase) - min) / span - 1));
+  let displayed = inside ? normalizedX() : 0;
+  let automatic = inside ? null : createSceneClock(time, transitionSeconds, false);
+
+  return {
+    get phase() { return phase; },
+    aim(hover: boolean) {
+      if (hover && automatic !== null) {
+        displayed = normalizedX();
+        automatic = null;
+      } else if (!hover && automatic === null) {
+        automatic = createSceneClock(last, transitionSeconds, true, phase);
+        automatic.aim(false);
+      }
+    },
+    advance(time: number) {
+      const dt = time - last;
+      if (!(dt > 0)) return;
+      last = time;
+      if (automatic !== null) {
+        automatic.advance(time);
+        phase = automatic.phase;
+        return;
+      }
+      const target = pointerX();
+      const eased = displayed + (target - displayed) * cameraEaseWeight(dt, transitionSeconds);
+      const next = Math.abs(target - eased) <= NEUTRAL_THRESHOLD ? target : eased;
+      if (next !== displayed) {
+        displayed = next;
+        const x = next === 1 ? max : min + (next + 1) / 2 * span;
+        phase = travel.phaseAt(x, phase);
+      }
     },
   };
 }
