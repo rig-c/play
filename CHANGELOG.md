@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.31.0
+
+### Read before upgrading
+
+* **A Fixed take can let the pointer select a phase of its own scene travel.** `mountComposedTake` accepts `pointerScenePhase?: 'horizontal'`, for Fixed only. When it is omitted, every mount keeps its 1.30.0 behaviour. With it, pointer x maps to the view-centre x the take already authors, and the scene-driven timelines move to the matching phase. No displacement is added, so a take at its exact minimum zoom, which Parallax refuses with `COMPOSED_BACKDROP_COVERAGE`, can still follow the pointer. Admission is read from the compiled track: the view-centre x track must be two continuous monotonic arcs that agree on the view and scene-owned channels, and the backdrop must be opaque and keep covering the view on every interpolation segment. Otherwise the mount is refused by name (`COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE` or `COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE`). Parallax and Pan are refused with `COMPOSED_POINTER_SCENE_PHASE_UNSUPPORTED_MODE`, and combining the option with `hoverHold: true` is refused with `COMPOSED_POINTER_SCENE_PHASE_CONFLICT`.
+* **Motion.** The selected view follows the pointer with the same exponential response Parallax uses, with `transitionMs` as its time constant. On leave, the scene resumes forward from the displayed phase with no catch-up.
+
+### Features
+
+* **composed take:** select authored scene phases with the pointer on a Fixed take ([#320](https://github.com/rig-c/play/pull/320), closes [#319](https://github.com/rig-c/play/issues/319)).
+
 ## 1.30.0
 
 ### Read before upgrading
