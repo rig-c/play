@@ -506,7 +506,8 @@ export type { Clock, Draw, Point };
 
 // The scene-hold probe shares the existing capture and loader. Its independent
 // stock player never installs the mount's scene or pointer local adjustment.
-type HoldOptions = Pick<MountOptions, 'animation' | 'loop' | 'camera' | 'maxDisplacement' | 'pointerTurn' | 'autoSweep'> & Source & {
+type HoldOptions = Pick<MountOptions, 'animation' | 'loop' | 'camera' | 'maxDisplacement' | 'pointerTurn' | 'autoSweep'>
+  & Pick<Parameters<typeof mountComposedTake>[1], 'hoverHold'> & Source & {
   bakedPlates?: boolean;
   legacySlots?: boolean;
 };

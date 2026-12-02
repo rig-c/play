@@ -545,13 +545,14 @@ a skeletal clip shared by planes with different shifts uses a polygon moved
 with each distinct shift. Omitting the report, supplying report /1, or
 selecting an unkeyed /2 take uses the existing fixed-stage path.
 
-On a looping, digest-bound keyed take in Parallax, a Parts `scene_driven`
-declaration can give the view and the listed numeric bone timelines their
-own phase. The pointer eases their playback rate to zero over
+On a looping, digest-bound keyed take, a Parts `scene_driven` declaration
+can give the view and the listed numeric bone timelines their own phase.
+Parallax enables this by default. Set `hoverHold: true` to enable it in Fixed
+with zero pointer displacement. The pointer eases their playback rate to zero over
 `transitionMs`, holds the continuous phase reached at the end of that
 transition, then eases back to full rate from that phase on leave. Life
 timelines, events and physics keep their existing clocks. Pointer turn
-continues to blend each bound axis toward the pointer. A scene-keyed dial
+in Parallax continues to blend each bound axis toward the pointer. A scene-keyed dial
 blends back toward its scene sample, and a character-keyed dial toward its
 live sample. Set `pointerTurn: false` to keep each dial on its authored phase.
 Touch leaves the scene clock automatic.
@@ -560,11 +561,11 @@ Touch leaves the scene clock automatic.
 | --- | --- |
 | `player.pause()` and `player.resume()` | The scene phase and player track time freeze in place and resume with the same offset. |
 | `player.seek()`, replay, or a take change | Both phases start from the resulting player track time. With the pointer inside, the scene holds immediately at that phase. |
-| Camera mode change | The scene phase starts from the current player track time when returning to Parallax. With the pointer inside, it holds immediately. Fixed and Pan follow the live pose and view. |
+| Camera mode change | A mode with scene hold starts its scene phase from the current player track time. With the pointer inside, it holds immediately. A mode without scene hold follows the live pose and view. |
 
 `sceneHandoff` on the mount reports `behavior: 'hold'` with the unwrapped
-compiled `phase`, or `'additive'` with a null phase. With a declaration
-outside this mode's scope it reports `'refused'`, a null phase, and a
+compiled `phase`, or `'additive'` with a null phase. If the scene hold
+binding is refused during playback it reports `'refused'`, a null phase, and a
 `reason` naming the address or backdrop dependency when applicable. Refusals
 retain the existing camera behavior. The hold accepts numeric bone properties
 only, and the backdrop must depend on the scene phase alone. One-shots,
@@ -622,6 +623,7 @@ pixels.
 | `transitionMs` | 120 ms in each direction. |
 | `autoSweep` | Omitted. Automatic sweep is opt-in. The demo's **Automatic and pointer** setting uses a 12-second period and `{ x: 24, y: 0 }` CSS px before gains. |
 | `pointerTurn` | Enabled. Set `false` for camera-only control. |
+| `hoverHold` | Enabled in Parallax, disabled in Fixed and Pan. Set `false` to disable Parallax hold. Set `true` in Fixed to require a valid scene hold binding. Pan refuses `true`. |
 
 Use `take.setCamera()` with `'fixed'`, `'pan'` or `'parallax'`. Fixed plays
 the authored pose with the camera at rest. Pan uses gain 1 on each plane.
@@ -687,6 +689,8 @@ successful `setCamera()` clears that status.
 | `COMPOSED_BACKDROP_COVERAGE` | Invalid plate geometry, inadequate stage coverage or unavailable opacity readback on the fixed-stage path, or insufficient sampled margin for extra displacement on a keyed take |
 | `COMPOSED_INVALID_DISPLACEMENT` | Invalid excursion, sweep period, transition duration or gain |
 | `COMPOSED_INVALID_CAMERA` | Unrecognized mode |
+| `COMPOSED_HOVER_HOLD_UNSUPPORTED_MODE` | `hoverHold: true` with Pan |
+| `COMPOSED_HOVER_HOLD_UNAVAILABLE` | Selecting Fixed with `hoverHold: true` and a missing or refused scene hold binding |
 | `COMPOSED_PLATE_TRACK` | Unsupported plate track or gain binding, or a sweep combined with baked travel |
 | `SCENE_CAMERA_REPORT_INVALID` | Missing, unreadable or malformed declared scene report or camera data |
 | `SCENE_CAMERA_REPORT_TOO_LARGE` | Raw UTF-8 report exceeds the consumer byte budget |
