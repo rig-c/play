@@ -107,13 +107,18 @@ export function mismatch(a: unknown, b: unknown, path = 'frame'): string | null 
 
 /** Compare all rows at the compact index the renderer and the lease share. */
 function compareDrawMetadata(view: LiveFrame, snapshot: PosedFrame, path: string, differences: string[]): void {
+  const read = view.drawMetadata;
+  if (typeof read !== 'function') {
+    differences.push(`${path}: drawMetadata capability missing`);
+    return;
+  }
   const { order } = renderFrameOf(view);
   if (view.count !== order.length || view.count !== snapshot.order.length) {
     differences.push(`${path}: live/render/snapshot row counts ${view.count}/${order.length}/${snapshot.order.length}`);
     return;
   }
   for (let index = 0; index < view.count; index++) {
-    const live = view.drawMetadata(index);
+    const live = read.call(view, index);
     const attachment = view.attachments[view.drawOrder[index]];
     const row = `${path} row ${index} (${attachment.slot})`;
     for (const [source, slot] of [['render', order[index]], ['posedFrame', snapshot.order[index]]] as const) {

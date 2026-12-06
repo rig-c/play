@@ -1,5 +1,11 @@
-import { RigPlayer } from '../src/index';
+import { RigPlayer, type LiveFrame } from '../src/index';
 import { loadRig } from './rigFrames';
+
+function requireDrawMetadata(lease: LiveFrame, poser: string) {
+  const read = lease.drawMetadata;
+  if (typeof read !== 'function') throw new Error(`drawMetadata capability missing for ${poser}`);
+  return read.bind(lease);
+}
 
 export async function liveDrawMetadataProbe(poser: 'auto' | 'oracle') {
   const assets = await loadRig('draw-metadata', { regions: 'none' });
@@ -9,9 +15,10 @@ export async function liveDrawMetadataProbe(poser: 'auto' | 'oracle') {
     const frames = [0, 0.25, 0.25, 0.25, 0.25].map(dt => {
       player.advance(dt);
       const lease = player.liveFrame();
+      const read = requireDrawMetadata(lease, player.poser);
       const rows = Array.from({ length: lease.count }, (_, index) => {
         const { slot, attachment } = lease.attachments[lease.drawOrder[index]];
-        const { z, sequence } = lease.drawMetadata(index);
+        const { z, sequence } = read(index);
         return { slot, attachment, z, sequence };
       });
       return { time: player.time, rows };
@@ -30,7 +37,7 @@ export async function staleDrawMetadataProbe(poser: 'auto' | 'oracle') {
     player.play('cross', { loop: false });
     const lease = player.liveFrame();
     const generation = lease.generation;
-    const read = lease.drawMetadata.bind(lease);
+    const read = requireDrawMetadata(lease, player.poser);
     const metadata = read(0);
     const before = metadata.z;
     player.advance(0.5);
@@ -47,10 +54,10 @@ export async function staleDrawMetadataProbe(poser: 'auto' | 'oracle') {
       poser: player.poser,
       generation,
       before,
-      direct: refusal(() => lease.drawMetadata(0)),
+      direct: refusal(() => lease.drawMetadata),
       heldRead: refusal(() => read(0)),
       heldMetadata: refusal(() => metadata.z),
-      fresh: player.liveFrame().drawMetadata(0).z,
+      fresh: requireDrawMetadata(player.liveFrame(), player.poser)(0).z,
     };
   } finally {
     player.dispose();

@@ -51,7 +51,7 @@ export interface LiveFrame {
   readonly tint: LiveNumbers;
   readonly attachments: readonly LiveAttachment[];
   /** Read the full-order z and, for a mesh, its sequence frame at a compact drawn index. */
-  drawMetadata(index: number): { readonly z: number; readonly sequence?: number };
+  drawMetadata?(index: number): { readonly z: number; readonly sequence?: number };
 }
 
 function readDrawMetadata(frame: PosedFrame, index: number) {
