@@ -1,4 +1,58 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
+
+async function measureReuse(page: Page) {
+  await page.goto('/tests/harness.html');
+  await page.waitForFunction(() => Boolean(window.rigPlayHarness));
+  return page.evaluate(() => window.rigPlayHarness.liveFrameReuseProbe());
+}
+
+test('live frame reuse walks once across advance and repeated borrows', async ({ page }) => {
+  const { walkVisits, buffersReused } = await measureReuse(page);
+  expect(walkVisits).toEqual([1, 1, 1]);
+  expect(buffersReused).toBe(true);
+});
+
+test('live frame reuse refreshes every color component and expires checked leases', async ({ page }) => {
+  const { color } = await measureReuse(page);
+  expect(color.unchanged).toEqual([1, 1, 1, 1]);
+  expect(color.leaseStillValid).toBe(true);
+  expect(color.replaced).toEqual([0.75, 0.5, 0.25, 0.875]);
+  expect(color.oldLeaseError).toContain('LIVE_FRAME_STALE');
+  expect(color.edited).toEqual([
+    [0.125, 0.5, 0.25, 0.875],
+    [0.125, 0.25, 0.25, 0.875],
+    [0.125, 0.25, 0.5, 0.875],
+    [0.125, 0.25, 0.5, 0.625],
+  ]);
+  expect(color.sameGeneration).toBe(true);
+});
+
+test('live frame reuse follows allow-list and predicate setter swaps', async ({ page }) => {
+  const { filterReads } = await measureReuse(page);
+  expect(filterReads).toEqual([
+    { slots: ['s'], generationDelta: 1 },
+    { slots: ['r'], generationDelta: 2 },
+    { slots: ['s'], generationDelta: 3 },
+    { slots: ['r'], generationDelta: 4 },
+    { slots: ['s', 'r'], generationDelta: 5 },
+  ]);
+});
+
+test('live frame reuse reevaluates the same predicate on every borrow', async ({ page }) => {
+  const { predicateReads } = await measureReuse(page);
+  expect(predicateReads).toEqual([
+    { slots: ['s'], calls: 2, sameGeneration: true, samePredicate: true },
+    { slots: ['r'], calls: 4, sameGeneration: true, samePredicate: true },
+    { slots: ['r'], calls: 6, sameGeneration: true, samePredicate: true },
+  ]);
+});
+
+test('live frame reuse refreshes after an interrupted predicate with a nested borrow', async ({ page }) => {
+  const { recovery } = await measureReuse(page);
+  expect(recovery.nestedSlots).toEqual(['r']);
+  expect(recovery.interrupted).toContain('PREDICATE_INTERRUPTED');
+  expect(recovery.slots).toEqual(['r']);
+});
 
 test('runtime dark, order and shared clips preserve snapshots, filters and nested leases', async ({ page }) => {
   await page.goto('/tests/harness.html');

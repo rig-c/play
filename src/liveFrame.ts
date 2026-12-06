@@ -143,6 +143,7 @@ export class RuntimeFrames {
   /** Incremented when a draw refresh changes colour without a pose step. */
   revision = 0;
   private readonly previousColor = new Float64Array(4).fill(Number.NaN);
+  private previousDraws: ((slot: string) => boolean) | null = null;
   private drawn = 0;
   private epoch = 0;
 
@@ -201,7 +202,23 @@ export class RuntimeFrames {
     drawings.set(this.live, this.renderFrame);
   }
 
-  update(generation: number, color: readonly number[], draws: (slot: string) => boolean, poseChanged = true): void {
+  update(generation: number, color: readonly number[], draws: (slot: string) => boolean, poseChanged = true, reuseUnchanged = false): void {
+    if (reuseUnchanged && !poseChanged && this.epoch === generation && this.previousDraws === draws
+      && Object.is(this.previousColor[0], color[0]) && Object.is(this.previousColor[1], color[1])
+      && Object.is(this.previousColor[2], color[2]) && Object.is(this.previousColor[3], color[3])) return;
+
+    this.previousDraws = null;
+    try {
+      this.walk(generation, color, draws, poseChanged);
+    } catch (error) {
+      // A predicate can complete a nested borrow before this walk fails.
+      this.previousDraws = null;
+      throw error;
+    }
+    this.previousDraws = draws;
+  }
+
+  private walk(generation: number, color: readonly number[], draws: (slot: string) => boolean, poseChanged: boolean): void {
     if (poseChanged) this.pose.computeVertices();
     let colorChanged = false;
     for (let c = 0; c < 4; c++) {
