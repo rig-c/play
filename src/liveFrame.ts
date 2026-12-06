@@ -50,6 +50,17 @@ export interface LiveFrame {
   readonly vertices: LiveNumbers;
   readonly tint: LiveNumbers;
   readonly attachments: readonly LiveAttachment[];
+  /** Read the full-order z and, for a mesh, its sequence frame at a compact drawn index. */
+  drawMetadata(index: number): { readonly z: number; readonly sequence?: number };
+}
+
+function readDrawMetadata(frame: PosedFrame, index: number) {
+  const { order } = frame;
+  if (!Number.isInteger(index) || index < 0 || index >= order.length) {
+    throw new RangeError(`LIVE_FRAME_DRAW_INDEX: expected an integer in [0, ${order.length}), got ${String(index)}`);
+  }
+  const slot = order[index];
+  return slot.kind === 'mesh' ? { z: slot.z, sequence: slot.sequence } : { z: slot.z };
 }
 
 /** @internal A stable array facade for the existing renderer interface, without vertex copies. */
@@ -198,6 +209,7 @@ export class RuntimeFrames {
     this.live = Object.freeze({
       get generation() { return owner.epoch; }, get count() { return owner.drawn; },
       drawOrder: this.order, vertices: this.pose.vertices, tint: this.tint, attachments: Object.freeze(metadata),
+      drawMetadata(index: number) { return readDrawMetadata(owner.renderFrame, index); },
     });
     drawings.set(this.live, this.renderFrame);
   }
@@ -319,7 +331,10 @@ export function oracleLiveFrame(frame: PosedFrame, identities: ReadonlyMap<strin
     offset += points.length;
     return metadata;
   });
-  const live = { generation: frame.generation ?? 0, count: attachments.length, drawOrder, vertices, tint, attachments };
+  const live: LiveFrame = {
+    generation: frame.generation ?? 0, count: attachments.length, drawOrder, vertices, tint, attachments,
+    drawMetadata(index) { return readDrawMetadata(frame, index); },
+  };
   drawings.set(live, frame);
   return live;
 }

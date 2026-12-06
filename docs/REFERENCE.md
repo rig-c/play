@@ -373,6 +373,7 @@ const live = player.liveFrame();
 renderer.render(live); // DomRenderer and CanvasRenderer accept both frame forms
 for (let i = 0; i < live.count; i++) {
   const attachment = live.attachments[live.drawOrder[i]];
+  const { z, sequence } = live.drawMetadata(i);
   // World x/y pairs: live.vertices[attachment.offset .. offset + count).
   // Final RGBA: live.tint[attachment.slotIndex * 4 .. + 4).
   // attachment.uvs, triangles, page, pma, blend, dark and clip describe the draw.
@@ -386,6 +387,15 @@ not writable backing storage. Runtime attachment metadata includes the exact
 need not be unique. On the oracle fallback `placeholder` is explicitly `null`,
 because its snapshot does not expose that table key. `slotIndex` always means
 the setup slot index, not the index among visible draws.
+
+`drawMetadata(i)` takes a compact drawn index, the same `i` used in
+`drawOrder[i]`. It returns the renderer's exact `z`, the slot's index in the
+full draw order with gaps for hidden slots. Mesh draws also return `sequence`,
+the frame index from `posedFrame().order` (`0` for a mesh without a sequence).
+Region draws omit `sequence`. An index outside the integer range `0 <= i < count`
+throws `RangeError` with code `LIVE_FRAME_DRAW_INDEX`. Both posers read their
+existing render rows on demand, with zero added per-draw writes. The method and
+its result follow the same generation checks as other borrowed reads.
 
 The runtime preallocates its production buffers and render view. Development
 builds add generation-capturing leases: reading a held frame **or a retained
