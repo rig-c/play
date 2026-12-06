@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.31.2
+
+### Performance
+
+* **live frame:** live attachment metadata keeps V8 fast properties on a model that contains a clipping attachment. Since 1.21.0, such a model's metadata objects had their `clip` installed by redefining a data property as an accessor, which drops the object to dictionary mode; every field read on live metadata then cost a hash lookup, on every attachment, whether or not the animation used the clip. `clip` is now one shared own accessor added to a literal that never held the field. Models without a clip are unchanged. Public declarations are byte-identical to 1.31.1. Measured with 100 instances of a model with one unused clip on the Pixi host, paired in one page against the previous release: frame time relative to the official Spine runtime went from 3.25–3.40x to 2.14–2.23x across four launch pairs; a model without a clip did not change beyond the A/A floor of each launch ([#328](https://github.com/rig-c/play/pull/328), closes [#325](https://github.com/rig-c/play/issues/325)).
+* **live frame:** `liveFrame()` no longer repeats the draw-order walk on every borrow of an unchanged pose. A borrow reuses the completed walk when the pose generation, the player's colour and the slot selection are unchanged. A predicate passed as `slots` is still asked on every borrow, because its answer can change without a setter or a pose step. `draw()` and `posedFrame()` are unchanged ([#327](https://github.com/rig-c/play/pull/327), closes [#326](https://github.com/rig-c/play/issues/326)).
+
 ## 1.31.1
 
 ### Bug Fixes
