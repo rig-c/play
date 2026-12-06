@@ -2464,7 +2464,8 @@ export class RigPlayer {
     if (this.liveDisposed) throw new Error('LIVE_FRAME_DISPOSED: cannot borrow a frame after dispose');
     let frame: LiveFrame;
     if (this.runtimeFrames !== null) {
-      this.runtimeFrames.update(this.poseGeneration, this.color, this.draws, false);
+      // A caller's predicate can change what it draws without a setter or pose step.
+      this.runtimeFrames.update(this.poseGeneration, this.color, this.draws, false, typeof this.slotFilter !== 'function');
       frame = this.runtimeFrames.live;
     } else {
       const identities = new Map(this.slotIdentity().slots.map(slot => [slot.slot, slot]));
