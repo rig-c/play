@@ -1,4 +1,94 @@
-import { CanvasRenderer, DomRenderer, loadModel, RigPlayer, type PosedFrame } from '../src/index';
+import { CanvasRenderer, DomRenderer, loadModel, RigPlayer, type LiveFrame, type ModelAssets, type PosedFrame, type SlotFilter } from '../src/index';
+
+export function measureLiveFrameReuse(root: HTMLElement, assets: ModelAssets) {
+  const player = new RigPlayer(root, assets, { liveFrameChecks: false });
+  const checked = new RigPlayer(root, assets, { liveFrameChecks: true });
+  const slots = (frame: LiveFrame) => Array.from({ length: frame.count }, (_, i) => frame.attachments[frame.drawOrder[i]].slot);
+  try {
+    player.play('hold');
+    checked.play('hold');
+    if (player.poser !== 'runtime' || checked.poser !== 'runtime') throw new Error('LIVE_FRAME_REUSE_FIXTURE: turned/hold needs the runtime poser');
+    const initial = player.liveFrame();
+    const index = initial.drawOrder[0];
+    const templates = player['runtimeFrames']!['templates'];
+    const template = Object.getOwnPropertyDescriptor(templates, index);
+    if (initial.count !== 2 || !template?.value) throw new Error('LIVE_FRAME_REUSE_FIXTURE: expected two drawn templates');
+    // The walk reads this template once. The core's pose evaluation never reads it.
+    let visits = 0;
+    Object.defineProperty(templates, index, { get: () => { visits++; return template.value; } });
+    const walkVisits: number[] = [];
+    let buffersReused: boolean;
+    try {
+      player.advance(1 / 60);
+      walkVisits.push(visits);
+      const first = player.liveFrame();
+      walkVisits.push(visits);
+      const second = player.liveFrame();
+      walkVisits.push(visits);
+      buffersReused = first === second && initial.drawOrder === second.drawOrder && initial.vertices === second.vertices && initial.tint === second.tint;
+    } finally {
+      Object.defineProperty(templates, index, template);
+    }
+
+    const generation = checked.generation;
+    const old = checked.liveFrame();
+    const offset = old.attachments[old.drawOrder[0]].slotIndex * 4;
+    const tint = (frame: LiveFrame) => Array.from({ length: 4 }, (_, i) => frame.tint[offset + i]);
+    checked.color = [1, 1, 1, 1];
+    const unchanged = tint(checked.liveFrame());
+    const leaseStillValid = old.tint[offset] === unchanged[0];
+    const nested = old.tint;
+    checked.color = [0.75, 0.5, 0.25, 0.875];
+    const replaced = tint(checked.liveFrame());
+    let oldLeaseError: string | null = null;
+    try { void nested[offset]; } catch (error) { oldLeaseError = String(error); }
+    const edited = [0.125, 0.25, 0.5, 0.625].map((value, i) => {
+      checked.color[i] = value;
+      return tint(checked.liveFrame());
+    });
+    const color = { unchanged, leaseStillValid, replaced, oldLeaseError, edited, sameGeneration: checked.generation === generation };
+
+    const filterStart = player.generation;
+    const filters = (['s', 'r'] as const).map(name => [name]);
+    const selections: Array<SlotFilter | null> = [...filters, slot => slot === 's', slot => slot === 'r', null];
+    const filterReads = selections.map(filter => {
+      player.slots = filter;
+      const frame = player.liveFrame();
+      return { slots: slots(frame), generationDelta: frame.generation - filterStart };
+    });
+
+    let selected = 's';
+    let calls = 0;
+    const predicate = (slot: string) => { calls++; return slot === selected; };
+    player.slots = predicate;
+    const predicateGeneration = player.generation;
+    const read = () => {
+      const frame = player.liveFrame();
+      return { slots: slots(frame), calls, sameGeneration: frame.generation === predicateGeneration, samePredicate: player.slots === predicate };
+    };
+    const before = read();
+    selected = 'r';
+    const predicateReads = [before, read(), read()];
+
+    let nestedSlots: string[] = [];
+    player.slots = slot => {
+      if (slot !== 's') throw new Error('PREDICATE_INTERRUPTED');
+      player.slots = ['r'];
+      nestedSlots = slots(player.liveFrame());
+      return true;
+    };
+    let interrupted: string | null = null;
+    try { player.liveFrame(); } catch (error) { interrupted = String(error); }
+    const recovery = { nestedSlots, interrupted, slots: slots(player.liveFrame()) };
+    return { walkVisits, buffersReused, color, filterReads, predicateReads, recovery };
+  } finally { player.dispose(); checked.dispose(); }
+}
+
+export async function liveFrameReuseProbe() {
+  const assets = await loadModel({ modelUrl: '/rigs/turned/skeleton.model.json' });
+  try { return measureLiveFrameReuse(document.createElement('div'), assets); }
+  finally { assets.dispose(); }
+}
 
 export function mismatch(a: unknown, b: unknown, path = 'frame'): string | null {
   if (typeof a === 'number' && typeof b === 'number') return Object.is(a, b) ? null : `${path}: ${a} != ${b}`;
