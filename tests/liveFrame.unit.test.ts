@@ -4,7 +4,11 @@ import { checkedLiveFrame, type LiveFrame } from '../src/liveFrame.js';
 
 function frame(): LiveFrame {
   return { generation: 1, count: 1, drawOrder: new Int32Array([0]), vertices: new Float64Array([2, 3]), tint: new Float64Array([1, 1, 1, 1]),
-    attachments: Object.freeze([Object.freeze({ slot: 's', slotIndex: 0, attachment: 'named', skin: 'default', placeholder: 'p', kind: 'region' as const, region: 'r', page: 'page', pma: false, blend: 'Normal' as const, offset: 0, count: 2, uvs: Object.freeze([0, 1]), triangles: Object.freeze([0, 1, 2]), dark: null, clip: null })]) };
+    attachments: Object.freeze([Object.freeze({ slot: 's', slotIndex: 0, attachment: 'named', skin: 'default', placeholder: 'p', kind: 'region' as const, region: 'r', page: 'page', pma: false, blend: 'Normal' as const, offset: 0, count: 2, uvs: Object.freeze([0, 1]), triangles: Object.freeze([0, 1, 2]), dark: null, clip: null })]),
+    drawMetadata(index) {
+      if (index !== 0) throw new RangeError('LIVE_FRAME_DRAW_INDEX');
+      return { z: 2 };
+    } };
 }
 
 test('held frame and nested buffers become stale; a fresh lease reads the next generation', () => {

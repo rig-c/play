@@ -1,0 +1,31 @@
+{
+  "spec": "rigc-rig/1",
+  "name": "draw-metadata",
+  "images": "parts",
+  "skeleton": { "x": -100, "y": -40, "width": 200, "height": 80 },
+  "bones": [
+    { "name": "root" },
+    { "name": "left", "parent": "root", "x": -50 },
+    { "name": "right", "parent": "root", "x": 50 }
+  ],
+  "slots": [
+    { "name": "hidden", "bone": "root", "attachment": null },
+    { "name": "front", "bone": "left", "attachment": "quad" },
+    { "name": "back", "bone": "right", "attachment": "base" }
+  ],
+  "skins": {
+    "default": {
+      "front": {
+        "quad": {
+          "type": "mesh",
+          "image": "quad.png",
+          "hull": 4,
+          "uvs": [0, 0, 1, 0, 1, 1, 0, 1],
+          "vertices": [-20, 20, 20, 20, 20, -20, -20, -20],
+          "triangles": [0, 1, 2, 0, 2, 3]
+        }
+      },
+      "back": { "base": { "image": "base.png" } }
+    }
+  }
+}

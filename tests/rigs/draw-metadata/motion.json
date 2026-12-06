@@ -1,0 +1,18 @@
+{
+  "spec": "rigc-motion/1",
+  "archetype": "draw-metadata",
+  "cut": "test-draw-metadata",
+  "easings": {},
+  "animations": {
+    "cross": {
+      "duration": 1,
+      "loop": false,
+      "note": "The empty slot moves from before the mesh to after it at 0.5, then returns at 1. Both visible attachments keep their compact draw order.",
+      "drawOrder": [
+        { "t": 0.5, "offsets": [{ "slot": "hidden", "offset": 1 }] },
+        { "t": 1 }
+      ],
+      "tracks": []
+    }
+  }
+}

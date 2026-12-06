@@ -193,3 +193,39 @@ test('a null attachment key without a setup attachment has coherent runtime/orac
   expect(planted.some(row => row.expected === 'timeline-null' && row.actual === 'no-attachment' && row.difference !== null)).toBe(true);
   console.log('LIVE_FRAME_NULL_IDENTITY', JSON.stringify({ clean, planted }));
 });
+
+for (const [requested, selected] of [['auto', 'runtime'], ['oracle', 'oracle: explicitly selected']] as const) {
+  test(`drawMetadata follows a hidden slot crossing (${requested})`, async ({ page }) => {
+    await page.goto('/tests/harness.html');
+    await page.waitForFunction(() => Boolean(window.rigPlayHarness));
+    const { poser, frames } = await page.evaluate(requested => window.rigPlayHarness.liveDrawMetadataProbe(requested), requested);
+    expect(poser).toBe(selected);
+    // Authored full order: hidden/front/back, then front/hidden/back at 0.5,
+    // back to setup at 1. The two visible attachments keep their compact indices.
+    const expected = [[0, 1], [0.25, 1], [0.5, 0], [0.75, 0], [1, 1]];
+    expect(frames).toHaveLength(expected.length);
+    for (const [index, [time, frontZ]] of expected.entries()) {
+      expect(frames[index], `drawMetadata ${poser} at ${time}`).toEqual({
+        time,
+        rows: [
+          { slot: 'front', attachment: 'quad', z: frontZ, sequence: 0 },
+          { slot: 'back', attachment: 'base', z: 2, sequence: undefined },
+        ],
+      });
+    }
+  });
+
+  test(`drawMetadata checked lease refuses stale reads (${requested})`, async ({ page }) => {
+    await page.goto('/tests/harness.html');
+    await page.waitForFunction(() => Boolean(window.rigPlayHarness));
+    const result = await page.evaluate(requested => window.rigPlayHarness.staleDrawMetadataProbe(requested), requested);
+    expect(result.poser).toBe(selected);
+    expect(result.before).toBe(1);
+    const stale = `LIVE_FRAME_STALE: borrowed generation ${result.generation} was invalidated; call liveFrame() again`;
+    expect(result.direct).toBe(stale);
+    expect(result.heldRead).toBe(stale);
+    expect(result.heldMetadata).toBe(stale);
+    expect(result.fresh).toBe(0);
+    console.log('LIVE_DRAW_METADATA_STALE', JSON.stringify(result));
+  });
+}
