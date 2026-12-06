@@ -228,4 +228,16 @@ for (const [requested, selected] of [['auto', 'runtime'], ['oracle', 'oracle: ex
     expect(result.fresh).toBe(0);
     console.log('LIVE_DRAW_METADATA_STALE', JSON.stringify(result));
   });
+
+  test(`liveFrame preserves the ordered own keys (${requested})`, async ({ page }) => {
+    await page.goto('/tests/harness.html');
+    await page.waitForFunction(() => Boolean(window.rigPlayHarness));
+    const leases = await page.evaluate(requested => window.rigPlayHarness.liveFrameOwnKeysProbe(requested), requested);
+    // Both live-frame constructors in the packed main baseline use this order.
+    const keys = ['generation', 'count', 'drawOrder', 'vertices', 'tint', 'attachments'];
+    expect(leases).toEqual([
+      { poser: selected, liveFrameChecks: false, keys },
+      { poser: selected, liveFrameChecks: true, keys },
+    ]);
+  });
 }

@@ -207,9 +207,9 @@ export class RuntimeFrames {
     this.colours = colours;
     const owner = this;
     this.live = Object.freeze({
+      __proto__: liveFramePrototype,
       get generation() { return owner.epoch; }, get count() { return owner.drawn; },
       drawOrder: this.order, vertices: this.pose.vertices, tint: this.tint, attachments: Object.freeze(metadata),
-      drawMetadata(index: number) { return readDrawMetadata(owner.renderFrame, index); },
     });
     drawings.set(this.live, this.renderFrame);
   }
@@ -331,10 +331,21 @@ export function oracleLiveFrame(frame: PosedFrame, identities: ReadonlyMap<strin
     offset += points.length;
     return metadata;
   });
-  const live: LiveFrame = {
+  const live = {
+    __proto__: liveFramePrototype,
     generation: frame.generation ?? 0, count: attachments.length, drawOrder, vertices, tint, attachments,
-    drawMetadata(index) { return readDrawMetadata(frame, index); },
   };
   drawings.set(live, frame);
   return live;
 }
+
+const liveFramePrototype = Object.freeze(Object.defineProperty({}, 'drawMetadata', {
+  value: function drawMetadata(this: LiveFrame, index: number) {
+    const drawing = drawings.get(this);
+    // Checked leases bind the raw receiver. Reject direct calls on a proxy to preserve its checks.
+    if (!drawing || Object.getPrototypeOf(this) !== liveFramePrototype) {
+      throw new TypeError('LIVE_FRAME_SOURCE: drawMetadata() needs a liveFrame() borrowed from a player');
+    }
+    return readDrawMetadata(drawing, index);
+  },
+}));

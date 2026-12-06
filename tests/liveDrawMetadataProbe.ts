@@ -64,3 +64,22 @@ export async function staleDrawMetadataProbe(poser: 'auto' | 'oracle') {
     assets.dispose();
   }
 }
+
+export async function liveFrameOwnKeysProbe(poser: 'auto' | 'oracle') {
+  const assets = await loadRig('turned', { regions: 'none' });
+  try {
+    return [false, true].map(liveFrameChecks => {
+      const player = new RigPlayer(document.createElement('div'), assets, { mode: 'canvas', poser, liveFrameChecks });
+      try {
+        player.play('hold');
+        // Keep symbols in the comparison using values Playwright can serialize.
+        const keys = Reflect.ownKeys(player.liveFrame()).map(key => typeof key === 'symbol' ? { symbol: String(key) } : key);
+        return { poser: player.poser, liveFrameChecks, keys };
+      } finally {
+        player.dispose();
+      }
+    });
+  } finally {
+    assets.dispose();
+  }
+}
