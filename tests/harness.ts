@@ -2,6 +2,7 @@ import { physicsScopeNativeAA, physicsScopeAB, physicsScopeContracts, physicsSco
 import { atlasNativeRoundtrip } from './atlasNativeRoundtrip';
 import { runtimeEventsProbe, runtimeSeekEventsProbe, runtimeSkinProbe } from './runtimeStage1Probe';
 import { liveAttachmentPropertiesProbe, liveFrameProbe, liveFrameReuseProbe, liveFrameTransitions, liveFrameNullIdentity, runtimeMetadataProbe, runtimePhysicsPolicyProbe, runtimeClipRendererProbe } from './liveFrameProbe';
+import { liveDrawMetadataProbe, liveFrameOwnKeysProbe, staleDrawMetadataProbe } from './liveDrawMetadataProbe';
 import { batchContextInputProbe, batchContextProbe } from './batch-context';
 import { step1ControlProbe } from './step1-control-probe';
 import { liveCoreProbe } from './liveCoreProbe';
@@ -232,6 +233,9 @@ export interface RigPlayHarness {
   runtimeSkinProbe: typeof runtimeSkinProbe;
   liveAttachmentPropertiesProbe: typeof liveAttachmentPropertiesProbe;
   liveFrameProbe: typeof liveFrameProbe;
+  liveDrawMetadataProbe: typeof liveDrawMetadataProbe;
+  liveFrameOwnKeysProbe: typeof liveFrameOwnKeysProbe;
+  staleDrawMetadataProbe: typeof staleDrawMetadataProbe;
   liveFrameReuseProbe: typeof liveFrameReuseProbe;
   runtimeMetadataProbe: typeof runtimeMetadataProbe;
   runtimePhysicsPolicyProbe: typeof runtimePhysicsPolicyProbe;
@@ -10324,6 +10328,9 @@ window.rigPlayHarness = {
   runtimeSkinProbe,
   liveAttachmentPropertiesProbe,
   liveFrameProbe,
+  liveDrawMetadataProbe,
+  liveFrameOwnKeysProbe,
+  staleDrawMetadataProbe,
   liveFrameReuseProbe,
   runtimeMetadataProbe,
   runtimePhysicsPolicyProbe,

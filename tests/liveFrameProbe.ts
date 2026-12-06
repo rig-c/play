@@ -1,4 +1,5 @@
 import { CanvasRenderer, DomRenderer, loadModel, RigPlayer, type LiveFrame, type ModelAssets, type PosedFrame, type SlotFilter } from '../src/index';
+import { renderFrameOf } from '../src/liveFrameSource';
 import { loadRig } from './rigFrames';
 
 export function measureLiveFrameReuse(root: HTMLElement, assets: ModelAssets) {
@@ -104,6 +105,33 @@ export function mismatch(a: unknown, b: unknown, path = 'frame'): string | null 
   return null;
 }
 
+/** Compare all rows at the compact index the renderer and the lease share. */
+function compareDrawMetadata(view: LiveFrame, snapshot: PosedFrame, path: string, differences: string[]): void {
+  const read = view.drawMetadata;
+  if (typeof read !== 'function') {
+    differences.push(`${path}: drawMetadata capability missing`);
+    return;
+  }
+  const { order } = renderFrameOf(view);
+  if (view.count !== order.length || view.count !== snapshot.order.length) {
+    differences.push(`${path}: live/render/snapshot row counts ${view.count}/${order.length}/${snapshot.order.length}`);
+    return;
+  }
+  for (let index = 0; index < view.count; index++) {
+    const live = read.call(view, index);
+    const attachment = view.attachments[view.drawOrder[index]];
+    const row = `${path} row ${index} (${attachment.slot})`;
+    for (const [source, slot] of [['render', order[index]], ['posedFrame', snapshot.order[index]]] as const) {
+      if (attachment.slot !== slot.slot || attachment.kind !== slot.kind) {
+        differences.push(`${row}: ${source} has ${slot.slot} (${slot.kind}); live kind is ${attachment.kind}`);
+      }
+      const sequence = slot.kind === 'mesh' ? slot.sequence : undefined;
+      const difference = mismatch({ z: live.z, sequence: live.sequence }, { z: slot.z, sequence }, `${row} vs ${source}`);
+      if (difference) differences.push(difference);
+    }
+  }
+}
+
 function pixels(player: RigPlayer): Uint8ClampedArray {
   const renderer = player.renderer as CanvasRenderer;
   const canvas = renderer.canvas;
@@ -177,6 +205,11 @@ export async function liveFrameProbe(rig: string, mutant: 'none' | 'vertices' | 
               const previous = a.order[j], previousAttachment = view.attachments[view.drawOrder[j]];
               if (slot.clip && slot.clip === previous.clip && attachment.clip !== previousAttachment.clip) numeric.push(`live shared clip ${slot.slot} differs`);
             }
+          }
+          // The standing specs and runtime-corpus-browser both gate on numeric.
+          if (mutant === 'none') {
+            compareDrawMetadata(view, a, `drawMetadata selected (${runtime.poser}) step ${count} dt=${step}`, numeric);
+            compareDrawMetadata(oracle.liveFrame(), b, `drawMetadata forced oracle step ${count} dt=${step}`, numeric);
           }
           try { Reflect.set(view.vertices, '0', 123); } catch (error) { readonly = String(error).includes('LIVE_FRAME_READONLY'); }
           const bounds = oracle.bounds();

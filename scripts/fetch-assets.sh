@@ -191,6 +191,7 @@ test_rig physics-scope physics-scope
 test_rig parameters parameters
 test_rig draw draw
 test_rig topology topology
+PARTS_FROM="$TEST_RIGS_SRC/topology/parts" test_rig draw-metadata draw-metadata
 test_rig sets sets
 test_rig sets sets-packed --pack
 rm -rf "$RIGS_DEST/sets-packed/parts"
