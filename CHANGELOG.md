@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.32.0
+
+### Features
+
+* **live frame:** a borrowed `LiveFrame` gives each drawn slot's full draw-order `z` and, for a mesh, its `sequence`, through `drawMetadata(i)`. `i` is the same compact index as `drawOrder[i]`, and the values equal what `posedFrame()` reports for the same frame, on both posers. A host that keeps a record of what it drew can now read them per frame instead of caching them per attachment. A cache goes stale when a hidden slot moves across a visible one, because the true `z` changes while the visible slot's compact index does not. The values are read from existing render rows on demand; nothing is written per draw. A read after the lease's generation has passed throws `LIVE_FRAME_STALE` in checked mode, and an index outside `0 <= i < count` throws `LIVE_FRAME_DRAW_INDEX`. The member is optional on the `LiveFrame` type, so `LiveFrame` objects built by callers still type-check. A frame borrowed from a player always has it. The packed declarations are byte-identical to 1.31.2 apart from this member and its comment ([#331](https://github.com/rig-c/play/pull/331), closes [#330](https://github.com/rig-c/play/issues/330)).
+
 ## 1.31.2
 
 ### Performance
