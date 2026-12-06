@@ -1,4 +1,5 @@
 import { CanvasRenderer, DomRenderer, loadModel, RigPlayer, type LiveFrame, type ModelAssets, type PosedFrame, type SlotFilter } from '../src/index';
+import { loadRig } from './rigFrames';
 
 export function measureLiveFrameReuse(root: HTMLElement, assets: ModelAssets) {
   const player = new RigPlayer(root, assets, { liveFrameChecks: false });
@@ -239,6 +240,34 @@ export async function runtimeMetadataProbe() {
     } finally { players.forEach(player => player.dispose()); assets.dispose(); }
   }
   return results;
+}
+
+/** Check the actual metadata objects, including attachments outside the draw order. */
+export async function liveAttachmentPropertiesProbe(rig: string, animation: string) {
+  const hasFastProperties = new Function('attachment', 'return %HasFastProperties(attachment);') as (attachment: object) => boolean;
+  const assets = await loadRig(rig, { regions: 'none' });
+  try {
+    // Checked leases wrap metadata in proxies; inspect the production objects.
+    const player = new RigPlayer(document.createElement('div'), assets, { mode: 'canvas', liveFrameChecks: false });
+    try {
+      player.play(animation);
+      const frame = player.liveFrame();
+      let clipped = 0;
+      for (let i = 0; i < frame.count; i++) {
+        if (frame.attachments[frame.drawOrder[i]].clip !== null) clipped++;
+      }
+      const attachments = frame.attachments.map(attachment => ({
+        slot: attachment.slot,
+        placeholder: attachment.placeholder,
+        fast: hasFastProperties(attachment),
+      }));
+      return { poser: player.poser, drawn: frame.count, clipped, attachments };
+    } finally {
+      player.dispose();
+    }
+  } finally {
+    assets.dispose();
+  }
 }
 
 /** Physics keeps the existing clock, clamp, replay and movement path by name. */

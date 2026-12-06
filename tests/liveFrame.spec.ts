@@ -71,6 +71,32 @@ test('runtime dark, order and shared clips preserve snapshots, filters and neste
   expect(rows.find(row => row.rig === 'figure')!.shared).toBe(true);
 });
 
+test('runtime live attachment metadata keeps V8 fast properties', async ({ browserName, playwright, baseURL }) => {
+  test.skip(browserName !== 'chromium', 'WebKit has no V8 %HasFastProperties intrinsic');
+  const browser = await playwright.chromium.launch({ args: ['--js-flags=--allow-natives-syntax'] });
+  try {
+    const page = await browser.newPage({ baseURL });
+    await page.goto('/tests/harness.html');
+    await page.waitForFunction(() => Boolean(window.rigPlayHarness));
+
+    const figure = await page.evaluate(() => window.rigPlayHarness.liveAttachmentPropertiesProbe('figure', 'tilted_moved'));
+    const turned = await page.evaluate(() => window.rigPlayHarness.liveAttachmentPropertiesProbe('turned', 'hold'));
+    expect(figure.attachments).toHaveLength(27);
+    expect(figure.clipped).toBeGreaterThan(0);
+    expect(figure.drawn).toBeLessThan(figure.attachments.length);
+    expect(turned.attachments).toHaveLength(2);
+    expect(turned.drawn).toBe(2);
+    expect(turned.clipped).toBe(0);
+    for (const [rig, result] of [['figure', figure], ['turned', turned]] as const) {
+      expect(result.poser, rig).toBe('runtime');
+      const slow = result.attachments.filter(attachment => !attachment.fast);
+      expect(slow, `${rig}: dictionary properties in the live attachment table`).toEqual([]);
+    }
+  } finally {
+    await browser.close();
+  }
+});
+
 test('physics names its oracle policy and preserves nonloop timeScale, replay and movement', async ({ page }) => {
   await page.goto('/tests/harness.html');
   await page.waitForFunction(() => Boolean(window.rigPlayHarness));
