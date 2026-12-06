@@ -113,10 +113,20 @@ export function checkedLiveFrame(frame: LiveFrame, current: () => number): LiveF
   return lease;
 }
 
-/** Keep the optional accessor's capture out of data-only attachment creation. */
-function withLiveClip(metadata: LiveAttachment, template: PosedSlot | null): LiveAttachment {
-  Object.defineProperty(metadata, 'clip', { get: () => template?.clip ?? null });
-  return metadata;
+const liveClipTemplates = new WeakMap<LiveAttachment, PosedSlot>();
+const liveClipDescriptor = {
+  enumerable: true,
+  get(this: LiveAttachment): LiveClip | null {
+    return liveClipTemplates.get(this)?.clip ?? null;
+  },
+};
+
+function withLiveClip(metadata: Omit<LiveAttachment, 'clip'>, template: PosedSlot | null): LiveAttachment {
+  // Add an own accessor with one shared getter. Replacing an existing data
+  // property or using a different getter per attachment loses V8 fast properties.
+  const attachment = Object.defineProperty(metadata, 'clip', liveClipDescriptor) as LiveAttachment;
+  if (template !== null) liveClipTemplates.set(attachment, template);
+  return attachment;
 }
 
 /** @internal Runtime draw state. Constructed once per document view. */
@@ -175,12 +185,11 @@ export class RuntimeFrames {
         offset: attachment.offset, count: attachment.count,
         uvs: Object.freeze(template?.uvs ?? []), triangles: Object.freeze(template?.kind === 'mesh' ? template.triangles : []),
         dark: template?.dark ?? null,
-        clip: null,
       };
       // Keep data-only metadata for a model with no clips. Besides being
       // unnecessary there, the accessor changes JSC's allocation behavior
       // when callers read the attachment's offset on the loose path fixture.
-      metadata.push(Object.freeze(this.pose.clipping === null ? item : withLiveClip(item, template)));
+      metadata.push(Object.freeze(this.pose.clipping === null ? { ...item, clip: null } : withLiveClip(item, template)));
       return template;
     });
     this.colours = colours;
