@@ -982,6 +982,84 @@ To switch one driver's set while another stays — a new viseme while a gesture
 holds — name the new list in one call (`setSets(['viseme_a', 'gesture_chin'])`)
 or `removeSet` then `addSet`; the first re-poses once, the second twice.
 
+#### Rendering a still with chosen sets, headless
+
+A review sheet of a rig with sets is rendered by this package, because the set
+rule lives here: `rigc render` does not read `sets.json`
+([rig-c/core#1846](https://github.com/rig-c/core/issues/1846)). There is no
+command for it; a headless browser and the calls above are enough. Save this as
+`set-sheet.mjs` in a project that has Playwright (`@playwright/test`) and its
+Chromium installed:
+
+```js
+// node set-sheet.mjs <play dist dir> <build dir> <out.png> <set,set,…> [<animation> <seconds>]
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { chromium } from '@playwright/test';
+
+const [dist, build, out, list = '', animation, seconds = '0'] = process.argv.slice(2);
+const sets = list.split(',').filter(Boolean);
+const types = { js: 'text/javascript', json: 'application/json', png: 'image/png' };
+
+const browser = await chromium.launch();
+try {
+  const page = await browser.newPage({ deviceScaleFactor: 1 });
+  // Serve the two directories to the page; a missing file is a 404, which is how a build says "no sets".
+  await page.route('http://sheet.test/**', async (route) => {
+    const path = decodeURIComponent(new URL(route.request().url()).pathname);
+    if (path === '/') return route.fulfill({ contentType: 'text/html', body: '<!doctype html><div id="root"></div>' });
+    const file = path.startsWith('/play/') ? join(dist, path.slice(6)) : join(build, path.slice(7)); // /build/…
+    try {
+      await route.fulfill({ contentType: types[file.split('.').pop()], body: await readFile(file) });
+    } catch {
+      await route.fulfill({ status: 404, body: '' });
+    }
+  });
+  await page.goto('http://sheet.test/');
+  const sheet = await page.evaluate(async ({ sets, animation, seconds }) => {
+    const { loadModel, RigPlayer } = await import('/play/index.js');
+    const assets = await loadModel({ modelUrl: '/build/skeleton.model.json', regions: 'none' });
+    const player = new RigPlayer(document.getElementById('root'), assets, { mode: 'canvas' });
+    player.renderer.viewport = assets.stage; // one frame for every sheet; null fits the drawn slots
+    player.setSets(sets); // refuses an unknown name, and two sets touching one slot
+    if (animation) {
+      player.play(animation, { loop: false });
+      player.seek(seconds);
+    }
+    player.draw(); // without `play`, the setup pose
+    const png = player.renderer.canvas.toDataURL('image/png');
+    return { png, activeSets: player.activeSets, backend: player.renderer.backendActive };
+  }, { sets, animation, seconds: Number(seconds) });
+  const bytes = Buffer.from(sheet.png.split(',')[1], 'base64');
+  await writeFile(out, bytes);
+  console.log(`${out}: ${bytes.length} bytes, sets [${sheet.activeSets}], ${sheet.backend}`);
+} finally {
+  await browser.close();
+}
+```
+
+In a project, `<play dist dir>` is `node_modules/@rig-c/play/dist`. In this
+repository, `bun run build:lib` writes `dist/` and `bun run fetch-assets` builds
+the `sets-packed` test rig (`rigc build --pack`, with its `sets.json`):
+
+```bash
+node set-sheet.mjs dist public/rigs/sets-packed smile.png smile
+node set-sheet.mjs dist public/rigs/sets-packed wink-dance.png wink dance 0.5
+```
+
+Several names, comma-separated, are active together, as in `setSets`; an empty
+list (`''`) draws the base attachments. A build with no `sets.json` is refused.
+The sets are active before the animation is opened, so a rig with physics is
+replayed to the time with them on.
+
+**What the sheet guarantees**: the set selection, the `hides`, the hidden
+`<base>_still` companions and the refusals are the runtime's own, because the
+runtime applied them. **What it does not**: pixel equality with a host that
+draws `posedFrame()` itself, whose rasterizer, blending and scale are its own.
+Nor are the pixels a cross-machine constant: the script prints which backend
+drew (`webgl`, or the `canvas2d` fallback), so compare sheets made by the same
+backend, browser and machine.
+
 ### Slot identity snapshot (`slotIdentity()`)
 
 To inspect which attachment key, owning skin and visibility state each slot
