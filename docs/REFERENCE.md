@@ -1115,8 +1115,9 @@ rig-c's live tracks (`openTracks`), whose mixing is the Spine runtime's
 
 ```ts
 player.play('idle');                                        // track 0, as always
-player.play('smile', { track: 1, loop: false, mix: 0.2 });  // held at its end, mixed in over 0.2 s
-player.play('wave', { track: 2, loop: false, mix: 0.1 });   // a one-shot…
+player.clear(1);                                            // track 1 is empty: something for the mix to start from
+player.play('smile', { track: 1, loop: false, mix: 0.2 });  // held at its end, faded in over 0.2 s
+player.play('wave', { track: 2, loop: false });             // a one-shot, cut in…
 player.queueClear(2, { mix: 0.1 });                         // …mixed back out over its last 0.1 s
 player.queue('idle_b', { track: 0, mix: 0.3 });             // after the current idle cycle completes
 player.clear(1, { mix: 0.2 });                              // the layer gone, the base showing through
@@ -1125,6 +1126,16 @@ player.play('blink', { track: 3, alpha: 0.6 });            // the same clip at a
 player.setAlpha(3, 0.85);                                   // …changed while it plays
 player.play('breath', { track: 4, additive: true });        // adds to what the tracks below posed
 ```
+
+**Fading a layer in from nothing.** `mix` is the time the entry already on the track
+mixes out over, so on an empty track — one that never held an entry, or whose
+`entry(track)` is null again after a `clear` ran out — there is nothing to mix from
+and the new entry cuts in at full weight whatever its `mix`, as in the Spine runtime.
+To fade it in, call `clear(track)` right before the `play`, in the same tick (a step
+in between ends the empty entry), or play it at `alpha: 0` and raise it with
+`setAlpha(track, alpha)` as you step. Clear only when `entry(track)` is null: over a
+running entry, `clear(track)` cuts that entry out and the crossfade is lost. Neither
+way fades an attachment the layer keys; it shows from the first pose.
 
 **Weight and additive layers** (rig-c 2.39.0, the runtime's `TrackEntry.alpha` and
 `additive`): `alpha` (0..1, default 1) multiplies every timeline the entry applies;
@@ -1141,16 +1152,23 @@ replacing entry. A weight below 1 or an additive entry composes, as a mix does.
 
 `play(name)` keeps meaning what it meant: a plain play on track 0 runs on rig-c's
 single live track, which poses everything the core poses. The first call that
-composes — a `mix`, a `track` above 0, a `queue`, a `clear` — moves the player onto
-the tracks, carrying the single track over by **replay** (its animation set, pose 0
-taken, stepped to its time in `seekStep` increments — one pose per step played, so
-on a stage that idled a while that is one long frame; the core offers no hand-over
-of a live track's state). To never pay it, stand the player on the tracks from the
-start: `new RigPlayer(root, assets, { tracks: true })`. Pick the single track for a
-rig whose animations key what the tracks do not mix (below); pick the tracks for
-layering. Either way, after the first `mix`, `track` above 0, `queue` or `clear`,
-`seek` and `skin` are refused by name, since the player cannot replay a composition
-to a time — step it forward instead.
+composes — a `mix`, a `track` above 0, a `queue`, a `clear`, a `setAlpha` — moves the
+player onto the tracks, carrying the single track over by **replay** (its animation
+set, pose 0 taken, stepped to its time in `seekStep` increments — one pose per step
+played, so on a stage that idled a while that is one long frame; the core offers no
+hand-over of a live track's state). To never pay it, stand the player on the tracks
+from the start: `new RigPlayer(root, assets, { tracks: true })`, or, where other code
+constructs the player, make a composing call (`player.clear(1)`) right after the first
+`play`, before track 0 has advanced. Pick the single track for a rig whose animations
+key what the tracks do not mix (below); pick the tracks for layering. Either way,
+after the first `mix`, `track` above 0, `queue`, `clear` or `setAlpha`, `seek` and
+`skin` are refused by name, since the player cannot replay a composition to a time —
+step it forward instead.
+
+`player.composed` is a state, not a capability: whether the player is on the tracks
+now. It is false until the first composing call (under `tracks: true`, until the first
+`play`) and stays true after it, so a layer gated on it at load is never played.
+
 Every entry mixes from the setup pose each step, so `adjust` writes still last one
 pose. **What the tracks do not mix**, in rig-c's words at `play`/`queue`: an
 animation keying a constraint (ik, transform, path, physics, slider), a sequence,
