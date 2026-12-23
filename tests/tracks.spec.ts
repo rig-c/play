@@ -98,3 +98,38 @@ test('alpha and additive entries pose as rig-c\'s tracks do; alpha leaves events
   expect(r.setAlphaEmptyError.length).toBeGreaterThan(0);
   expect(r.setAlphaComposes).toBe(true);
 });
+
+test('mix on an empty track cuts in, a clear in the same tick or an alpha ramp fades in; composed turns true with the first composing call', async ({ page }) => {
+  const r = await page.evaluate(() => window.rigPlayHarness.trackFadeProbe());
+
+  // The layer's weight after the call (index 0) and after each of 14 steps of 1/60 s; the mix is 0.2 s, 12 steps.
+  const expectWeights = (got: number[], want: (k: number) => number) => {
+    expect(got).toHaveLength(15);
+    got.forEach((w, k) => expect(Math.abs(w - want(k)), `step ${k}: ${w}`).toBeLessThan(1e-6));
+  };
+  const cut = () => 1;
+  const fade = (k: number) => Math.min(1, k / 12);
+
+  // Nothing to mix from: a track that never held an entry, and one whose entry has ended.
+  expectWeights(r.neverHeld, cut);
+  expectWeights(r.clearedStepBefore, cut);
+  expect(r.entryAfterClearRanOut).toBeNull();
+  expectWeights(r.afterClearRanOut, cut);
+
+  // The empty animation a clear leaves is something to mix from while it lasts.
+  expectWeights(r.clearedSameTick, fade);
+  expectWeights(r.alphaRamp, fade);
+  expect(r.duringClear[0]).toBeLessThan(0.6);
+  // A clear over a running layer cuts that layer out, so the crossfade is lost.
+  expectWeights(r.clearOverRunningLayer, fade);
+
+  // An attachment does not fade: the layer's is up at weight 0.
+  expect(r.clipAtWeightZero).toEqual({ noLayer: false, cleared: true, alphaZero: true });
+
+  expect(r.composed).toEqual({ created: false, afterPlainPlay: false, afterCompose: true, afterLayerEnded: true, afterPlainPlayAgain: true });
+  expect(r.composedTracksOption).toEqual({ created: false, afterPlainPlay: true });
+
+  // Composing before track 0 has advanced: pose 0 and the re-pose, and no replay later.
+  expect(r.posesComposeAtZero).toBe(2);
+  expect(r.posesComposeLater).toBe(1);
+});

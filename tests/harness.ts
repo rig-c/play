@@ -8,6 +8,7 @@ import { step1ControlProbe } from './step1-control-probe';
 import { liveCoreProbe } from './liveCoreProbe';
 import { capIdentityProbe, zoomBufferProbe } from './zoomBufferProbe';
 import { setEaseB5Probe, setEaseProbe, type B5Hashes, type SetEaseProbeResult } from './setEaseProbe';
+import { trackFadeProbe, type TrackFadeProbeResult } from './trackFadeProbe';
 import { setPhysicsProbe, type SetPhysicsProbeResult } from './setPhysicsProbe';
 import { heldClockProbe, type HeldClockProbeResult } from './heldClockProbe';
 import { setupMeshLiteralProbe } from './setupMeshLiteral';
@@ -304,6 +305,7 @@ export interface RigPlayHarness {
   slotFilterProbe(): Promise<SlotFilterProbeResult>;
   trackModeProbe(): Promise<TrackModeProbeResult>;
   alphaAdditiveProbe(): Promise<AlphaAdditiveProbeResult>;
+  trackFadeProbe(): Promise<TrackFadeProbeResult>;
   glCreationFallbackProbe: typeof glCreationFallbackProbe;
   glLossFallbackProbe: typeof glLossFallbackProbe;
   glGrantFallbackProbe: typeof glGrantFallbackProbe;
@@ -10369,6 +10371,7 @@ window.rigPlayHarness = {
   glGrantFallbackProbe,
   alphaAdditiveProbe,
   trackModeProbe,
+  trackFadeProbe,
   slotFilterProbe,
   tracksProbe,
   regionLoadingProbe,
