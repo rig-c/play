@@ -47,6 +47,8 @@ jobs:
       - name: Check composed-take plant preimages (offline)
         run: node tests/composed-take-plants.mjs "$RUNNER_TEMP/composed-take-plants" preflight
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
       - run: bun install --frozen-lockfile
       - name: Check README scope and planted failures (offline)
         run: |
@@ -160,6 +162,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
       - uses: actions/setup-node@v4
         with:
           node-version: 22

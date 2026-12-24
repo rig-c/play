@@ -4,6 +4,9 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    // TypeScript 7 loads only the `@types` packages named here. The program uses
+    // Node built-ins through `@rig-c/core`'s source and the test and bench files.
+    "types": ["node"],
     "strict": true,
     // `noUnusedLocals` and `noUnusedParameters` stay off for now: Play typechecks
     // `@rig-c/core`'s raw `.ts` source, and core's source carries unused findings

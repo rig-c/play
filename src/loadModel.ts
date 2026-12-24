@@ -396,7 +396,7 @@ async function fetchText(fetchImpl: ModelFetch, url: string): Promise<string> {
 function loadImage(url: string, crossOrigin?: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const image = new Image();
-    if (crossOrigin !== undefined) image.crossOrigin = crossOrigin;
+    if (crossOrigin !== undefined) image.crossOrigin = crossOrigin as HTMLImageElement['crossOrigin'];
     image.onload = () => resolve(image);
     image.onerror = () => reject(new Error(`Failed to load page image: ${url}`));
     image.src = url;

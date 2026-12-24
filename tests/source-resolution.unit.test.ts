@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { dirname, resolve, sep } from 'node:path';
 import { after, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { parseConfigFileTextToJson, preProcessFile } from 'typescript';
+import { parseConfigFileTextToJson, preProcessFile } from 'typescript-api';
 import { build as viteBuild, defaultClientConditions } from 'vite';
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -451,6 +451,7 @@ test(
           moduleResolution: 'bundler',
           customConditions: ['@rig-c/source'],
           allowImportingTsExtensions: true,
+          types: ['node'],
           lib: ['ES2022', 'DOM', 'DOM.Iterable'],
           strict: true,
           noEmit: true,

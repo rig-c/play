@@ -15,7 +15,7 @@ import { tmpdir } from 'node:os';
 import { dirname, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, test } from '@playwright/test';
-import { parseConfigFileTextToJson } from 'typescript';
+import { parseConfigFileTextToJson } from 'typescript-api';
 
 /**
  * What npm ships, checked the way a consumer meets it — node-side, no browser.
