@@ -45,7 +45,7 @@ bun --conditions=@rig-c/source ./cli.ts
 
 ### 2. TypeScript (`tsconfig.json`)
 
-Add `@rig-c/source` to `compilerOptions.customConditions` (with `moduleResolution: "bundler"` and `allowImportingTsExtensions: true`, as `@rig-c/play` source and `@rig-c/core` source entries use TypeScript sources):
+Add `@rig-c/source` to `compilerOptions.customConditions` (with `moduleResolution: "bundler"` and `allowImportingTsExtensions: true`, as `@rig-c/play` source and `@rig-c/core` source entries use TypeScript sources). TypeScript 7 loads only the `@types` packages named in `types`, and `@rig-c/core`'s source uses Node built-ins, so install `@types/node` and name it:
 
 ```json
 {
@@ -54,6 +54,7 @@ Add `@rig-c/source` to `compilerOptions.customConditions` (with `moduleResolutio
     "moduleResolution": "bundler",
     "customConditions": ["@rig-c/source"],
     "allowImportingTsExtensions": true,
+    "types": ["node"],
     "noEmit": true
   }
 }

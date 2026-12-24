@@ -451,6 +451,7 @@ test(
           moduleResolution: 'bundler',
           customConditions: ['@rig-c/source'],
           allowImportingTsExtensions: true,
+          types: ['node'],
           lib: ['ES2022', 'DOM', 'DOM.Iterable'],
           strict: true,
           noEmit: true,
