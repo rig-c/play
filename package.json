@@ -89,10 +89,10 @@
     "predev": "bash scripts/fetch-assets.sh",
     "dev": "vite",
     "prebuild": "bash scripts/fetch-assets.sh",
-    "build": "tsc --noEmit && vite build",
+    "build": "node node_modules/typescript/bin/tsc --noEmit && vite build",
     "build:lib": "rm -rf dist && node scripts/build-lib.mjs dist",
     "hooks": "([ -e .git ] && [ -f .githooks/pre-commit ] && [ \"$(git config --get core.hooksPath 2>/dev/null)\" != .githooks ] && git rev-parse --git-dir >/dev/null 2>&1 && git config core.hooksPath .githooks >/dev/null 2>&1 || true)",
-    "typecheck": "bun run hooks && tsc --noEmit",
+    "typecheck": "bun run hooks && node node_modules/typescript/bin/tsc --noEmit",
     "lint": "bun run hooks && bash scripts/bun.sh lint --no-script .",
     "prepublishOnly": "node -e \"console.error('Publish the release tarball produced by scripts/pack-release.mjs. See RELEASING.md.'); process.exit(1)\"",
     "preview": "vite preview",
@@ -108,7 +108,8 @@
     "@rig-c/core": "3.12.0",
     "@rig-c/parts": "2.70.0",
     "@types/node": "^22",
-    "typescript": "^5.6.0",
+    "typescript": "7.1.2",
+    "typescript-api": "npm:typescript@5.9.3",
     "vite": "^6.0.0"
   }
 }

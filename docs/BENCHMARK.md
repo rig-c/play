@@ -217,7 +217,7 @@ player and renderer sources from an immutable origin revision and records
 their archive hash. The baseline renderer is independent of the candidate;
 changing a renderer cannot silently change both arms. Check with
 `bun scripts/check-load-profile.mjs` and
-`bunx tsc --noEmit -p bench/tsconfig.load.json`.
+`node node_modules/typescript/bin/tsc --noEmit -p bench/tsconfig.load.json`.
 
 Run `node scripts/load-bench.mjs --dry-run` before admitting a timed run.
 It uses the actual browser, checks one model request per load, requires the
