@@ -1,19 +1,9 @@
-import {
-  activeBones,
-  type CompiledDocument,
-  CoreInputError,
-  type CoreSlotRow,
-  type DrawnRegion,
-  documentPageLookup,
-  drawnRegions,
-  meshPageUvs,
-  type ModelPage,
-  type RawDrawn,
-  type RawPose,
-  readUvSequences,
-  regionPageUvs,
-  type UvSource,
-} from '@rig-c/core/core';
+import { CoreInputError, type CoreSlotRow, type DrawnRegion, drawnRegions, type RawPose } from '@rig-c/core/core';
+import { meshUvs, regionUvs, trianglesOf } from './posed-frame/mapping.js';
+import type { FrameSource } from './posed-frame/source.js';
+
+/** @internal */
+export { type FrameSource, frameSource, type TriangleCache } from './posed-frame/source.js';
 
 /**
  * The record the DOM tier draws: one posed moment of a rig, every slot the
@@ -124,142 +114,10 @@ export interface PosedMesh extends PosedSlotCommon {
 
 export type PosedSlot = PosedRegion | PosedMesh;
 
-/** @internal */
-export interface TriangleCache {
-  /** Known frozen triangle arrays mapped by object identity to their kept frozen output. */
-  byRef: WeakMap<readonly number[], number[]>;
-  /** Frozen triangle lists kept for this slot and attachment, compared index for index on the fallback path. */
-  lists: number[][];
-}
-
-/**
- * What a document's frames read besides the pose, built once per document
- * view (`frameSource`): where every region sits on its page, each record's
- * sequence, which bones are active, and the per-region arrays the frames
- * share.
- *
- * @internal Not part of the package API: it holds `rig-c/core` objects, and
- * the package's types name none of them.
- */
-export interface FrameSource {
-  doc: CompiledDocument;
-  uv: UvSource;
-  pages: ReadonlyMap<string, ModelPage>;
-  active: ReadonlySet<string>;
-  boneOf: ReadonlyMap<string, string>;
-  /** Setup slot index by slot name (`doc.slots`), for direct O(1) slot-row and setup-drawOrder indexing. */
-  slotIndex: ReadonlyMap<string, number>;
-  /** Page UVs kept per placement and attachment UV array, so a mesh's `uvs` is one object for its lifetime. */
-  uvs: WeakMap<object, Map<readonly number[], number[]>>;
-  /** Region page UVs kept per placement, so a region's `uvs` is one object for its lifetime. */
-  regionUvs: WeakMap<object, number[]>;
-  /** Triangle caches kept per slot and attachment: frozen identity fast path plus value-checked fallback. */
-  triangles: Map<string, Map<string, TriangleCache>>;
-}
-
-/**
- * Builds the frame source for one view of a document — the view the track was
- * opened on (`underSkin` / `underNoSkin`), since which bones are active is a
- * fact of the skin. `text` is the document's own text: the sequences' `start`
- * and `digits` are not kept by `readModel`, and `readUvSequences` reads them
- * off the parsed JSON.
- *
- * @internal
- */
-export function frameSource(doc: CompiledDocument, parsed: unknown): FrameSource {
-  if (doc.pages === null) {
-    throw new CoreInputError(
-      `a ${doc.spec} document does not state where each region sits on its page; build it with \`rigc build\``,
-    );
-  }
-  const pages = new Map(doc.pages.map((page) => [page.name, page]));
-  const boneOf = new Map<string, string>();
-  const slotIndex = new Map<string, number>();
-  for (let i = 0; i < doc.slots.length; i++) {
-    const slot = doc.slots[i];
-    boneOf.set(slot.name, slot.bone);
-    slotIndex.set(slot.name, i);
-  }
-  return {
-    doc,
-    uv: { lookup: documentPageLookup(doc.pages), sequences: readUvSequences(parsed) },
-    pages,
-    active: activeBones(doc),
-    boneOf,
-    slotIndex,
-    uvs: new WeakMap(),
-    regionUvs: new WeakMap(),
-    triangles: new Map(),
-  };
-}
-
 /** A slot row's colour channel. The core writes `null` only for a value that is not finite. */
 function channel(value: number | null, slot: string): number {
   if (value === null) throw new CoreInputError(`slot "${slot}": the pose computed a colour channel that is not finite`);
   return value;
-}
-
-/** The page UVs a drawn mesh samples — `meshPageUvs`, kept per placement and UV array. */
-function meshUvs(source: FrameSource, found: DrawnRegion): number[] {
-  const art = found.art as readonly number[];
-  let byArt = source.uvs.get(found.found);
-  if (byArt === undefined) {
-    byArt = new Map();
-    source.uvs.set(found.found, byArt);
-  }
-  let kept = byArt.get(art);
-  if (kept === undefined) {
-    kept = meshPageUvs(found.found.region, found.found.page, art);
-    byArt.set(art, kept);
-  }
-  return kept;
-}
-
-/** The page UVs a drawn region samples — `regionPageUvs`, kept per placement. */
-function regionUvs(source: FrameSource, found: DrawnRegion): number[] {
-  let kept = source.regionUvs.get(found.found);
-  if (kept === undefined) {
-    kept = regionPageUvs(found.found.region, found.found.page);
-    source.regionUvs.set(found.found, kept);
-  }
-  return kept;
-}
-
-/**
- * A frozen triangle list equal, index for index, to `drawn.triangles`, kept
- * per slot and attachment for reuse by identity.
- *
- * `rig-c/core`'s `meshArraysOf` hands `RawDrawn.triangles` a frozen canonical
- * array per mesh geometry, so once verified frozen on first sight it hits
- * `cache.byRef` in O(1) by reference identity without re-scanning indices or
- * re-walking property descriptors (`Object.isFrozen`). Mutable or custom inputs
- * stay out of `byRef` and take the value-checked fallback (`cache.lists`),
- * which freezes a copy (`Object.freeze`) so retained old frames cannot be
- * mutated through shared output.
- */
-function trianglesOf(source: FrameSource, drawn: RawDrawn): number[] {
-  let byAttachment = source.triangles.get(drawn.slot);
-  if (byAttachment === undefined) {
-    byAttachment = new Map();
-    source.triangles.set(drawn.slot, byAttachment);
-  }
-  let cache = byAttachment.get(drawn.attachment);
-  if (cache === undefined) {
-    cache = { byRef: new WeakMap(), lists: [] };
-    byAttachment.set(drawn.attachment, cache);
-  }
-  const wanted = drawn.triangles;
-  const fast = cache.byRef.get(wanted);
-  if (fast !== undefined) return fast;
-  const frozen = Object.isFrozen(wanted);
-  let kept = cache.lists.find((list) => list.length === wanted.length && list.every((v, i) => v === wanted[i]));
-  if (kept === undefined) {
-    kept = frozen ? (wanted as number[]) : (Object.freeze([...wanted]) as number[]);
-    cache.lists.push(kept);
-    cache.byRef.set(kept, kept);
-  }
-  if (frozen) cache.byRef.set(wanted, kept);
-  return kept;
 }
 
 function regionMap(regions: readonly DrawnRegion[]): Map<string, DrawnRegion> {
@@ -405,6 +263,14 @@ export function frameOf(
     };
     const page = source.pages.get(found.found.page.name);
     if (d.kind === 'region') {
+      if (d.vertices.length !== 8) {
+        throw new CoreInputError(`slot "${d.slot}": a region needs four pairs of corner coordinates`);
+      }
+      for (let j = 0; j < 8; j++) {
+        if (!Number.isFinite(d.vertices[j])) {
+          throw new CoreInputError(`slot "${d.slot}": region corner coordinate ${j} is not finite`);
+        }
+      }
       order.push({
         ...common,
         kind: 'region',
