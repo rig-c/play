@@ -1,8 +1,29 @@
-import { type CompiledDocument, eventsFired, type RawPose, type TrackEntryView } from '@rig-c/core/core';
+import { type CompiledDocument, eventsFired, type LiveTrack, type LiveTracks, type RawPose, type TrackEntryView } from '@rig-c/core/core';
 import type { RuntimeFrames } from '../liveFrame.js';
-import type { RigComplete, RigEvent } from '../player.js';
+
+type RigComplete = { animation: string; track: number };
+type RigEvent = { name: string; time: number; int: number; float: number; string: string | null; track?: number };
 
 type Entries = ReadonlyArray<TrackEntryView | null>;
+
+export function currentEntry(
+  track: number, animation: string | null, loop: boolean, runtimeFrames: RuntimeFrames | null,
+  tracks: LiveTracks | null, single: LiveTrack | null,
+) {
+  if (runtimeFrames !== null) {
+    if (track !== 0 || animation === null) return null;
+    const pose = runtimeFrames.pose;
+    return { animation, loop, trackTime: pose.trackTime, animationTime: pose.time, duration: runtimeFrames.model.animation(animation).duration, alpha: 1, additive: false };
+  }
+  if (tracks !== null) {
+    const view = tracks.current(track);
+    return view === null
+      ? null
+      : { animation: view.animation, loop: view.loop, trackTime: view.trackTime, animationTime: view.animationTime, duration: view.duration, alpha: view.alpha, additive: view.additive };
+  }
+  if (track !== 0 || single === null) return null;
+  return { animation, loop, trackTime: single.trackTime, animationTime: single.animationTime, duration: single.duration, alpha: 1, additive: false };
+}
 
 export function sameEntry(before: TrackEntryView | null, after: TrackEntryView | null): boolean {
   return before !== null && after !== null && before.animation === after.animation &&

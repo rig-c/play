@@ -1,6 +1,5 @@
-import type { CompiledDocument, RawPose } from '@rig-c/core/core';
+import type { CompiledDocument, LiveTracks, RawPose } from '@rig-c/core/core';
 import type { RigSet } from '../loadModel.js';
-import type { SlotIdentity } from '../player.js';
 import { hiddenBySet } from './sets.js';
 
 /** An allow list as a predicate. */
@@ -12,11 +11,11 @@ export function predicateOf(names: readonly string[]): (slot: string) => boolean
 export function collectSlotIdentities(
   setupPose: RawPose, pose: RawPose, raw: RawPose, shownSet: RigSet | null,
   drawsActiveSlot: (slot: string) => boolean, isTimelineKeyedNull: (slot: string, time: number) => boolean,
-): SlotIdentity[] {
+) {
   const shownBySlot = new Map(pose.shown.map((s) => [s.slot, s]));
   const setupShownSlots = new Set(setupPose.shown.map((s) => s.slot));
   const rawRowBySlot = new Map(raw.slots.map((r) => [r[0], r]));
-  const slots: SlotIdentity[] = [];
+  const slots = [];
   for (let z = 0; z < pose.drawOrder.length; z++) {
     const slotName = pose.drawOrder[z];
     if (shownSet !== null && hiddenBySet(slotName, shownSet)) {
@@ -93,4 +92,36 @@ export function animationKeysNull(
     }
   }
   return keyed;
+}
+
+export function timelineClearsSlot(
+  view: CompiledDocument, tracks: LiveTracks | null, trackCount: number, single: string | null,
+  slotName: string, animationTime: number,
+): boolean {
+  if (tracks !== null) {
+    let result = false;
+    for (let t = 0; t < trackCount; t++) {
+      const cur = tracks.current(t);
+      if (cur !== null && cur.animation !== null) {
+        const k = animationKeysNull(view, slotName, cur.animation, cur.animationTime);
+        if (k !== undefined) result = k;
+      }
+    }
+    return result;
+  }
+  return single !== null && animationKeysNull(view, slotName, single, animationTime) === true;
+}
+
+type SlotSelection = readonly string[] | ((slot: string) => boolean) | null;
+
+export function selectSlots(view: CompiledDocument, filter: SlotSelection) {
+  if (filter === null) return { filter, draws: () => true };
+  if (typeof filter === 'function') return { filter, draws: filter };
+  if (!Array.isArray(filter)) throw new Error(`slots must be an array of slot names, a function, or null, got ${typeof filter}`);
+  const known = new Set(view.slots.map(slot => slot.name));
+  const unknown = filter.filter(name => !known.has(name));
+  if (unknown.length > 0) {
+    throw new Error(`no slot named ${unknown.map(n => JSON.stringify(n)).join(', ')} in this document (slots: ${[...known].join(', ')})`);
+  }
+  return { filter: [...filter], draws: predicateOf(filter) };
 }

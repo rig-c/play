@@ -1,5 +1,4 @@
-import type { CompiledDocument, LiveTrack, LiveTracks, RawPose } from '@rig-c/core/core';
-import type { PhysicsMotion, PhysicsMotionScope, RigEnvironment } from '../player.js';
+import type { CompiledDocument, LiveTrack, LiveTracks, PhysicsEnvironment, RawPose } from '@rig-c/core/core';
 
 interface PhysicsStateInternal {
   pending: boolean;
@@ -31,7 +30,7 @@ interface PhysicsContextInternal {
   states: Map<string, PhysicsStateInternal>;
   last: number;
   loop?: boolean;
-  env?: RigEnvironment;
+  env?: PhysicsEnvironment;
 }
 
 interface TrackInternal {
@@ -85,7 +84,7 @@ interface PhysicsContextSnapshot {
   readonly time: number;
   readonly last: number;
   readonly loop: boolean | undefined;
-  readonly env: RigEnvironment | undefined;
+  readonly env: PhysicsEnvironment | undefined;
   readonly states: ReadonlyMap<string, PhysicsStateInternal>;
 }
 
@@ -249,7 +248,7 @@ export function restoreStepperState(stepper: LiveTrack | LiveTracks, snap: Stepp
   restorePhysicsContext(internal.path.ctx, snap.ctx);
 }
 
-export function resolveMotion(view: CompiledDocument, scope: PhysicsMotionScope, motion: PhysicsMotion) {
+export function resolveMotion(view: CompiledDocument, scope: unknown, motion: unknown) {
   const object = (value: unknown, fields: readonly string[], where: string): Record<string, unknown> => {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error(`physicsMoved: ${where} must be an object`);
     for (const key of Reflect.ownKeys(value)) if (typeof key !== 'string' || !fields.includes(key)) throw new Error(`physicsMoved: unknown ${where} field ${String(key)}`);

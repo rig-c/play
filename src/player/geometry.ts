@@ -1,8 +1,7 @@
 import type { RawPose } from '@rig-c/core/core';
-import type { BoneWorld, PoseBounds } from '../player.js';
 import type { PosedFrame } from '../posedFrame.js';
 
-export function boneWorld(pose: RawPose, name: string): BoneWorld {
+export function boneWorld(pose: RawPose, name: string) {
   for (const bone of pose.bones) {
     if (bone.name !== name) continue;
     return {
@@ -23,7 +22,7 @@ export function boneWorld(pose: RawPose, name: string): BoneWorld {
   throw new Error(`no bone named ${JSON.stringify(name)} in this document (bones: ${pose.bones.map((b) => b.name).join(', ')})`);
 }
 
-export function frameBounds(frame: PosedFrame): PoseBounds | null {
+export function frameBounds(frame: PosedFrame) {
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (const slot of frame.order) {
     const points = slot.kind === 'region' ? slot.corners : slot.vertices;
