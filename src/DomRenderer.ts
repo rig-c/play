@@ -1,12 +1,15 @@
+import { meshGeometry, rigidGeometry } from './dom-renderer/geometry.js';
+import { rasterizeMesh2d } from './dom-renderer/mesh-raster.js';
 import { renderFrameOf } from './liveFrameSource.js';
 import type { LiveFrame } from './liveFrame.js';
 import { syncedPixelRatio } from './pixelRatio.js';
-import { type AtlasRegion, drawAtlasRegion, type PageSource, type RegionImage, straightAlphaSource } from './DomTexture.js';
-import { getMeshGlBlitter, meshGlUnavailableReason, triangleReadSource, type MeshBlitJob, type WebGLFallbackReason } from './MeshGlBlitter.js';
+import { type AtlasRegion, drawAtlasRegion, type PageSource, type RegionImage } from './DomTexture.js';
+import { getMeshGlBlitter, meshGlUnavailableReason, type MeshBlitJob, type WebGLFallbackReason } from './MeshGlBlitter.js';
 import type { PosedClip, PosedFrame, PosedMesh, PosedRegion, PosedSlot } from './posedFrame.js';
 import { defaultMeshSourceRect as canvasSourceRect, drawTexturedTriangle as rasterizeTriangle, offsetTriangle as expandTriangle } from './dom-renderer/canvas-raster.js';
-import { hasSimpleFill, copyClipToCss, localClipPath, rootClipPath } from './dom-renderer/clip-path.js';
-import { meshRasterIsDirty, recordMeshVertices, resizeMeshBacking } from './dom-renderer/mesh-cache.js';
+import { copyClipToCss, localClipPath, rootClipPath } from './dom-renderer/clip-path.js';
+import { acceptClip, resetCounts, wholeClip } from './dom-renderer/frame.js';
+import { drawMesh, flushBatch } from './dom-renderer/mesh-batch.js';
 import { appendTintDefs, appendTintMatrix, applySlotStyle, slotView, type SlotKind, type SlotView } from './dom-renderer/slot-view.js';
 
 /** Rasterizer used for the mesh (deform) tier. */
@@ -34,22 +37,7 @@ export function defaultMeshSourceRect(userAgent: string = typeof navigator === '
   return canvasSourceRect(userAgent);
 }
 
-const regionVertices = new Float32Array(8);
-
-/**
- * Moves each edge of a triangle `amount` pixels outward along its own normal
- * and returns the corners where the moved edges meet, in `offsetCorners`
- * (x0, y0, x1, y1, x2, y2). Pushing the corners away from the centroid
- * instead (what this replaced) moves an edge by `amount` times the sine of the
- * angle the corner ray makes with it, which on a long, thin triangle is a
- * small fraction of a pixel, and the antialiased clip edges of neighbouring
- * triangles leave the background showing along the shared edge (#104). A
- * corner moves `amount / cos(θ/2)` for a corner angle θ, so on a needle it
- * is held to `MITRE_LIMIT × amount`, which leaves that corner's edges short
- * of the full offset near the tip.
- *
- * @internal Exported for the geometry test; not part of the package API.
- */
+/** @internal Geometry test entry. See canvas-raster for the offset rule. */
 export function offsetTriangle(
   x0: number, y0: number, x1: number, y1: number, x2: number, y2: number, amount: number,
 ): Float64Array {
@@ -302,14 +290,7 @@ export class DomRenderer {
    */
   render(input: PosedFrame | LiveFrame): void {
     const frame = renderFrameOf(input);
-    this.clipCount = 0;
-    this.rigidRasterCount = 0;
-    this.clipSkipCount = 0;
-    this.clipWriteCount = 0;
-    this.meshCount = 0;
-    this.meshReuseCount = 0;
-    this.canvasReallocCount = 0;
-    this.triangleCount = 0;
+    resetCounts(this);
     this.clipActive = null;
     this.clipInverse = false;
     this.clipOnRoot = false;
@@ -321,22 +302,12 @@ export class DomRenderer {
       : this.meshBackend === 'webgl' ? meshGlUnavailableReason() : 'not-requested';
     const order = frame.order;
 
-    // Whole-skeleton fast path: one clip covers every slot of the frame, so
-    // every element is inside it — one clip-path on the root beats one per
-    // element. The frame shares one clip object across the slots it covers,
-    // so "every slot" is an identity test. An inverse clip is excluded: its
-    // CSS form needs an outer ring around the element's own box, and the root
-    // is an origin element with no box to use.
-    const first = order.length > 0 ? order[0].clip : undefined;
-    if (first && !first.inverse && this.clipping && first.polygon.length >= 6) {
-      let whole = true;
-      for (let i = 1, n = order.length; i < n && whole; i++) whole = order[i].clip === first;
-      if (whole) {
-        this.useClip(first);
-        if (this.clipActive) {
-          this.clipOnRoot = true;
-          this.writeRootClip(this.rootClipPath());
-        }
+    const first = wholeClip(order, this.clipping);
+    if (first) {
+      this.useClip(first);
+      if (this.clipActive) {
+        this.clipOnRoot = true;
+        this.writeRootClip(this.rootClipPath());
       }
     }
 
@@ -351,31 +322,7 @@ export class DomRenderer {
     // other frame hands the caller's inline value back.
     if (!this.clipOnRoot) this.releaseRootClip();
 
-    if (this.pendingJobs.length) {
-      const reason = blitter ? blitter.flush(this.pendingJobs) : this.meshBackendFallbackReason;
-      if (reason !== null) {
-        // Rasterize this batch on the 2d path so the frame stays complete;
-        // the next render() re-selects the backend.
-        this.meshBackendActive = 'canvas2d';
-        this.meshBackendFallbackReason = reason;
-        for (let i = 0; i < this.pendingJobs.length; i++) {
-          const job = this.pendingJobs[i];
-          this.pendingViews[i].meshBackendDrawn = 'canvas2d';
-          this.rasterizeMesh2d(
-            job.canvas,
-            // The 2d path wants straight alpha where the upload wanted it
-            // premultiplied; the derivation is cached, so this costs a lookup.
-            straightAlphaSource(job.page, job.pma),
-            job.vertices,
-            job.uvs,
-            job.triangles,
-            job.ratio,
-          );
-        }
-      }
-      this.pendingJobs.length = 0;
-      this.pendingViews.length = 0;
-    }
+    flushBatch(this, blitter, this.pendingJobs, this.pendingViews, this.rasterizeMesh2d);
   }
 
   /**
@@ -420,28 +367,7 @@ export class DomRenderer {
 
     const view = this.view(slot.slot, atlas ? 'region-canvas' : 'image');
 
-    const corners = slot.corners;
-    for (let v = 0; v < 8; v++) regionVertices[v] = corners[v];
-    // Corner order is BL, UL, UR, BR — the runtime's, which the poser keeps:
-    // the region's UVs run (u,v2), (u,v), (u2,v), (u2,v2) in that order.
-    // (The br/bl/ul/ur comments inside spine-core's computeWorldVertices are
-    // stale.) Flip Y for CSS (the frame is Y-up).
-    const blx = regionVertices[0], bly = -regionVertices[1];
-    const ulx = regionVertices[2], uly = -regionVertices[3];
-    const urx = regionVertices[4], ury = -regionVertices[5];
-
-    const w = regionImage.width;
-    const h = regionImage.height;
-    const a = (urx - ulx) / w;
-    const b = (ury - uly) / w;
-    const c = (blx - ulx) / h;
-    const d = (bly - uly) / h;
-    // pixelRatio is the caller's declared root scale × device ratio; no layout
-    // reads here. Include the region's posed affine stretch. Round UP into
-    // ×1.25 bands: at most 25% linear over-resolution, never undersampled,
-    // and ordinary motion within a band reuses the same native cut raster.
-    const effective = this.pixelRatio * Math.max(Math.hypot(a, b), Math.hypot(c, d));
-    const band = effective > 0 && effective < 1 ? 1.25 ** Math.ceil(Math.log(effective) / Math.log(1.25)) : 1;
+    const { w, h, a, b, c, d, ulx, uly, band } = rigidGeometry(slot.corners, regionImage, this.pixelRatio);
     if (view.regionName !== slot.region || (atlas && view.regionRatio !== band)) {
       view.regionName = slot.region;
       view.regionRatio = band;
@@ -469,104 +395,18 @@ export class DomRenderer {
   // --- deform tier ----------------------------------------------------------
 
   private renderMesh(slot: PosedMesh): SlotView | null {
-    const sequenceIndex = slot.sequence;
     const page = this.pages.get(slot.page);
     if (!page) return null;
-    // Which alpha convention the page's texels are in. The two backends consume
-    // opposite ones — GL wants them premultiplied, `drawImage` wants them
-    // straight — so this decides what each is handed, never what it does.
-    const pma = slot.pma;
-
     const source = slot.vertices;
     const count = source.length;
     if (this.scratchVertices.length < count) this.scratchVertices = new Float32Array(count);
     const vertices = this.scratchVertices;
-    for (let v = 0; v < count; v++) vertices[v] = source[v];
-
-    // World bounds (in CSS coords: Y negated).
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (let v = 0; v < count; v += 2) {
-      const x = vertices[v];
-      const y = -vertices[v + 1];
-      vertices[v + 1] = y;
-      if (x < minX) minX = x;
-      if (x > maxX) maxX = x;
-      if (y < minY) minY = y;
-      if (y > maxY) maxY = y;
-    }
-    const pad = 1;
-    minX = Math.floor(minX) - pad;
-    minY = Math.floor(minY) - pad;
-    const w = Math.ceil(maxX) + pad - minX;
-    const h = Math.ceil(maxY) + pad - minY;
-    if (w <= 0 || h <= 0) return null;
+    const bounds = meshGeometry(source, vertices);
+    if (bounds.w <= 0 || bounds.h <= 0) return null;
 
     const view = this.view(slot.slot, 'canvas');
-    const canvas = view.el as HTMLCanvasElement;
-    const ratio = this.pixelRatio;
-    const uvs = slot.uvs;
-    const triangles = slot.triangles;
-    let dirty =
-      view.meshUvs !== uvs ||
-      view.meshTriangles !== triangles ||
-      view.meshPage !== page ||
-      view.meshSequenceIndex !== sequenceIndex ||
-      view.meshExpand !== this.triangleExpand ||
-      view.meshSourceRect !== this.meshSourceRect ||
-      view.meshVertexCount !== count ||
-      view.meshBackendDrawn !== this.meshBackendActive;
-    if (resizeMeshBacking(view, canvas, w, h, ratio)) {
-      this.canvasReallocCount++;
-      dirty = true;
-    }
-
-    dirty = meshRasterIsDirty(view, vertices, count, minX, minY, dirty);
-    const rel = view.meshVertices;
-
-    this.setTransform(view, `translate(${minX}px,${minY}px)`);
-    // A mesh canvas is posed by a translate only, so its local frame is the
-    // CSS-space polygon minus that translate. The clip never reaches the
-    // raster: it is not part of the dirty signature, and a mesh whose vertices
-    // held still still reuses its raster under a moving clip.
-    this.applyClip(view, 1, 0, 0, 1, minX, minY, view.canvasW / ratio, view.canvasH / ratio);
-
-    if (!dirty) {
-      this.meshReuseCount++;
-    } else {
-      recordMeshVertices(view, rel, vertices, count, minX, minY);
-      view.meshUvs = uvs;
-      view.meshTriangles = triangles;
-      view.meshPage = page;
-      view.meshSequenceIndex = sequenceIndex;
-      view.meshExpand = this.triangleExpand;
-      view.meshSourceRect = this.meshSourceRect;
-      view.meshVertexCount = count;
-      view.meshBackendDrawn = this.meshBackendActive;
-
-      if (this.meshBackendActive === 'webgl') {
-        // Queued, not drawn: render() flushes the whole batch through the
-        // shared GL context once the slot loop is done. `rel` is this view's
-        // own signature array — nothing mutates it before the flush.
-        this.pendingJobs.push({
-          canvas,
-          page,
-          pma,
-          vertices: rel,
-          uvs,
-          triangles,
-          ratio,
-          width: Math.min(view.canvasW, Math.ceil(w * ratio)),
-          height: Math.min(view.canvasH, Math.ceil(h * ratio)),
-        });
-        this.pendingViews.push(view);
-        this.retainPage(page);
-      } else {
-        this.rasterizeMesh2d(canvas, straightAlphaSource(page, pma), rel, uvs, triangles, ratio);
-      }
-      this.meshCount++;
-      this.triangleCount += triangles.length / 3;
-    }
-
+    drawMesh(this, slot, page, view, vertices, bounds, this.pendingJobs, this.pendingViews,
+      this.rasterizeMesh2d, this.retainPage, this.setTransform, this.applyClip);
     this.applyCommon(view, slot);
     return view;
   }
@@ -591,43 +431,10 @@ export class DomRenderer {
 
   /** The canvas2d raster path: clear the backing, map each triangle. */
   private rasterizeMesh2d(
-    canvas: HTMLCanvasElement,
-    page: PageSource,
-    vertices: Float64Array,
-    uvs: ArrayLike<number>,
-    triangles: ArrayLike<number>,
-    ratio: number,
+    canvas: HTMLCanvasElement, page: PageSource, vertices: Float64Array,
+    uvs: ArrayLike<number>, triangles: ArrayLike<number>, ratio: number,
   ): void {
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    // Clear the full backing: the previous frame's bbox (and so its drawn
-    // region) may have been larger than today's.
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-
-    // Texel addressing, shared with the GL blitter: a normalized UV maps to
-    // `uv * size` in the continuous texture frame where the page spans
-    // [0, size] and texel i covers [i, i+1). drawImage-under-a-transform and
-    // texture2D() both read that frame, so both backends land on the same
-    // source pixels. (No half-texel term: the affine below *maps* corners, it
-    // does not sample — see drawTriangle.) `page` is the page image, or its
-    // straight-alpha derivation on a premultiplied one; the derivation is the
-    // image's own natural size, so the frame is the same either way.
-    const uw = page.width;
-    const uh = page.height;
-    triangles = triangleReadSource(triangles);
-    for (let t = 0; t < triangles.length; t += 3) {
-      const i0 = triangles[t] * 2;
-      const i1 = triangles[t + 1] * 2;
-      const i2 = triangles[t + 2] * 2;
-      this.drawTriangle(
-        ctx, page,
-        vertices[i0], vertices[i0 + 1], uvs[i0] * uw, uvs[i0 + 1] * uh,
-        vertices[i1], vertices[i1 + 1], uvs[i1] * uw, uvs[i1 + 1] * uh,
-        vertices[i2], vertices[i2 + 1], uvs[i2] * uw, uvs[i2 + 1] * uh,
-      );
-    }
+    rasterizeMesh2d(this, this.drawTriangle, canvas, page, vertices, uvs, triangles, ratio);
   }
 
   /**
@@ -716,27 +523,12 @@ export class DomRenderer {
    * triangle rasterizer has no job here.
    */
   private useClip(clip: PosedClip | undefined): void {
-    if (!clip) {
+    if (clip && clip === this.clipActive) return;
+    if (!clip || !acceptClip(clip, this.clipsSeen, this)) {
       this.clipActive = null;
       return;
     }
-    if (clip === this.clipActive) return;
     const count = clip.polygon.length;
-    const counted = this.clipsSeen.has(clip);
-    // CSS will fill a crossing polygon and hide a collinear one. Both
-    // must leave the slot visible when the core refuses the clip.
-    if (!this.clipping || count < 6 || !hasSimpleFill(clip.polygon)) {
-      if (!counted) {
-        this.clipsSeen.add(clip);
-        this.clipSkipCount++;
-      }
-      this.clipActive = null;
-      return;
-    }
-    if (!counted) {
-      this.clipsSeen.add(clip);
-      this.clipCount++;
-    }
     const polygon = clip.polygon;
     if (this.scratchVertices.length < count) this.scratchVertices = new Float32Array(count);
     const world = this.scratchVertices;
@@ -760,15 +552,8 @@ export class DomRenderer {
    * same local origin.
    */
   private applyClip(
-    view: SlotView,
-    a: number,
-    b: number,
-    c: number,
-    d: number,
-    e: number,
-    f: number,
-    boxW: number,
-    boxH: number,
+    view: SlotView, a: number, b: number, c: number, d: number,
+    e: number, f: number, boxW: number, boxH: number,
   ): void {
     if (!this.clipActive || this.clipOnRoot) {
       this.setClipPath(view, '');

@@ -1,0 +1,148 @@
+import type { BlendMode } from '../posedFrame.js';
+import type { Piece } from './packing.js';
+import { BLEND_FACTORS } from './programs.js';
+
+interface Target {
+  canvas: HTMLCanvasElement;
+  width: number;
+  height: number;
+}
+
+interface Page {
+  page: HTMLImageElement;
+  pma: boolean;
+}
+
+interface PassContext {
+  gl: WebGLRenderingContext;
+  canvas: HTMLCanvasElement;
+  stats: { passes: number; pieces: number };
+  scale: WebGLUniformLocation;
+  origin: WebGLUniformLocation;
+  textureFor(page: HTMLImageElement, pma: boolean): WebGLTexture | null;
+  placePiece(piece: Piece, width: number, height: number, bufH: number, scale: WebGLUniformLocation, origin: WebGLUniformLocation): void;
+}
+
+export function meshPasses(
+  context: PassContext, pieces: Piece[], firsts: number[],
+  jobs: (Target & Page & { triangles: ArrayLike<number> })[],
+): boolean {
+  const { gl } = context;
+  const cleared = new Uint8Array(jobs.length);
+  const bufH = context.canvas.height;
+  let start = 0;
+  while (start < pieces.length) {
+    const pass = pieces[start].pass;
+    let end = start;
+    while (end < pieces.length && pieces[end].pass === pass) end++;
+
+    let boundPage: HTMLImageElement | null = null;
+    for (let k = start; k < end; k++) {
+      const piece = pieces[k];
+      const job = jobs[piece.job];
+      if (job.page !== boundPage) {
+        const texture = context.textureFor(job.page, job.pma);
+        if (!texture) return false;
+        gl.bindTexture(gl.TEXTURE_2D, texture);
+        boundPage = job.page;
+      }
+      context.placePiece(piece, job.width, job.height, bufH, context.scale, context.origin);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      gl.drawArrays(gl.TRIANGLES, firsts[piece.job], job.triangles.length);
+    }
+
+    // If the context died mid-batch the draws above were no-ops; report it
+    // before blitting stale/blank rects onto the part canvases.
+    if (gl.isContextLost()) return false;
+
+    // Blit each piece onto its per-part canvas: same-task read (no
+    // preserveDrawingBuffer needed), 1:1 device px (no filtering).
+    for (let k = start; k < end; k++) {
+      const piece = pieces[k];
+      const job = jobs[piece.job];
+      const ctx = job.canvas.getContext('2d');
+      if (!ctx) continue;
+      if (!cleared[piece.job]) {
+        cleared[piece.job] = 1;
+        ctx.setTransform(1, 0, 0, 1, 0, 0);
+        // Clear the full backing: the previous raster may have been larger.
+        ctx.clearRect(0, 0, job.canvas.width, job.canvas.height);
+      }
+      if (piece.tw > 0 && piece.th > 0) {
+        ctx.drawImage(context.canvas, piece.bx, piece.by, piece.tw, piece.th, piece.tx, piece.ty, piece.tw, piece.th);
+      }
+    }
+    context.stats.passes++;
+    start = end;
+  }
+  context.stats.pieces = pieces.length;
+  // A job that drew no piece (none on a context it could get) is still cleared.
+  for (let i = 0; i < jobs.length; i++) {
+    if (cleared[i]) continue;
+    const ctx = jobs[i].canvas.getContext('2d');
+    if (!ctx) continue;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, jobs[i].canvas.width, jobs[i].canvas.height);
+  }
+  return true;
+
+}
+
+export function framePasses(
+  context: PassContext, pieces: Piece[], bufH: number,
+  job: Target & { runs: (Page & { blend: BlendMode; first: number; count: number })[] },
+): boolean {
+  const { gl } = context;
+  const ctx = job.canvas.getContext('2d');
+  if (ctx) {
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+  }
+  let cleared = false;
+  let boundPage: HTMLImageElement | null = null;
+  let boundBlend: BlendMode | null = null;
+  let start = 0;
+  while (start < pieces.length) {
+    const pass = pieces[start].pass;
+    let end = start;
+    while (end < pieces.length && pieces[end].pass === pass) end++;
+    for (let k = start; k < end; k++) {
+      context.placePiece(pieces[k], job.width, job.height, bufH, context.scale, context.origin);
+      gl.clear(gl.COLOR_BUFFER_BIT);
+      for (const run of job.runs) {
+        if (run.page !== boundPage) {
+          const texture = context.textureFor(run.page, run.pma);
+          if (!texture) return false;
+          gl.bindTexture(gl.TEXTURE_2D, texture);
+          boundPage = run.page;
+        }
+        if (run.blend !== boundBlend) {
+          const [src, dst] = BLEND_FACTORS[run.blend];
+          gl.blendFuncSeparate(src, dst, gl.ONE, dst);
+          boundBlend = run.blend;
+        }
+        gl.drawArrays(gl.TRIANGLES, run.first, run.count);
+      }
+    }
+    if (gl.isContextLost()) return false;
+    // Same-task read, 1:1 device px.
+    if (ctx) {
+      if (!cleared) {
+        cleared = true;
+        ctx.clearRect(0, 0, job.canvas.width, job.canvas.height);
+      }
+      for (let k = start; k < end; k++) {
+        const piece = pieces[k];
+        if (piece.tw > 0 && piece.th > 0) {
+          ctx.drawImage(context.canvas, piece.bx, piece.by, piece.tw, piece.th, piece.tx, piece.ty, piece.tw, piece.th);
+        }
+      }
+    }
+    context.stats.passes++;
+    start = end;
+  }
+  context.stats.pieces = pieces.length;
+  if (ctx && !cleared) ctx.clearRect(0, 0, job.canvas.width, job.canvas.height);
+  return true;
+}
