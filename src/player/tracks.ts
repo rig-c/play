@@ -1,11 +1,55 @@
 import { type CompiledDocument, eventsFired, type RawPose, type TrackEntryView } from '@rig-c/core/core';
-import type { RigEvent } from '../player.js';
+import type { RuntimeFrames } from '../liveFrame.js';
+import type { RigComplete, RigEvent } from '../player.js';
 
 type Entries = ReadonlyArray<TrackEntryView | null>;
 
 export function sameEntry(before: TrackEntryView | null, after: TrackEntryView | null): boolean {
   return before !== null && after !== null && before.animation === after.animation &&
     before.loop === after.loop && after.trackTime >= before.trackTime;
+}
+
+export function dispatchRuntimeEvents(
+  keys: RuntimeFrames['pose']['events'], listeners: ReadonlySet<(event: RigEvent) => void>,
+): void {
+  // A listener may play/seek/advance again, overwriting the borrowed list.
+  // Preserve this delivery batch exactly as the oracle's detached rows do.
+  for (const key of keys.slice()) {
+    const event: RigEvent = { name: key.name, time: key.time, int: key.int, float: key.float, string: key.string, track: 0 };
+    for (const listener of listeners) listener(event);
+  }
+}
+
+export function dispatchSingleEvents(pose: RawPose, listeners: ReadonlySet<(event: RigEvent) => void>): void {
+  for (const [name, time, int, float, string] of pose.events) {
+    const event: RigEvent = { name, time, int, float, string, track: 0 };
+    for (const listener of listeners) listener(event);
+  }
+}
+
+/** One notification per step, even if the step crosses multiple cycles. */
+export function dispatchCompletion(
+  animation: string, track: number, loop: boolean, duration: number, before: number, after: number,
+  listeners: ReadonlySet<(event: RigComplete) => void>,
+): void {
+  const fired = loop
+    ? duration === 0 || Math.floor(after / duration) > Math.floor(before / duration)
+    : before < duration && after >= duration;
+  if (!fired) return;
+  const payload: RigComplete = { animation, track };
+  for (const listener of listeners) listener(payload);
+}
+
+export function dispatchTrackCompletions(
+  before: Entries, after: Entries, listeners: ReadonlySet<(event: RigComplete) => void>,
+): void {
+  // Tracks opened by a listener were not stepped in this batch.
+  for (let t = 0; t < after.length; t++) {
+    const a = after[t];
+    const b = before[t];
+    if (b === null || a === null || a.animation === null || !sameEntry(b, a)) continue;
+    dispatchCompletion(a.animation, t, a.loop, a.duration, b.trackTime, a.trackTime, listeners);
+  }
 }
 
 /** Leave events unattributed if the per-track counts disagree with the pose. */

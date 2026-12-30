@@ -1,5 +1,5 @@
 import { type CompiledDocument, type LiveTrack, type LiveTracks, type LocalAdjust as CoreLocalAdjust, openTrack, openTracks, physicsClockStep, poseRawSetup, type RawPose, type TrackEntryView, underNoSkin, underSkin } from '@rig-c/core/core';
-import { compileRuntime, RuntimeRefusal, type RuntimeModel } from '@rig-c/core/runtime';
+import type { RuntimeModel } from '@rig-c/core/runtime';
 import { checkedLiveFrame, oracleLiveFrame, RuntimeFrames, type LiveFrame } from './liveFrame.js';
 import { CanvasRenderer } from './CanvasRenderer.js';
 import { DomRenderer, type MeshBackend } from './DomRenderer.js';
@@ -7,12 +7,14 @@ import type { ModelAssets, ReadDocument, RigSet } from './loadModel.js';
 import { type FrameSource, frameOf, frameSource, type PosedFrame } from './posedFrame.js';
 import { boneWorld, frameBounds } from './player/geometry.js';
 import { captureStepperState, resolveMotion, restoreStepperState, transferPhysics } from './player/physics.js';
-import { extendGrid, rememberExact, SEEK_COARSE_STRIDE, type SeekCache, type SeekExactEntry, type SeekGridEntry } from './player/seek.js';
+import { runtimeAnimationRefusal, runtimeAnimationTime, selectRuntimeModel } from './player/runtime.js';
+import { extendGrid, rememberExact, replayClock, replaySteps, SEEK_COARSE_STRIDE, type SeekCache, type SeekExactEntry, type SeekGridEntry } from './player/seek.js';
 import {
-  applySetToPose, assertDisjoint, composeSets, drawnChanged, drawnLocals, easeProgress, hiddenBySet,
-  normaliseDegrees, type SetEase, setEaseOption, setPhysicsOption, smoothstep, touchedBySet,
+  applyEasedLocals, applySetToPose, assertDisjoint, bonesForEase, composeSets, drawnChanged, drawnLocals,
+  easeRotation, poseWithDrawnLocals, type SetEase, setEaseOption, setPhysicsOption, touchedBySet,
 } from './player/sets.js';
-import { dispatchTrackEvents, sameEntry } from './player/tracks.js';
+import { animationKeysNull, collectSlotIdentities, predicateOf } from './player/slots.js';
+import { dispatchCompletion, dispatchRuntimeEvents, dispatchSingleEvents, dispatchTrackCompletions, dispatchTrackEvents } from './player/tracks.js';
 
 /**
  * Plays a rig built by `rigc build` on a DOM root.
@@ -353,12 +355,6 @@ export interface SlotIdentitySnapshot {
   readonly skin: string | null;
   /** Every slot of the skeleton in the posed draw order (`z = 0 .. slots.length - 1`), hidden/null ones included. */
   readonly slots: readonly SlotIdentity[];
-}
-
-/** An allow list as a predicate. */
-function predicateOf(names: readonly string[]): (slot: string) => boolean {
-  const allowed = new Set(names);
-  return (slot) => allowed.has(slot);
 }
 
 export class RigPlayer {
@@ -916,11 +912,7 @@ export class RigPlayer {
     if (this.runtimeFrames !== null) {
       // Keep the documented replay clock, including floating-point accumulation.
       // A direct jump to `time` can differ from the old seek's last pose by ulps.
-      const steps = Math.floor(time / this.seekStep);
-      let replayTime = 0;
-      for (let i = 0; i < steps; i++) replayTime += this.seekStep;
-      const rest = time - replayTime;
-      if (rest > 0) replayTime += rest;
+      const replayTime = replayClock(time, this.seekStep);
       this.runtimeFrames.pose.trackTime = replayTime;
       this.applyRuntimeTime();
       return;
@@ -1074,10 +1066,7 @@ export class RigPlayer {
   }
 
   private replaySteps(stepper: LiveTrack | LiveTracks, time: number, step: (dt: number) => void): void {
-    const steps = Math.floor(time / this.seekStep);
-    for (let i = 0; i < steps; i++) step(this.seekStep);
-    const rest = time - stepper.trackTime;
-    if (rest > 0) step(rest);
+    replaySteps(stepper, time, this.seekStep, step);
   }
 
   /** Adds a listener; returns a function that removes it. */
@@ -1116,29 +1105,20 @@ export class RigPlayer {
       // The runtime poser carries no physics constraint, so a held step has nothing to move.
       if (this.holding && this.heldPlant !== 'advance') return;
       const before = this.runtimeFrames.pose.trackTime;
-      const duration = this.runtimeFrames.model.animations.get(this.animation as string)!.duration;
+      const animation = this.animation as string;
+      const loop = this.loop;
+      const duration = this.runtimeFrames.model.animations.get(animation)!.duration;
       this.runtimeFrames.pose.trackTime += step;
       this.lastStep = step;
       this.applyRuntimeTime();
       const completionClock = this.runtimeCompletionClock;
       if (this.listeners.event.size > 0) {
-        // A listener may play/seek/advance again, overwriting the borrowed list.
-        // Preserve this delivery batch exactly as the oracle's detached rows do.
-        const events = this.runtimeFrames.pose.events.slice();
-        for (const key of events) {
-          const payload: RigEvent = { name: key.name, time: key.time, int: key.int, float: key.float, string: key.string, track: 0 };
-          for (const listener of this.listeners.event) listener(payload);
-        }
+        dispatchRuntimeEvents(this.runtimeFrames.pose.events, this.listeners.event);
       }
       if (this.listeners.complete.size > 0) {
         // Retain this play entry, as dispatchSingle retains its LiveTrack.
         // seek/advance inside delivery changes its clock; play replaces it.
-        const after = completionClock.trackTime;
-        const complete = this.loop ? (duration === 0 || Math.floor(after / duration) > Math.floor(before / duration)) : before < duration && after >= duration;
-        if (complete) {
-          const payload: RigComplete = { animation: this.animation as string, track: 0 };
-          for (const listener of this.listeners.complete) listener(payload);
-        }
+        dispatchCompletion(animation, 0, loop, duration, before, completionClock.trackTime, this.listeners.complete);
       }
       return;
     }
@@ -1398,14 +1378,7 @@ export class RigPlayer {
   /** The setup pose with the active sets' drawn bones at their rotations (#170); the plain setup pose when none draws. */
   private drawnSetup(): RawPose {
     const setup = this.setup ?? (this.setup = poseRawSetup(this.view));
-    if (this.drawnPose === null) return setup;
-    return poseRawSetup({
-      ...this.view,
-      bones: this.view.bones.map((b) => {
-        const rotation = this.drawnPose?.get(b.name);
-        return rotation === undefined ? b : { ...b, rotation };
-      }),
-    });
+    return this.drawnPose === null ? setup : poseWithDrawnLocals(this.view, this.drawnPose);
   }
 
   /** The slots `set` touches, computed once per set. */
@@ -1444,11 +1417,7 @@ export class RigPlayer {
 
   /** The local an eased bone shows at the ease's current progress, given the clip's local `clip`. */
   private easedLocal(easing: SetEase, from: number | null, to: number | null, clip: number): number {
-    const start = from ?? clip;
-    const end = to ?? clip;
-    const u = easeProgress(easing);
-    const w = this.easePlant === 'overshoot' ? (u < 1 ? 1.2 * u : 1) : smoothstep(u);
-    return start + normaliseDegrees(end - start) * w;
+    return easeRotation(easing, from, to, clip, this.easePlant === 'overshoot');
   }
 
   /**
@@ -1457,13 +1426,7 @@ export class RigPlayer {
    * the clip's local (what the timelines left) and then takes its blend.
    */
   private applyEase(easing: SetEase, locals: Parameters<CoreLocalAdjust>[0]): void {
-    for (const bone of easing.bones.keys()) easing.clip.set(bone, locals.bone(bone).rotation);
-    if (this.drawnPose !== null) {
-      for (const [bone, rotation] of this.drawnPose) if (!easing.bones.has(bone)) locals.bone(bone).rotation = rotation;
-    }
-    for (const [bone, { from, to }] of easing.bones) {
-      locals.bone(bone).rotation = this.easedLocal(easing, from, to, easing.clip.get(bone) as number);
-    }
+    applyEasedLocals(easing, locals, this.drawnPose, (ease, from, to, clip) => this.easedLocal(ease, from, to, clip));
   }
 
   /**
@@ -1480,23 +1443,7 @@ export class RigPlayer {
     if (stepper === null || this.pose === null) return false;
     const before = this.drawnPose;
     const after = drawn === undefined ? null : drawnLocals(this.view, drawn);
-    const previous = this.easing;
-    const candidates = drawnChanged(before, after);
-    if (previous !== null) for (const bone of previous.bones.keys()) candidates.add(bone);
-    const bones = new Map<string, { from: number | null; to: number | null }>();
-    for (const bone of candidates) {
-      const to = after?.get(bone) ?? null;
-      let from: number | null;
-      const eased = previous?.bones.get(bone);
-      if (previous !== null && eased !== undefined) {
-        // Mid-ease: what it shows now. At u = 0 that is the previous start, the clip's value included.
-        from = previous.elapsed > 0 ? this.easedLocal(previous, eased.from, eased.to, previous.clip.get(bone) as number) : eased.from;
-      } else {
-        from = before?.get(bone) ?? null;
-      }
-      if (from === to) continue;
-      bones.set(bone, { from, to });
-    }
+    const bones = bonesForEase(before, after, this.easing, (ease, from, to, clip) => this.easedLocal(ease, from, to, clip));
     if (bones.size === 0) return false;
     const easing: SetEase = {
       duration,
@@ -1701,20 +1648,13 @@ export class RigPlayer {
   private selectRuntime(): void {
     this.runtimeModel = null;
     if (this.oracleOnly) { this.poserLabel = 'oracle: explicitly selected'; return; }
-    // RuntimePose.apply defaults to physics='none'; its looping step() alone
-    // does not implement this player's clamped/replayed clock and movement API.
-    const physics = this.view.constraints.find(constraint => constraint.kind === 'physics');
-    if (physics) {
-      this.poserLabel = `oracle: physics constraint "${physics.name}" requires player clock, seek and movement integration`;
+    const selection = selectRuntimeModel(this.view);
+    if ('reason' in selection) {
+      this.poserLabel = `oracle: ${selection.reason}`;
       return;
     }
-    try {
-      this.runtimeModel = compileRuntime(this.view);
-      this.poserLabel = this.trackMode ? 'oracle: track composition' : this.adjustFn !== null ? 'oracle: local adjustment' : 'runtime';
-    } catch (error) {
-      if (!(error instanceof RuntimeRefusal)) throw error;
-      this.poserLabel = `oracle: ${error.message}`;
-    }
+    this.runtimeModel = selection.model;
+    this.poserLabel = this.trackMode ? 'oracle: track composition' : this.adjustFn !== null ? 'oracle: local adjustment' : 'runtime';
   }
 
   private tryRuntimePlay(name: string, loop: boolean): boolean {
@@ -1722,8 +1662,8 @@ export class RigPlayer {
     const blocked = this.trackMode ? 'track composition' : this.adjustFn !== null ? 'local adjustment' : this.activeSet !== null ? 'attachment sets' : this.easing !== null ? 'set easing' : this.env !== null ? 'environment configuration' : null;
     if (blocked !== null) { this.poserLabel = `oracle: ${blocked}`; return false; }
     if (!this.runtimeModel.animations.has(name)) {
-      const refused = this.runtimeModel.refused.find(value => value.animation === name);
-      if (refused) this.poserLabel = `oracle: ${new RuntimeRefusal(refused.missing).message}`;
+      const reason = runtimeAnimationRefusal(this.runtimeModel, name);
+      if (reason !== undefined) this.poserLabel = `oracle: ${reason}`;
       return false;
     }
     const frames = this.runtimeFrames ?? new RuntimeFrames(this.source, this.runtimeModel);
@@ -1750,7 +1690,7 @@ export class RigPlayer {
     const duration = frames.model.animations.get(this.animation as string)!.duration;
     const time = frames.pose.trackTime;
     this.runtimeCompletionClock.trackTime = time;
-    frames.pose.apply(duration === 0 ? 0 : this.loop ? time % duration : Math.min(time, duration));
+    frames.pose.apply(runtimeAnimationTime(time, duration, this.loop));
     this.poseGeneration++;
     this.cachedIdentity = null;
     this.runtimeReadback = null;
@@ -1836,65 +1776,12 @@ export class RigPlayer {
     const setupPose = this.setup ?? (this.setup = poseRawSetup(this.view));
     const pose = this.posed();
     const raw = this.runtimeFrames !== null ? pose : this.rawPose ?? setupPose;
-    const shownBySlot = new Map(pose.shown.map((s) => [s.slot, s]));
-    const setupShownSlots = new Set(setupPose.shown.map((s) => s.slot));
-    const rawRowBySlot = new Map(raw.slots.map((r) => [r[0], r]));
-    const slots: SlotIdentity[] = [];
     // The attachments the pose draws: before an ease's swap (#174), the composition it eases from.
-    const shownSet = this.shownSet();
-    for (let z = 0; z < pose.drawOrder.length; z++) {
-      const slotName = pose.drawOrder[z];
-      if (shownSet !== null && hiddenBySet(slotName, shownSet)) {
-        slots.push(Object.freeze({
-          slot: slotName,
-          z,
-          attachment: null,
-          skin: null,
-          reason: 'set-hide' as const,
-        }));
-        continue;
-      }
-      const shown = shownBySlot.get(slotName);
-      const isDrawableKind =
-        shown !== undefined &&
-        (shown.geometry.kind === 'region' || shown.geometry.kind === 'mesh' || shown.geometry.kind === 'linkedmesh');
-      if (shown !== undefined && isDrawableKind) {
-        const bone = this.source.boneOf.get(slotName);
-        const boneActive = bone !== undefined && this.source.active.has(bone);
-        if (this.draws(slotName) && boneActive) {
-          slots.push(Object.freeze({
-            slot: slotName,
-            z,
-            attachment: shown.name,
-            skin: shown.skin,
-            reason: null,
-          }));
-        } else {
-          slots.push(Object.freeze({
-            slot: slotName,
-            z,
-            attachment: null,
-            skin: null,
-            reason: 'hidden' as const,
-          }));
-        }
-        continue;
-      }
-      const rawRow = rawRowBySlot.get(slotName);
-      const overriddenBySet = shownSet !== null && slotName in shownSet.slots;
-      const setupHadAttachment = setupShownSlots.has(slotName);
-      const isTimelineNull =
-        !overriddenBySet &&
-        ((setupHadAttachment && rawRow?.[1] === null) ||
-          this.isSlotKeyedNullByTimeline(slotName, raw.animationTime));
-      slots.push(Object.freeze({
-        slot: slotName,
-        z,
-        attachment: null,
-        skin: null,
-        reason: isTimelineNull ? ('timeline-null' as const) : ('no-attachment' as const),
-      }));
-    }
+    const slots = collectSlotIdentities(setupPose, pose, raw, this.shownSet(), slotName => {
+      const bone = this.source.boneOf.get(slotName);
+      const boneActive = bone !== undefined && this.source.active.has(bone);
+      return this.draws(slotName) && boneActive;
+    }, (slotName, animationTime) => this.isSlotKeyedNullByTimeline(slotName, animationTime));
     const snapshot: SlotIdentitySnapshot = Object.freeze({
       generation: this.poseGeneration,
       set: this.set,
@@ -1909,39 +1796,19 @@ export class RigPlayer {
 
   /** Whether an active animation's attachment timeline explicitly keyed `null` on `slotName` at `animationTime`. */
   private isSlotKeyedNullByTimeline(slotName: string, animationTime: number): boolean {
-    const checkAnimation = (animName: string | null, time: number): boolean | undefined => {
-      if (animName === null) return undefined;
-      const anim = this.view.animations.find((a) => a.name === animName);
-      if (anim === undefined) return undefined;
-      const target = anim.timelines.slots.find((s) => s.name === slotName);
-      if (target === undefined) return undefined;
-      let keyed: boolean | undefined;
-      for (const tl of target.timelines) {
-        if (tl.kind !== 'attachment') continue;
-        let activeKey: { time: number; name?: string | null } | null = null;
-        for (const k of tl.keys) {
-          if (k.time <= time) activeKey = k;
-          else break;
-        }
-        if (activeKey !== null) {
-          keyed = activeKey.name === null || activeKey.name === undefined;
-        }
-      }
-      return keyed;
-    };
     if (this.tracks !== null) {
       let result = false;
       for (let t = 0; t < this.trackCount; t++) {
         const cur = this.tracks.current(t);
         if (cur !== null && cur.animation !== null) {
-          const k = checkAnimation(cur.animation, cur.animationTime);
+          const k = animationKeysNull(this.view, slotName, cur.animation, cur.animationTime);
           if (k !== undefined) result = k;
         }
       }
       return result;
     }
     if ((this.track !== null || this.runtimeFrames !== null) && this.animation !== null) {
-      return checkAnimation(this.animation, animationTime) === true;
+      return animationKeysNull(this.view, slotName, this.animation, animationTime) === true;
     }
     return false;
   }
@@ -1964,21 +1831,14 @@ export class RigPlayer {
 
   /** The single track's step: its events (track 0) and its complete, as every 1.x player fired them. */
   private dispatchSingle(pose: RawPose, before: number, track: LiveTrack): void {
+    // Keep the stepped entry's identity, but observe seeks on its clock during delivery.
+    const animation = this.animation as string;
+    const loop = this.loop;
     if (this.listeners.event.size > 0) {
-      for (const [name, time, int, float, string] of pose.events) {
-        const event: RigEvent = { name, time, int, float, string, track: 0 };
-        for (const listener of this.listeners.event) listener(event);
-      }
+      dispatchSingleEvents(pose, this.listeners.event);
     }
     if (this.listeners.complete.size > 0) {
-      const d = track.duration;
-      const after = track.trackTime;
-      const cycles = d > 0 ? Math.floor(after / d) : Infinity;
-      const was = d > 0 ? Math.floor(before / d) : -Infinity;
-      if (this.loop ? cycles > 0 && cycles > was : before < d && after >= d) {
-        const payload: RigComplete = { animation: this.animation as string, track: 0 };
-        for (const listener of this.listeners.complete) listener(payload);
-      }
+      dispatchCompletion(animation, 0, loop, track.duration, before, track.trackTime, this.listeners.complete);
     }
   }
 
@@ -2001,18 +1861,7 @@ export class RigPlayer {
       dispatchTrackEvents(this.view, pose, before, after, this.listeners.event);
     }
     if (this.listeners.complete.size > 0) {
-      for (let t = 0; t < this.trackCount; t++) {
-        const a = after[t];
-        const b = before[t];
-        if (!sameEntry(b, a) || a === null || a.animation === null) continue;
-        const d = a.duration;
-        const cycles = d > 0 ? Math.floor(a.trackTime / d) : Infinity;
-        const was = d > 0 ? Math.floor((b as TrackEntryView).trackTime / d) : -Infinity;
-        const fired = a.loop ? cycles > 0 && cycles > was : (b as TrackEntryView).trackTime < d && a.trackTime >= d;
-        if (!fired) continue;
-        const payload: RigComplete = { animation: a.animation, track: t };
-        for (const listener of this.listeners.complete) listener(payload);
-      }
+      dispatchTrackCompletions(before, after, this.listeners.complete);
     }
   }
 }

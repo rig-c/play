@@ -1,15 +1,17 @@
-import { poseRawSetup, underNoSkin } from '@rig-c/core/core';
 import { CanvasRenderer, rememberComposedClip, type CanvasBackend, type CanvasViewport } from './CanvasRenderer.js';
-import { cameraLimits, createCameraHandoff, createPointerSceneClock, createSceneClock, easeCamera, planeOffsets, planeShift, pointerTarget, type CameraMode } from './composed-camera.js';
+import { cameraLimits, createCameraHandoff, easeCamera, planeOffsets, planeShift, pointerTarget, type CameraMode } from './composed-camera.js';
 import { loadModel, type ModelAssets, type ReadDocument } from './loadModel.js';
 import { RigPlayer, type BoneAdjust } from './player.js';
-import { frameOf, frameSource, type PosedClip, type PosedFrame, type PosedRegion, type PosedSlot } from './posedFrame.js';
+import { type PosedClip, type PosedFrame, type PosedRegion, type PosedSlot } from './posedFrame.js';
 import {
-  bindSceneCameraReport, bindSceneHold, buildScenePhase, checkSceneCameraReportSize, decodeSceneCameraReport, projectSceneCamera,
-  SCENE_CAMERA_REPORT_MAX_BYTES, sceneCameraDriftEvidence, sceneCameraModelDigest, sceneCameraTransform,
-  type BoundSceneCamera, type SceneCameraFrame, type SceneCameraRefusal, type SceneHoldBinding,
+  bindSceneCameraReport, projectSceneCamera, sceneCameraDriftEvidence, sceneCameraModelDigest, sceneCameraTransform,
+  type BoundSceneCamera, type SceneCameraFrame, type SceneCameraRefusal,
 } from './scene-camera.js';
 import { discoverTurnDials, normalizedDial, type TurnDial } from './turnDials.js';
+import { backdropAlphaAudit } from './composed-take/backdrop-audit.js';
+import { bindPlateTracks, ZERO_RANGE, type BakedTrack, type Range } from './composed-take/plate-tracks.js';
+import { createScenePlayback } from './composed-take/scene-playback.js';
+import { fetchSceneReport, hashModelResponse } from './composed-take/scene-report.js';
 
 export type { CameraMode } from './composed-camera.js';
 export { SCENE_CAMERA_REPORT_MAX_BYTES } from './scene-camera.js';
@@ -17,7 +19,6 @@ export type { BoundSceneCamera, SceneCameraClock, SceneCameraFrame } from './sce
 
 type Point = { readonly x: number; readonly y: number };
 type Offsets = Readonly<Record<string, Point>>;
-type ModelAnimation = ReadDocument['doc']['animations'][number];
 type Bindings = { background: readonly string[]; figure: readonly string[]; foreground?: readonly string[] };
 
 export interface ComposedPlane {
@@ -139,14 +140,6 @@ function turnCoordinate(axis: TurnDial['axis'], point: Point): number {
   return axis === 'pitch' ? point.y : point.x;
 }
 
-type Range = { minX: number; maxX: number; minY: number; maxY: number };
-const ZERO_RANGE: Range = { minX: 0, maxX: 0, minY: 0, maxY: 0 };
-type BakedTrack = {
-  range: Range;
-  amplitudeX: number;
-  horizontalRoot: string | undefined;
-  keys: readonly { time: number; values: readonly number[] }[];
-};
 type Plate = { id: string; role: 'backdrop' | 'overlay'; setup: PosedRegion; baked?: BakedTrack };
 type NamedPlanes = { plates: Plate[]; backdrop: string; figureSlots: ReadonlySet<string>; gains: ReadonlyMap<string, number> };
 
@@ -236,26 +229,10 @@ function trackError(id: string, detail: string): ComposedTakeError {
 
 function namedPlanes(assets: ModelAssets, options: RuntimeTakeOptions, animationName = options.animation): NamedPlanes | undefined {
   if (!options.planes) return undefined;
-  const read = assets.document as ReadDocument;
-  const doc = underNoSkin(read.doc);
-  const skin = doc.skins.find(skin => skin.name === 'default');
-  const animation = doc.animations.find(animation => animation.name === animationName)!;
-  const setup = poseRawSetup(doc);
-  const setupFrame = frameOf(frameSource(doc, read.parsed), setup);
-  const bones = new Map(doc.bones.map(bone => [bone.name, bone]));
+  const { doc, setupFrame, trackFor } = bindPlateTracks(assets.document as ReadDocument, animationName, trackError);
   const gains = new Map<string, number>();
   const plates: Plate[] = [];
   const figureSlots = new Set<string>();
-  const drivers = new Set<string>();
-
-  function checkStable(id: string, slot: string, chain: ReadonlySet<string>, driver: string | undefined,
-    { name, timelines }: Pick<ModelAnimation, 'name' | 'timelines'>): void {
-    if (timelines.bones.some(row => chain.has(row.name) && row.name !== driver && row.timelines.length)
-      || timelines.slots.some(row => row.name === slot && row.timelines.some(timeline => timeline.kind === 'attachment'))
-      || timelines.attachments.some(row => row.slot === slot && row.sequence)) {
-      throw trackError(id, `has non-translation motion or an unstable attachment in ${JSON.stringify(name)}`);
-    }
-  }
 
   for (const [id, { role, slots, gain, baked }] of Object.entries(options.planes)) {
     if (gain !== undefined && !Number.isFinite(gain)) {
@@ -279,64 +256,8 @@ function namedPlanes(assets: ModelAssets, options: RuntimeTakeOptions, animation
     plates.push(plate);
     if (gain !== undefined || role === 'backdrop') gains.set(id, gain ?? BACKDROP_GAIN);
     if (role === 'overlay' && baked === undefined) continue;
-
-    const attachment = slot.setup === null ? undefined : skin?.attachments[slot.name]?.[slot.setup];
-    if (attachment?.kind !== 'region' || (attachment.sequenceCount ?? 1) !== 1) {
-      throw trackError(id, 'needs one stable setup region');
-    }
-    const chain = new Set<string>();
-    for (let bone = bones.get(slot.bone); bone; bone = bone.parent === undefined ? undefined : bones.get(bone.parent)) {
-      chain.add(bone.name);
-    }
-    const driver = baked?.bone;
-    checkStable(id, slot.name, chain, driver, animation);
-    for (const { record } of doc.constraints) {
-      if (!record) continue;
-      if (record.kind === 'slider') {
-        checkStable(id, slot.name, chain, undefined, { name: record.animation, timelines: record.timelines });
-      } else if (record.kind === 'physics' ? chain.has(record.bone) : record.bones.some(bone => chain.has(bone))) {
-        throw trackError(id, `has a moving or constrained plate ancestry (${JSON.stringify(record.name)})`);
-      }
-    }
-    if (baked === undefined) continue;
-    const parentName = bones.get(slot.bone)?.parent;
-    const parent = setup.bones.find(bone => bone.name === parentName);
-    if (driver !== slot.bone || !parent?.active || parent.parent !== null || drivers.has(driver)) {
-      throw trackError(id, 'needs an independent translate track on its compiled slot’s direct root-child bone');
-    }
-    drivers.add(driver);
-
-    const rows = animation.timelines.bones.filter(row => row.name === driver);
-    const timelines = rows[0]?.timelines;
-    const keys = timelines?.[0]?.keys;
-    const duration = animation.timelines.duration;
-    const isCenter = (key: NonNullable<typeof keys>[number]) => key.values[0] === 0 && key.values[1] === 0;
-    if (rows.length !== 1 || timelines?.length !== 1 || timelines[0].kind !== 'translate'
-      || !keys || keys.length < 2 || keys[0].time !== 0 || keys[keys.length - 1].time !== duration
-      || !isCenter(keys[0]) || !isCenter(keys[keys.length - 1])
-      || keys.some((key, i) => key.curve !== 'linear' || !Number.isFinite(key.time)
-        || key.values.length !== 2 || !key.values.every(Number.isFinite)
-        || (i > 0 && key.time <= keys[i - 1].time))) {
-      throw trackError(id, 'needs a finite linear translate loop with ordered keys and setup-center endpoints');
-    }
-
-    // Root translation drops out. Its constant matrix maps every local key
-    // into the same world axes the renderer uses, with screen Y down.
-    const range = { ...ZERO_RANGE };
-    let amplitudeX = 0;
-    let horizontal = parent.c === 0 && parent.a !== 0;
-    for (const { values: [x, y] } of keys) {
-      horizontal &&= y === 0;
-      amplitudeX = Math.max(amplitudeX, Math.abs(x));
-      const dx = parent.a * x + parent.b * y;
-      const dy = -(parent.c * x + parent.d * y);
-      range.minX = Math.min(range.minX, dx);
-      range.maxX = Math.max(range.maxX, dx);
-      range.minY = Math.min(range.minY, dy);
-      range.maxY = Math.max(range.maxY, dy);
-    }
-    if (!Object.values(range).every(Number.isFinite)) throw trackError(id, 'has a non-finite world translation envelope');
-    plate.baked = { range, amplitudeX, horizontalRoot: horizontal ? parent.name : undefined, keys };
+    const track = trackFor(id, slot, baked);
+    if (track !== undefined) plate.baked = track;
   }
 
   const backdrop = plates.find(plate => plate.role === 'backdrop')!;
@@ -471,34 +392,6 @@ function requireStage(stage: ModelAssets['stage']): CanvasViewport {
     throw new ComposedTakeError('COMPOSED_STAGE_REQUIRED', 'the compiled model needs a positive stage with finite coordinates');
   }
   return stage;
-}
-
-function backdropAlphaAudit(renderer: CanvasRenderer) {
-  let lastNonOpaque: number | undefined;
-  let renderFailure: { error: unknown } | undefined;
-  return (frame: PosedFrame, viewport: CanvasViewport, pixelRatio = 1): number => {
-    renderer.viewport = viewport;
-    renderer.pixelRatio = pixelRatio;
-    try {
-      renderer.render(frame);
-    } catch (error) {
-      renderFailure = { error };
-      lastNonOpaque = undefined;
-      throw error;
-    }
-    if (renderer.framesReused && renderFailure) throw renderFailure.error;
-    renderFailure = undefined;
-    if (!renderer.framesReused || lastNonOpaque === undefined) {
-      lastNonOpaque = undefined;
-      const ctx = renderer.canvas.getContext('2d');
-      if (!ctx) throw new Error('Canvas 2D readback is unavailable');
-      const { data } = ctx.getImageData(0, 0, renderer.canvas.width, renderer.canvas.height);
-      let count = 0;
-      for (let i = 3; i < data.length; i += 4) count += Number(data[i] !== 255);
-      lastNonOpaque = count;
-    }
-    return lastNonOpaque;
-  };
 }
 
 function backdropGuard(audit: ReturnType<typeof backdropAlphaAudit>, stage: CanvasViewport) {
@@ -675,60 +568,6 @@ function checkPlateEnvelopes(
   }
 }
 
-async function fetchSceneReport(url: string, observePhaseKeyTimes: boolean): Promise<unknown> {
-  if (typeof url !== 'string' || !url.trim()) {
-    return refuseSceneCamera('SCENE_CAMERA_REPORT_INVALID', 'expected a scene report URL');
-  }
-  try {
-    const response = await fetch(url);
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
-    if (!response.body) throw new Error('missing response body');
-    const reader = response.body.getReader();
-    let bytes = new Uint8Array(0);
-    let total = 0;
-    try {
-      for (;;) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        const observed = total + value.byteLength;
-        checkSceneCameraReportSize(observed, refuseSceneCamera);
-        if (observed > bytes.length) {
-          const capacity = Math.min(SCENE_CAMERA_REPORT_MAX_BYTES, Math.max(observed, bytes.length * 2, 4096));
-          const grown = new Uint8Array(capacity);
-          grown.set(bytes.subarray(0, total));
-          bytes = grown;
-        }
-        bytes.set(value, total);
-        total = observed;
-      }
-    } catch (error) {
-      void reader.cancel().catch(() => {});
-      throw error;
-    } finally {
-      reader.releaseLock();
-    }
-    return decodeSceneCameraReport(bytes.subarray(0, total), refuseSceneCamera, observePhaseKeyTimes);
-  } catch (error) {
-    if (error instanceof ComposedTakeError) throw error;
-    return refuseSceneCamera('SCENE_CAMERA_REPORT_INVALID', `could not read the scene report at ${url}`, error);
-  }
-}
-
-async function hashModelResponse(response: Response): Promise<string> {
-  const subtle = globalThis.crypto?.subtle;
-  if (typeof subtle?.digest !== 'function') {
-    return refuseSceneCamera('SCENE_CAMERA_MODEL_MISMATCH',
-      'could not compute SHA-256 for the exact model response bytes because Web Crypto subtle.digest is unavailable (browsers require a secure context)');
-  }
-  try {
-    const bytes = await response.clone().arrayBuffer();
-    const digest = await subtle.digest('SHA-256', bytes);
-    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-  } catch (error) {
-    return refuseSceneCamera('SCENE_CAMERA_MODEL_MISMATCH', 'could not compute SHA-256 for the exact model response bytes with Web Crypto', error);
-  }
-}
-
 function keyedPlaneGains(planes: ComposedTakeOptions['planes'] | undefined): ReadonlyMap<string, number> | undefined {
   if (!planes) return undefined;
   const gains = new Map<string, number>();
@@ -798,7 +637,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
   if (!Number.isFinite(options.transitionMs ?? DEFAULT_TRANSITION_MS) || !(transitionSeconds > 0)) {
     throw new ComposedTakeError('COMPOSED_INVALID_DISPLACEMENT', 'transitionMs must be positive and finite');
   }
-  const report = sceneReportUrl === undefined ? undefined : await fetchSceneReport(sceneReportUrl, phaseEnabled);
+  const report = sceneReportUrl === undefined ? undefined : await fetchSceneReport(sceneReportUrl, phaseEnabled, refuseSceneCamera, ComposedTakeError);
   const digest = sceneReportUrl === undefined ? null : sceneCameraModelDigest(report, refuseSceneCamera);
   if (digest === null && loop !== true) throw new ComposedTakeError('COMPOSED_LOOP_REQUIRED', 'declare the existing take as loop: true');
   let sha256 = '';
@@ -807,7 +646,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     ...(digest === null ? {} : { fetch: async (input, init) => {
       const response = await fetch(input, init);
       if (response.ok) {
-        sha256 = await hashModelResponse(response);
+        sha256 = await hashModelResponse(response, refuseSceneCamera);
         if (sha256 !== digest) refuseSceneCamera('SCENE_CAMERA_MODEL_MISMATCH', 'the scene camera SHA-256 does not match the consumed model');
       }
       return response;
@@ -864,101 +703,20 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     let mode: CameraMode = initial;
     let hover: number | undefined;
     let phasePointerX = 0;
-    let scene: {
-      mode: CameraMode; animation: string | null; loop: boolean;
-      binding: SceneHoldBinding; clock: ReturnType<typeof createSceneClock> | null;
-    } = { mode: initial, animation: null, loop: false, binding: { behavior: 'additive' }, clock: null };
     // Fixed phase selection never replaces a scene-owned dial with pointer turn.
     const dialBones = new Set(phaseEnabled ? [] : dials.map(dial => dial.bone));
-    const bindings = new Map<string, SceneHoldBinding>();
-    const travels = new Map<string, Extract<ReturnType<typeof buildScenePhase>, { ok: true }>>();
-    let replaying = false;
-    let composedTracks = false;
-    let skin: string | undefined;
-    let externalAdjust = false;
-
-    function requireFixedHold(next: CameraMode, binding: SceneHoldBinding): void {
-      if (next !== 'fixed' || hoverHold !== true || binding.behavior === 'hold') return;
-      const detail = binding.behavior === 'refused' ? binding.reason : 'the take needs a digest-bound scene_driven binding';
-      throw new ComposedTakeError('COMPOSED_HOVER_HOLD_UNAVAILABLE', detail);
-    }
-
-    function sceneBinding(animation: string, loop: boolean): SceneHoldBinding {
-      const key = JSON.stringify([animation, loop]);
-      const existing = bindings.get(key);
-      if (existing) return existing;
-      const view = phaseEnabled ? cameraFor(animation, 0, loop)
-        : bound?.sample(animation, { basis: 'compiled', seconds: 0 }) ?? null;
-      const binding = bindSceneHold(report, (assets.document as ReadDocument).doc, animation, view, loop,
-        driftEvidence?.backdrop, dialBones);
-      bindings.set(key, binding);
-      return binding;
-    }
-
-    function pointerTravel(animation: string, loop: boolean, binding: SceneHoldBinding) {
-      if (!bound || binding.behavior !== 'hold') {
-        phaseUnavailable(binding.behavior === 'refused' ? binding.reason : 'the take needs a digest-bound scene_driven binding');
-      }
-      const cached = travels.get(animation);
-      if (cached) return cached;
-      const backdrop = driftEvidence?.backdrop;
-      if (backdrop === undefined || planes.get(backdrop) !== backdropPlane) {
-        throw new ComposedTakeError('COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE', 'the sampled slot must belong to the backdrop plane');
-      }
-      const duration = assets.animations.find(take => take.name === animation)?.duration;
-      const result = buildScenePhase({
-        report, doc: (assets.document as ReadDocument).doc, animation, backdrop, pageImages: assets.pageImages, binding,
-        viewAt: phase => phase === duration ? bound.sample(animation, { endpoint: 'terminal' })
-          : cameraFor(animation, phase, loop, binding.backdropSteps),
-      });
-      if (!result.ok) {
-        if (result.kind === 'unavailable') phaseUnavailable(result.reason);
-        throw new ComposedTakeError('COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE', result.reason);
-      }
-      travels.set(animation, result);
-      return result;
-    }
-
-    function configureScene(next: CameraMode, animation: string | null, loop: boolean, time: number,
-      reset = false, selecting = false): boolean {
-      if (!reset && scene.mode === next && scene.animation === animation && scene.loop === loop) {
-        if (selecting) requireFixedHold(next, scene.binding);
-        return false;
-      }
-      const wasHolding = scene.clock !== null;
-      let binding: SceneHoldBinding = { behavior: 'additive' };
-      if ((phaseEnabled || (next !== 'pan' && (hoverHold ?? next === 'parallax'))) && animation !== null) {
-        binding = sceneBinding(animation, loop);
-        if (composedTracks && binding.behavior === 'hold') {
-          binding = { behavior: 'refused', reason: 'scene hold requires a single unmixed animation track' };
-        } else if (skin !== undefined && binding.behavior === 'hold') {
-          binding = { behavior: 'refused', reason: `backdrop depends on unverified skin ${JSON.stringify(skin)}` };
-        } else if (externalAdjust && binding.behavior === 'hold') {
-          binding = { behavior: 'refused', reason: 'backdrop depends on an external player local adjustment' };
-        }
-      }
-      if (selecting) requireFixedHold(next, binding);
-      let travel: ReturnType<typeof pointerTravel> | null = null;
-      if (phaseEnabled) {
-        if (animation === null) phaseUnavailable('pointerScenePhase needs an active take');
-        travel = pointerTravel(animation, loop, binding);
-      }
-      scene = { mode: next, animation, loop, binding,
-        clock: travel ? createPointerSceneClock(time, transitionSeconds, hover !== undefined, travel, () => phasePointerX)
-          : binding.behavior === 'hold' ? createSceneClock(time, transitionSeconds, hover !== undefined) : null };
-      return wasHolding || scene.clock !== null;
-    }
-
-    configureScene(initial, initialAnimation, loop, 0, true, true);
+    const scene = createScenePlayback({
+      initial, hoverHold, phaseEnabled, transitionSeconds, assets, report, bound,
+      sampledBackdrop: driftEvidence?.backdrop, planes, backdropPlane, dialBones, cameraFor, phaseUnavailable,
+      isHovering: () => hover !== undefined, pointerPhase: () => phasePointerX, ErrorType: ComposedTakeError,
+    });
+    scene.configureScene(initial, initialAnimation, loop, 0, true, true);
     let turnInput = { weight: 0, pointer: NEUTRAL };
     let posedTurnInput = turnInput;
     let turnValues: readonly TurnValue[] = [];
 
     const adjustTurn: BoneAdjust = (bones, ctx) => {
-      if (!replaying && scene.binding.behavior === 'hold' && scene.clock && ctx.animation === scene.animation && ctx.trackTime !== null) {
-        scene.clock.advance(ctx.trackTime);
-        scene.binding.apply(bones, scene.clock.phase);
-      }
+      scene.apply(bones, ctx);
       const { weight, pointer } = turnInput;
       turnValues = dials.map(dial => {
         const { axis, bone, channel, min, max } = dial;
@@ -985,9 +743,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
 
     function changedExternalAdjust(player: RigPlayer): boolean {
       const current = player.adjust !== null && player.adjust !== adjustTurn;
-      if (current === externalAdjust) return false;
-      externalAdjust = current;
-      return true;
+      return scene.setExternalAdjust(current);
     }
 
     function syncAdjust(player: RigPlayer, changed: boolean): void {
@@ -1007,71 +763,11 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     root.appendChild(surface);
     const poser = player = new RigPlayer(surface, assets, { mode: 'canvas', adjust: dials.length || scene.clock ? adjustTurn : null });
     if (hasSceneDeclaration) {
-      // Wrap this take's operations while keeping its player on the public
-      // RigPlayer prototype shared by both installed package entries.
-      const base = RigPlayer.prototype;
-      function resetSceneAtEntry(): void {
+      scene.wrapPlayer(poser, () => {
         changedExternalAdjust(poser);
         const entry = poser.entry();
-        const changed = configureScene(mode, entry?.animation ?? null, entry?.loop ?? false, entry?.trackTime ?? 0, true);
+        const changed = scene.configureScene(mode, entry?.animation ?? null, entry?.loop ?? false, entry?.trackTime ?? 0, true);
         syncAdjust(poser, changed);
-      }
-
-      function replay(operation: () => void): void {
-        replaying = true;
-        try { operation(); } finally { replaying = false; }
-      }
-
-      function composeWithoutScene(operation: () => void): void {
-        if (phaseEnabled) phaseUnavailable('pointerScenePhase requires a single unmixed animation track');
-        replay(operation);
-        composedTracks = true;
-        resetSceneAtEntry();
-      }
-
-      const methods: Pick<RigPlayer, 'play' | 'seek' | 'queue' | 'clear' | 'queueClear' | 'setAlpha'> = {
-        play(name, options = {}) {
-          const { track = 0, mix = 0, alpha = 1, additive = false } = options;
-          if (phaseEnabled) {
-            if (track !== 0 || mix !== 0 || alpha !== 1 || additive || options.loop === false) {
-              phaseUnavailable('pointerScenePhase requires a single unmixed looping animation track');
-            }
-            pointerTravel(name, true, sceneBinding(name, true));
-          }
-          replay(() => base.play.call(poser, name, options));
-          composedTracks ||= track !== 0 || mix !== 0 || alpha !== 1 || additive;
-          resetSceneAtEntry();
-        },
-        seek(...args) {
-          replay(() => base.seek.call(poser, ...args));
-          resetSceneAtEntry();
-        },
-        queue(...args) {
-          composeWithoutScene(() => base.queue.call(poser, ...args));
-        },
-        clear(...args) {
-          composeWithoutScene(() => base.clear.call(poser, ...args));
-        },
-        queueClear(...args) {
-          composeWithoutScene(() => base.queueClear.call(poser, ...args));
-        },
-        setAlpha(...args) {
-          composeWithoutScene(() => base.setAlpha.call(poser, ...args));
-        },
-      };
-      for (const [name, value] of Object.entries(methods)) {
-        Object.defineProperty(poser, name, { value, configurable: true, writable: true });
-      }
-      const skinProperty = Object.getOwnPropertyDescriptor(base, 'skin')!;
-      Object.defineProperty(poser, 'skin', {
-        ...skinProperty,
-        set(name: string | undefined) {
-          if (name === poser.skin) return;
-          if (phaseEnabled) phaseUnavailable('pointerScenePhase requires the certified backdrop skin');
-          replay(() => skinProperty.set!.call(poser, name));
-          skin = poser.skin;
-          resetSceneAtEntry();
-        },
       });
     }
     const renderer = poser.renderer as CanvasRenderer;
@@ -1228,7 +924,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
 
     function syncPose(next: CameraMode, selecting = false): void {
       const entry = poser.entry();
-      const changed = configureScene(next, entry?.animation ?? null, entry?.loop ?? false, entry?.trackTime ?? 0,
+      const changed = scene.configureScene(next, entry?.animation ?? null, entry?.loop ?? false, entry?.trackTime ?? 0,
         changedExternalAdjust(poser), selecting);
       syncTurn(next);
       // Paused, held or zero-time steps may retain the prior pose.
