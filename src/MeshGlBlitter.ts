@@ -53,19 +53,14 @@
  */
 
 import type { BlendMode } from './posedFrame.js';
-
-// Frozen public topology remains the identity and mutation boundary. Only the
-// raster loops read this private, weakly held copy; it never enters a frame.
-const triangleReadSources = new WeakMap<object, ArrayLike<number>>();
+import { ALIGN, GUTTER, type Piece, placePiece, plan, shelfPack, validExtent } from './mesh-gl-blitter/packing.js';
+import { BLEND_FACTORS, compile, FRAGMENT_SHADER, FRAME_FRAGMENT_SHADER, FRAME_VERTEX_SHADER, link, VERTEX_SHADER } from './mesh-gl-blitter/programs.js';
+import { type PageTexture, uploadPage } from './mesh-gl-blitter/textures.js';
+import { appendMesh, frameFloats, MAX_VERTEX_BUFFER_BYTES, MAX_VERTEX_BUFFER_SLACK_BYTES, triangleReadSource as readIndices } from './mesh-gl-blitter/vertices.js';
 
 /** @internal Ordinary indices for raster reads, preserving mutable inputs live. */
 export function triangleReadSource(source: ArrayLike<number>): ArrayLike<number> {
-  let kept = triangleReadSources.get(source);
-  if (kept === undefined) {
-    kept = Object.isFrozen(source) ? Array.from(source) : source;
-    triangleReadSources.set(source, kept);
-  }
-  return kept;
+  return readIndices(source);
 }
 
 /** Why a renderer selected Canvas2D for its last render. */
@@ -132,55 +127,6 @@ export interface FrameJob {
   runs: FrameRun[];
 }
 
-/**
- * Premultiplied-source blend factors per mode — the RGB pair; alpha always
- * takes ONE against the same destination factor, so a mode drawn over
- * transparency still leaves coverage behind for the blit to composite.
- */
-const BLEND_FACTORS: Record<BlendMode, readonly [src: number, dst: number]> = {
-  Normal: [1 /* ONE */, 0x0303 /* ONE_MINUS_SRC_ALPHA */],
-  Additive: [1 /* ONE */, 1 /* ONE */],
-  Multiply: [0x0306 /* DST_COLOR */, 0x0303 /* ONE_MINUS_SRC_ALPHA */],
-  Screen: [1 /* ONE */, 0x0301 /* ONE_MINUS_SRC_COLOR */],
-};
-
-const FRAME_VERTEX_SHADER = `
-attribute vec2 aPos;
-attribute vec2 aUV;
-attribute vec4 aColor;
-attribute vec3 aDark;
-uniform vec2 uScale;
-uniform vec2 uOrigin;
-varying vec2 vUV;
-varying vec4 vColor;
-varying vec3 vDark;
-void main() {
-  vec2 clip = (aPos - uOrigin) * uScale - 1.0;
-  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
-  vUV = aUV;
-  vColor = aColor;
-  vDark = aDark;
-}`;
-
-/*
- * Two-colour tint over a premultiplied texel t: in straight terms the texel's
- * colour c is mapped to c·light + (1 − c)·dark, with alpha t.a·light.a.
- * Premultiplying that by the output alpha gives
- * t.rgb·(light·a) + (t.a − t.rgb)·(dark·a) — which is why both vertex colours
- * arrive premultiplied. With no dark colour the dark attribute is a constant 0
- * and this is a plain premultiplied vertex-colour multiply.
- */
-const FRAME_FRAGMENT_SHADER = `
-precision mediump float;
-uniform sampler2D uTex;
-varying vec2 vUV;
-varying vec4 vColor;
-varying vec3 vDark;
-void main() {
-  vec4 t = texture2D(uTex, vUV);
-  gl_FragColor = vec4(t.rgb * vColor.rgb + (t.a - t.rgb) * vDark, t.a * vColor.a);
-}`;
-
 /** WebGL contexts this module has created; see glContextCount(). */
 let contextsCreated = 0;
 
@@ -194,53 +140,8 @@ export function glContextCount(): number {
   return contextsCreated;
 }
 
-const VERTEX_SHADER = `
-attribute vec2 aPos;
-attribute vec2 aUV;
-uniform vec2 uScale;
-uniform vec2 uOrigin;
-varying vec2 vUV;
-void main() {
-  // aPos is in the job's own device px, top-left origin (matching the
-  // top-left-origin drawImage read of the same rect); uOrigin is the top-left
-  // of the viewport window within the job, 0 unless the job passes maxSize.
-  vec2 clip = (aPos - uOrigin) * uScale - 1.0;
-  gl_Position = vec4(clip.x, -clip.y, 0.0, 1.0);
-  vUV = aUV;
-}`;
-
-const FRAGMENT_SHADER = `
-precision mediump float;
-uniform sampler2D uTex;
-varying vec2 vUV;
-void main() {
-  gl_FragColor = texture2D(uTex, vUV);
-}`;
-
-/** Gap between packed rects; blits are 1:1 unfiltered, so 1px is plenty. */
-const GUTTER = 1;
 /** Drawing-buffer growth quantum (device px). */
 const GROW_STEP = 256;
-/** Largest whole-float capacity representable by WebGL1's signed BUFFER_SIZE. */
-const MAX_VERTEX_BUFFER_BYTES = 0x7fff_fffc;
-/** Bound the spare VBO storage retained by this module-level blitter. */
-const MAX_VERTEX_BUFFER_SLACK_BYTES = 256 * 1024;
-
-/**
- * One rect of the offscreen buffer in one pass: a whole job, or one tile of
- * it. `tx`, `ty`, `tw`, `th` are the tile in the job's own device px (the
- * whole job for an untiled one), and `bx`, `by` its top-left in the buffer.
- */
-interface Piece {
-  job: number;
-  tx: number;
-  ty: number;
-  tw: number;
-  th: number;
-  bx: number;
-  by: number;
-  pass: number;
-}
 
 /**
  * What the last flush() or flushFrame() did: its jobs, the passes it drew,
@@ -253,74 +154,6 @@ export interface FlushStats {
   passes: number;
   pieces: number;
   tiledJobs: number;
-}
-
-/**
- * The buffer phase every piece is placed at: its top-left corner sits at
- * GUTTER modulo ALIGN in both axes, and the buffer's sides are multiples of
- * it, so a job's raster lands on the same phase of the window wherever it is
- * packed and whichever tile of it is drawn. Some rasterizers are invariant
- * under a translation of the window only by whole raster tiles. Measured on
- * one mesh job at pixel ratio 1.75, the buffer's height shifted and nothing
- * else: headless WebKit on macOS (Apple GPU) drew 7–14 pixels one level off
- * at shifts of 1, 2, 3, 4, 7, 8, 15, 16, 31 and 48 px, and identically at 32,
- * 64, 96, 128, 256 and 512; SwiftShader drew identically at every shift.
- * The phase makes macOS WebKit's dom mode exact across tilings; it does not
- * do that for WebKit on Linux, which differs on it too (tests/zoom-buffer.spec.ts
- * says where identity is held). It is kept because it costs nothing else.
- */
-const ALIGN = 32;
-
-/** The smallest position at or after `v` on the piece phase (GUTTER modulo ALIGN). */
-function onPhase(v: number): number {
-  return v + ((((GUTTER - v) % ALIGN) + ALIGN) % ALIGN);
-}
-
-/**
- * Shelf-packs pieces, tallest first, into a `bufW`-wide buffer, starting a
- * new pass when a piece would cross `bufH`. Every piece must fit the buffer
- * with its gutter. Sets each piece's position and pass, and returns the
- * height the packing needs (the last pass's, when there are several).
- */
-function shelfPack(pieces: Piece[], bufW: number, bufH: number): number {
-  // Array.prototype.sort is stable, so equal heights keep job and tile order.
-  const order = pieces.slice().sort((a, b) => b.th - a.th);
-  let pass = 0;
-  let shelfX = GUTTER;
-  let shelfY = GUTTER;
-  let shelfH = 0;
-  let height = GUTTER;
-  for (const piece of order) {
-    if (shelfX + piece.tw + GUTTER > bufW) {
-      shelfY = onPhase(shelfY + shelfH + GUTTER);
-      shelfX = GUTTER;
-      shelfH = 0;
-    }
-    if (shelfY + piece.th + GUTTER > bufH) {
-      pass++;
-      shelfX = GUTTER;
-      shelfY = GUTTER;
-      shelfH = 0;
-      height = GUTTER;
-    }
-    piece.bx = shelfX;
-    piece.by = shelfY;
-    piece.pass = pass;
-    shelfX = onPhase(shelfX + piece.tw + GUTTER);
-    if (piece.th > shelfH) shelfH = piece.th;
-    if (shelfY + piece.th + GUTTER > height) height = shelfY + piece.th + GUTTER;
-  }
-  return height;
-}
-
-/** Cache entry for one atlas page: the upload, and how many renderers want it. */
-interface PageTexture {
-  /** Uploaded lazily, on the first flush that binds this page. */
-  texture: WebGLTexture | null;
-  /** Live retain() calls outstanding — one per renderer drawing this page. */
-  users: number;
-  /** The alpha convention `texture` was uploaded under; meaningless without it. */
-  pma: boolean;
 }
 
 class MeshGlBlitter {
@@ -462,11 +295,17 @@ class MeshGlBlitter {
   flush(jobs: MeshBlitJob[]): FlushFallback | null {
     const gl = this.gl;
     this.stats = { jobs: jobs.length, passes: 0, pieces: 0, tiledJobs: 0 };
-    if (this.lost || gl.isContextLost()) return 'context-lost';
+    if (this.lost || gl.isContextLost()) {
+      this.markLost();
+      return 'context-lost';
+    }
 
     // One pass if the buffer holds the whole batch: every job whole, shelf-packed.
     let width = Math.max(512, this.canvas.width);
-    for (const job of jobs) width = Math.max(width, job.width + GUTTER * 2);
+    for (const job of jobs) {
+      if (!validExtent(job.width, job.height) || !Number.isFinite(job.ratio)) return this.bufferFallback();
+      width = Math.max(width, job.width + GUTTER * 2);
+    }
     let pieces: Piece[] = jobs.map((job, i) => ({ job: i, tx: 0, ty: 0, tw: job.width, th: job.height, bx: 0, by: 0, pass: 0 }));
     const height = shelfPack(pieces, width, Number.POSITIVE_INFINITY);
     if (!this.reserve(width, height)) {
@@ -498,16 +337,9 @@ class MeshGlBlitter {
     const firsts = new Array<number>(jobs.length);
     let f = 0;
     for (let i = 0; i < jobs.length; i++) {
-      const { vertices, uvs, ratio } = jobs[i];
-      const triangles = triangleReadSource(jobs[i].triangles);
       firsts[i] = f / 4;
-      for (let t = 0; t < triangles.length; t++) {
-        const vi = triangles[t] * 2;
-        data[f++] = vertices[vi] * ratio;
-        data[f++] = vertices[vi + 1] * ratio;
-        data[f++] = uvs[vi];
-        data[f++] = uvs[vi + 1];
-      }
+      f = appendMesh(data, f, jobs[i]);
+      if (f < 0) return this.bufferFallback();
     }
     if (!this.uploadVertices(data, floats)) return this.bufferFallback();
 
@@ -524,7 +356,9 @@ class MeshGlBlitter {
         const piece = pieces[k];
         const job = jobs[piece.job];
         if (job.page !== boundPage) {
-          gl.bindTexture(gl.TEXTURE_2D, this.textureFor(job.page, job.pma));
+          const texture = this.textureFor(job.page, job.pma);
+          if (!texture) return this.bufferFallback();
+          gl.bindTexture(gl.TEXTURE_2D, texture);
           boundPage = job.page;
         }
         this.placePiece(piece, job.width, job.height, bufH, this.uScale, this.uOrigin);
@@ -599,7 +433,9 @@ class MeshGlBlitter {
   }
 
   private bufferFallback(): FlushFallback {
-    return this.gl.isContextLost() ? 'context-lost' : 'over-grant';
+    if (!this.lost && !this.gl.isContextLost()) return 'over-grant';
+    this.markLost();
+    return 'context-lost';
   }
 
   /**
@@ -617,18 +453,7 @@ class MeshGlBlitter {
    * them identically, and the mesh tier identically either way.
    */
   private placePiece(piece: Piece, width: number, height: number, bufH: number, scale: WebGLUniformLocation, origin: WebGLUniformLocation): void {
-    const gl = this.gl;
-    const wx = piece.tx - (piece.tx % this.maxSize);
-    const wy = piece.ty - (piece.ty % this.maxSize);
-    const ww = Math.min(this.maxSize, width - wx);
-    const wh = Math.min(this.maxSize, height - wy);
-    // The job's top-left corner in buffer px: off the buffer for a tile past its first.
-    const left = piece.bx - piece.tx;
-    const top = piece.by - piece.ty;
-    gl.viewport(left + wx, bufH - (top + wy) - wh, ww, wh);
-    gl.uniform2f(scale, 2 / ww, 2 / wh);
-    gl.uniform2f(origin, wx, wy);
-    gl.scissor(piece.bx, bufH - piece.by - piece.th, piece.tw, piece.th);
+    placePiece(this.gl, this.maxSize, piece, width, height, bufH, scale, origin);
   }
 
   /**
@@ -641,33 +466,7 @@ class MeshGlBlitter {
    * tiling is off (a test-only plant) or the buffer is too small to tile.
    */
   private plan(rects: ArrayLike<{ width: number; height: number }>, bufW: number, bufH: number): Piece[] | null {
-    const tileW = Math.floor((bufW - GUTTER * 2) / ALIGN) * ALIGN;
-    const tileH = Math.floor((bufH - GUTTER * 2) / ALIGN) * ALIGN;
-    const max = this.maxSize;
-    const pieces: Piece[] = [];
-    for (let i = 0; i < rects.length; i++) {
-      const { width, height } = rects[i];
-      if (width + GUTTER * 2 <= bufW && height + GUTTER * 2 <= bufH && width <= max && height <= max) {
-        pieces.push({ job: i, tx: 0, ty: 0, tw: width, th: height, bx: 0, by: 0, pass: 0 });
-        continue;
-      }
-      if (!this.tiling || tileW <= 0 || tileH <= 0) return null;
-      this.stats.tiledJobs++;
-      for (let wy = 0; wy < height; wy += max) {
-        const wh = Math.min(max, height - wy);
-        for (let wx = 0; wx < width; wx += max) {
-          const ww = Math.min(max, width - wx);
-          for (let ty = wy; ty < wy + wh; ty += tileH) {
-            for (let tx = wx; tx < wx + ww; tx += tileW) {
-              pieces.push({ job: i, tx, ty, tw: Math.min(tileW, wx + ww - tx), th: Math.min(tileH, wy + wh - ty), bx: 0, by: 0, pass: 0 });
-            }
-          }
-        }
-      }
-    }
-    shelfPack(pieces, bufW, bufH);
-    // Stable: a pass keeps the packing's tallest-first order.
-    return pieces.sort((a, b) => a.pass - b.pass);
+    return plan(rects, bufW, bufH, this.maxSize, this.tiling, this.stats);
   }
 
   /** The buffer sides this module will use: `maxSize`, or a test cap below it. */
@@ -780,7 +579,11 @@ class MeshGlBlitter {
   flushFrame(job: FrameJob): FlushFallback | null {
     const gl = this.gl;
     this.stats = { jobs: 1, passes: 0, pieces: 0, tiledJobs: 0 };
-    if (this.lost || gl.isContextLost()) return 'context-lost';
+    if (this.lost || gl.isContextLost()) {
+      this.markLost();
+      return 'context-lost';
+    }
+    if (!validExtent(job.width, job.height)) return this.bufferFallback();
     let pieces: Piece[];
     if (this.reserve(job.width + GUTTER * 2, job.height + GUTTER * 2)) {
       pieces = [{ job: 0, tx: 0, ty: 0, tw: job.width, th: job.height, bx: GUTTER, by: GUTTER, pass: 0 }];
@@ -793,9 +596,8 @@ class MeshGlBlitter {
     const bufH = this.canvas.height;
     this.bindFrame(job.stride);
 
-    let vertices = 0;
-    for (const run of job.runs) vertices = Math.max(vertices, run.first + run.count);
-    if (!this.uploadVertices(job.data, vertices * job.stride)) return this.bufferFallback();
+    const floats = frameFloats(job.data, job.stride, job.runs);
+    if (floats < 0 || !this.uploadVertices(job.data, floats)) return this.bufferFallback();
 
     const ctx = job.canvas.getContext('2d');
     if (ctx) {
@@ -816,7 +618,9 @@ class MeshGlBlitter {
         gl.clear(gl.COLOR_BUFFER_BIT);
         for (const run of job.runs) {
           if (run.page !== boundPage) {
-            gl.bindTexture(gl.TEXTURE_2D, this.textureFor(run.page, run.pma));
+            const texture = this.textureFor(run.page, run.pma);
+            if (!texture) return this.bufferFallback();
+            gl.bindTexture(gl.TEXTURE_2D, texture);
             boundPage = run.page;
           }
           if (run.blend !== boundBlend) {
@@ -900,16 +704,7 @@ class MeshGlBlitter {
   }
 
   private link(vertex: string, fragment: string): WebGLProgram {
-    const gl = this.gl;
-    const program = gl.createProgram();
-    if (!program) throw new Error('createProgram failed');
-    gl.attachShader(program, this.compile(gl.VERTEX_SHADER, vertex));
-    gl.attachShader(program, this.compile(gl.FRAGMENT_SHADER, fragment));
-    gl.linkProgram(program);
-    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-      throw new Error(`program link failed: ${gl.getProgramInfoLog(program)}`);
-    }
-    return program;
+    return link(this.gl, (type, source) => this.compile(type, source), vertex, fragment);
   }
 
   /**
@@ -959,15 +754,7 @@ class MeshGlBlitter {
   }
 
   private compile(type: number, source: string): WebGLShader {
-    const gl = this.gl;
-    const shader = gl.createShader(type);
-    if (!shader) throw new Error('createShader failed');
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-      throw new Error(`shader compile failed: ${gl.getShaderInfoLog(shader)}`);
-    }
-    return shader;
+    return compile(this.gl, type, source);
   }
 
   /**
@@ -981,7 +768,7 @@ class MeshGlBlitter {
    * correct (at the price of re-uploading while it lasts) instead of silently
    * drawing one of the two atlases wrong.
    */
-  private textureFor(page: HTMLImageElement, pma: boolean): WebGLTexture {
+  private textureFor(page: HTMLImageElement, pma: boolean): WebGLTexture | null {
     let entry = this.textures.get(page);
     if (entry?.texture) {
       if (entry.pma === pma) return entry.texture;
@@ -989,23 +776,8 @@ class MeshGlBlitter {
       entry.texture = null;
       this.liveTextureCount--;
     }
-    const gl = this.gl;
-    const texture = gl.createTexture();
-    if (!texture) throw new Error('createTexture failed');
-    gl.bindTexture(gl.TEXTURE_2D, texture);
-    // Premultiply at upload so blending and the premultiplied canvas agree —
-    // unless the page is already premultiplied (`pma: true`), where doing it
-    // again is the second multiply that darkens every semi-transparent texel
-    // (#37). The blend below is premultiplied source-over either way, so a pma
-    // page is simply uploaded as it is: no conversion, nothing lost.
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, pma ? 0 : 1);
-    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, page);
-    // Linear, no mips, clamped — NPOT-safe in WebGL1.
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const texture = uploadPage(this.gl, page, pma);
+    if (!texture) return null;
     if (!entry) {
       // Nobody retained this page — not a path this package takes, since the
       // renderer retains as it queues each job. Cache it anyway so the batch

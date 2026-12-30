@@ -6,15 +6,16 @@ import { DomRenderer, type MeshBackend } from './DomRenderer.js';
 import type { ModelAssets, ReadDocument, RigSet } from './loadModel.js';
 import { type FrameSource, frameOf, frameSource, type PosedFrame } from './posedFrame.js';
 import { boneWorld, frameBounds } from './player/geometry.js';
-import { captureStepperState, resolveMotion, restoreStepperState, transferPhysics } from './player/physics.js';
+import { resolveMotion, transferPhysics } from './player/physics.js';
+import { createRenderer } from './player/renderer.js';
 import { runtimeAnimationRefusal, runtimeAnimationTime, selectRuntimeModel } from './player/runtime.js';
-import { extendGrid, rememberExact, replayClock, replaySteps, SEEK_COARSE_STRIDE, type SeekCache, type SeekExactEntry, type SeekGridEntry } from './player/seek.js';
+import { createSeekCache, replayClock, replaySteps, type SeekCache, seekPose } from './player/seek.js';
 import {
-  applyEasedLocals, applySetToPose, assertDisjoint, bonesForEase, composeSets, drawnChanged, drawnLocals,
+  applyEasedLocals, applySetToPose, assertDisjoint, composeSets, createEase, drawnChanged, drawnLocals,
   easeRotation, poseWithDrawnLocals, type SetEase, setEaseOption, setPhysicsOption, touchedBySet,
 } from './player/sets.js';
-import { animationKeysNull, collectSlotIdentities, predicateOf } from './player/slots.js';
-import { dispatchCompletion, dispatchRuntimeEvents, dispatchSingleEvents, dispatchTrackCompletions, dispatchTrackEvents } from './player/tracks.js';
+import { collectSlotIdentities, predicateOf, selectSlots, timelineClearsSlot } from './player/slots.js';
+import { currentEntry, dispatchCompletion, dispatchRuntimeEvents, dispatchSingleEvents, dispatchTrackCompletions, dispatchTrackEvents } from './player/tracks.js';
 
 /**
  * Plays a rig built by `rigc build` on a DOM root.
@@ -519,22 +520,7 @@ export class RigPlayer {
   }
 
   private create(mode: RenderMode): DomRenderer | CanvasRenderer {
-    if (mode === 'canvas') {
-      const renderer = new CanvasRenderer(this.root, this.assets.pageImages);
-      // The rig's own framing, so the canvas starts at the size the setup pose
-      // needs rather than growing into it frame by frame.
-      if (this.assets.stage) renderer.reserve(this.assets.stage);
-      return renderer;
-    }
-    if (mode !== 'dom') throw new Error(`mode must be 'dom' or 'canvas', got ${String(mode)}`);
-    if (this.assets.regions === 'none') {
-      throw new Error(
-        "these assets were loaded with regions: 'none' (no region bitmaps, for the canvas mode only); the DOM mode needs a load with regions 'atlas', 'blob' or 'data'",
-      );
-    }
-    const renderer = new DomRenderer(this.root, this.assets.regionImages, this.assets.pageImages, this.assets.atlasRegions);
-    if (this.meshBackend) renderer.meshBackend = this.meshBackend;
-    return renderer;
+    return createRenderer(mode, this.root, this.assets, this.meshBackend);
   }
 
   /** What track 0 plays, or null before `play` and after a `clear` of track 0 has mixed out. */
@@ -654,20 +640,7 @@ export class RigPlayer {
 
   /** `track`'s current entry, or null where it plays nothing (and before `play`). */
   entry(track = 0): TrackEntry | null {
-    if (this.runtimeFrames !== null) {
-      if (track !== 0 || this.animation === null) return null;
-      const pose = this.runtimeFrames.pose;
-      return { animation: this.animation, loop: this.loop, trackTime: pose.trackTime, animationTime: pose.time, duration: this.runtimeFrames.model.animation(this.animation).duration, alpha: 1, additive: false };
-    }
-    if (this.tracks !== null) {
-      const view = this.tracks.current(track);
-      return view === null
-        ? null
-        : { animation: view.animation, loop: view.loop, trackTime: view.trackTime, animationTime: view.animationTime, duration: view.duration, alpha: view.alpha, additive: view.additive };
-    }
-    const single = this.track;
-    if (track !== 0 || single === null) return null;
-    return { animation: this.animation, loop: this.loop, trackTime: single.trackTime, animationTime: single.animationTime, duration: single.duration, alpha: 1, additive: false };
+    return currentEntry(track, this.animation, this.loop, this.runtimeFrames, this.tracks, this.track);
   }
 
   /** Whether the player is composed: on the live tracks rather than the single track. */
@@ -881,6 +854,7 @@ export class RigPlayer {
     if (!this.view.constraints.some((constraint) => constraint.kind === 'physics')) return;
     const live = this.tracks ?? this.track;
     if (live === null) return;
+    const previous = this.rawPose;
     this.heldClockStep = step;
     let raw: RawPose;
     try {
@@ -888,7 +862,7 @@ export class RigPlayer {
     } finally {
       this.heldClockStep = null;
     }
-    this.setRawPose(raw);
+    if (this.rawPose === previous) this.setRawPose(raw);
   }
 
   /**
@@ -924,61 +898,36 @@ export class RigPlayer {
     // A replay has no history to ease through: an eased switch in flight lands at once.
     this.easing = null;
     const cache = this.ensureSeekCache();
-    const stepper = this.tracks ?? (this.track as LiveTrack);
-    const exactHit = cache.exact.get(time);
-    if (exactHit !== undefined) {
-      restoreStepperState(stepper, exactHit.state);
-      this.rawPose = exactHit.rawPose;
-      this.pose = exactHit.pose;
-      this.heldParameters = exactHit.parameters;
-      this.poseGeneration++;
-      this.cachedIdentity = null;
-      return;
-    }
-    const steps = Math.floor(time / this.seekStep);
-    extendGrid(cache, steps, this.seekStep, live => this.readParameters(live));
-    let parameters: ReadonlyMap<string, PhysicsParameterRead>;
-    const gridHit = cache.grid.get(steps);
-    if (gridHit !== undefined) {
-      restoreStepperState(stepper, gridHit.state);
-      this.rawPose = gridHit.rawPose;
-      parameters = gridHit.parameters;
-    } else {
-      const baseStep = steps - (steps % SEEK_COARSE_STRIDE);
-      const baseSnap = cache.grid.get(baseStep) as SeekGridEntry;
-      restoreStepperState(stepper, baseSnap.state);
-      this.rawPose = baseSnap.rawPose;
-      for (let i = baseStep; i < steps; i++) this.rawPose = stepper.step(this.seekStep);
-      parameters = this.readParameters(stepper);
-    }
-    const rest = time - stepper.trackTime;
-    if (rest > 0) {
-      this.rawPose = stepper.step(rest);
-      parameters = this.readParameters(stepper);
-    }
-    if (this.rawPose !== null) this.setRawPose(this.rawPose);
-    this.heldParameters = parameters;
-    if (this.rawPose !== null && this.pose !== null) {
-      rememberExact(cache, time, {
-        state: captureStepperState(stepper),
-        rawPose: this.rawPose,
-        pose: this.pose,
-        parameters,
-      });
-    }
+    if (cache === null) return;
+    const stepper = this.tracks ?? this.track!;
+    const previous = this.rawPose;
+    const entry = seekPose(cache, stepper, time, this.seekStep,
+      live => this.readParameters(live), () => this.rawPose === previous,
+      raw => this.activeSet === null ? raw : applySetToPose(this.view, raw, this.activeSet));
+    if (entry === null) return;
+    this.rawPose = entry.rawPose;
+    this.pose = entry.pose;
+    this.heldParameters = entry.parameters;
+    this.poseGeneration++;
+    this.cachedIdentity = null;
   }
 
   private seekWithEnvironment(time: number, environmentAt: RigEnvironmentSchedule): void {
     // Replay with the active set's final locals. Once published, the same track
     // must also support new eases during live playback.
+    const previous = this.rawPose;
     let replaying = true;
     const { stepper, firstPose } = this.openReplay((locals, ctx) => this.adjustLocals(locals, ctx, replaying ? null : this.easing));
     const standing = stepper.environment;
     let rawPose = firstPose;
     this.replaySteps(stepper, time, (dt) => {
-      stepper.setEnvironment(environmentAt(stepper.trackTime));
+      if (this.rawPose !== previous) return;
+      const environment = environmentAt(stepper.trackTime);
+      if (this.rawPose !== previous) return;
+      stepper.setEnvironment(environment);
       rawPose = stepper.step(dt);
     });
+    if (this.rawPose !== previous) return;
     // A refused stepper cannot accept setEnvironment. Restore only after a
     // successful replay, then publish the pose and the integrated state.
     stepper.setEnvironment(standing);
@@ -993,7 +942,7 @@ export class RigPlayer {
     this.seekCache = null;
   }
 
-  private ensureSeekCache(): SeekCache {
+  private ensureSeekCache(): SeekCache | null {
     const mode = this.tracks !== null ? 'tracks' : 'track';
     if (this.seekCache !== null && this.seekCache.mode === mode) {
       return this.seekCache;
@@ -1001,16 +950,10 @@ export class RigPlayer {
     if (this.tracks === null && this.track === null) {
       this.reopen();
     }
+    const previous = this.rawPose;
     const { stepper: frontier, firstPose } = this.openReplay();
-    const grid = new Map<number, SeekGridEntry>();
-    grid.set(0, { state: captureStepperState(frontier), rawPose: firstPose, parameters: this.readParameters(frontier) });
-    this.seekCache = {
-      mode,
-      frontier,
-      frontierSteps: 0,
-      grid,
-      exact: new Map<number, SeekExactEntry>(),
-    };
+    if (this.rawPose !== previous) return null;
+    this.seekCache = createSeekCache(mode, frontier, firstPose, live => this.readParameters(live));
     return this.seekCache;
   }
 
@@ -1129,13 +1072,22 @@ export class RigPlayer {
       this.heldStep(step);
       return;
     }
+    if (!Number.isFinite(step)) {
+      // Let the core name the offending step before we change an ease or its predicted swap.
+      (this.tracks ?? this.track)?.step(step);
+      return;
+    }
     this.lastStep = step;
     if (this.easing !== null) this.advanceEase(this.easing, step);
+    // An adjust callback can play again, even on the same LiveTracks object.
+    // A plain attachment override keeps the raw pose and still applies to this step.
+    const previous = this.rawPose;
     const tracks = this.tracks;
     if (tracks !== null) {
       const before: Array<TrackEntryView | null> = [];
       for (let t = 0; t < this.trackCount; t++) before.push(tracks.current(t));
       const raw = tracks.step(step);
+      if (this.rawPose !== previous) return;
       this.setRawPose(raw);
       this.dispatch(raw, before, tracks);
       return;
@@ -1144,6 +1096,7 @@ export class RigPlayer {
     if (track === null) return;
     const before = track.trackTime;
     const raw = track.step(step);
+    if (this.rawPose !== previous) return;
     this.setRawPose(raw);
     this.dispatchSingle(raw, before, track);
   }
@@ -1439,27 +1392,15 @@ export class RigPlayer {
    * an instant one.
    */
   private startEase(duration: number, shownBefore: RigSet | null, drawn: Readonly<Record<string, number>> | undefined, physics: 'carry' | 'reset' | undefined): boolean {
-    const stepper = this.tracks ?? this.track;
-    if (stepper === null || this.pose === null) return false;
-    const before = this.drawnPose;
+    if ((this.tracks ?? this.track) === null || this.pose === null) return false;
     const after = drawn === undefined ? null : drawnLocals(this.view, drawn);
-    const bones = bonesForEase(before, after, this.easing, (ease, from, to, clip) => this.easedLocal(ease, from, to, clip));
-    if (bones.size === 0) return false;
-    const easing: SetEase = {
-      duration,
-      elapsed: 0,
-      bones,
-      clip: new Map(),
-      fromSet: shownBefore,
-      swapped: false,
-      physics,
-    };
-    // The call's own pose is u = 0; it is the swap frame only when the next step, predicted by the last one, passes farther from ½.
+    const easing = createEase(duration, shownBefore, physics, this.drawnPose, after, this.easing,
+      (ease, from, to, clip) => this.easedLocal(ease, from, to, clip));
+    if (easing === null) return false;
     if (this.easePlant === 'swap-at-0' || this.swapsNow(0, this.lastStep / duration)) easing.swapped = true;
     this.easing = easing;
     this.drawnPose = after;
-    // `reset` restarts the chains under the eased bones once, at the start; `carry` runs on every eased frame (`advanceEase`).
-    if (physics === 'reset') this.handOverPhysics(new Set(bones.keys()), 'reset');
+    if (physics === 'reset') this.handOverPhysics(new Set(easing.bones.keys()), 'reset');
     this.reposeDrawn();
     return true;
   }
@@ -1542,29 +1483,9 @@ export class RigPlayer {
   }
 
   set slots(filter: SlotFilter | null) {
-    if (filter === null) {
-      this.slotFilter = null;
-      this.draws = () => true;
-      this.poseGeneration++;
-      this.cachedIdentity = null;
-      return;
-    }
-    if (typeof filter === 'function') {
-      this.slotFilter = filter;
-      this.draws = filter;
-      this.poseGeneration++;
-      this.cachedIdentity = null;
-      return;
-    }
-    if (!Array.isArray(filter)) throw new Error(`slots must be an array of slot names, a function, or null, got ${typeof filter}`);
-    const known = new Set(this.read.doc.slots.map((slot) => slot.name));
-    const unknown = filter.filter((name) => !known.has(name));
-    if (unknown.length > 0) {
-      throw new Error(`no slot named ${unknown.map((n) => JSON.stringify(n)).join(', ')} in this document (slots: ${[...known].join(', ')})`);
-    }
-    const allowed = new Set(filter);
-    this.slotFilter = [...filter];
-    this.draws = (slot) => allowed.has(slot);
+    const selection = selectSlots(this.read.doc, filter);
+    this.slotFilter = selection.filter;
+    this.draws = selection.draws;
     this.poseGeneration++;
     this.cachedIdentity = null;
   }
@@ -1796,21 +1717,8 @@ export class RigPlayer {
 
   /** Whether an active animation's attachment timeline explicitly keyed `null` on `slotName` at `animationTime`. */
   private isSlotKeyedNullByTimeline(slotName: string, animationTime: number): boolean {
-    if (this.tracks !== null) {
-      let result = false;
-      for (let t = 0; t < this.trackCount; t++) {
-        const cur = this.tracks.current(t);
-        if (cur !== null && cur.animation !== null) {
-          const k = animationKeysNull(this.view, slotName, cur.animation, cur.animationTime);
-          if (k !== undefined) result = k;
-        }
-      }
-      return result;
-    }
-    if ((this.track !== null || this.runtimeFrames !== null) && this.animation !== null) {
-      return animationKeysNull(this.view, slotName, this.animation, animationTime) === true;
-    }
-    return false;
+    const single = this.track !== null || this.runtimeFrames !== null ? this.animation : null;
+    return timelineClearsSlot(this.view, this.tracks, this.trackCount, single, slotName, animationTime);
   }
 
   /** Removes the renderer's elements and hands its GPU pages back. The assets stay the caller's. */
@@ -1823,6 +1731,8 @@ export class RigPlayer {
     this.clearSeekCache();
     this.cachedIdentity = null;
     this.easing = null;
+    // seek() can reopen a named animation even when its live track is gone.
+    this.animation = null;
     this.tracks = null;
     this.track = null;
     this.pose = null;

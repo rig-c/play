@@ -1,6 +1,7 @@
 import { type CompiledDocument, type CoreSlotRow, type LocalAdjust, poseRawSetup, type RawClip, type RawDrawn, type RawPose } from '@rig-c/core/core';
 import type { RigSet } from '../loadModel.js';
-import type { SetActivationOptions } from '../player.js';
+
+type SetActivationOptions = { physics?: 'carry' | 'reset'; ease?: number };
 
 /** `options.ease` of a set call, checked before anything changes: 0 when absent. */
 export function setEaseOption(call: string, options: SetActivationOptions | undefined): number {
@@ -82,6 +83,16 @@ export function bonesForEase(
     bones.set(bone, { from, to });
   }
   return bones;
+}
+
+export function createEase(
+  duration: number, fromSet: RigSet | null, physics: SetEase['physics'],
+  before: ReadonlyMap<string, number> | null, after: ReadonlyMap<string, number> | null,
+  previous: SetEase | null, easeLocal: EaseLocal,
+): SetEase | null {
+  const bones = bonesForEase(before, after, previous, easeLocal);
+  if (bones.size === 0) return null;
+  return { duration, elapsed: 0, bones, clip: new Map(), fromSet, swapped: false, physics };
 }
 
 /** `options.physics` of a set call, checked before anything changes. */
