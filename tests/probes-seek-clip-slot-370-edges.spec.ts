@@ -6,7 +6,7 @@ import { build } from 'vite';
 // writing to dist, which the demo server is already serving.
 declare global {
   interface Window {
-    probeEdges: typeof import('../src/DomRenderer') & typeof import('../src/posedFrame') &
+    probeSeekClipSlotEdges: typeof import('../src/DomRenderer') & typeof import('../src/posedFrame') &
       typeof import('../src/player') & typeof import('./rigFrames');
   }
 }
@@ -26,7 +26,7 @@ test.beforeAll(async () => {
         'export * from "./rigFrames.ts";',
       ].join('\n') : undefined,
     }],
-    build: { write: false, lib: { entry, formats: ['iife'], name: 'probeEdges' } },
+    build: { write: false, lib: { entry, formats: ['iife'], name: 'probeSeekClipSlotEdges' } },
   });
   const result = Array.isArray(output) ? output[0] : output;
   if (!('output' in result)) throw new Error('Missing browser bundle');
@@ -44,7 +44,7 @@ test.beforeEach(async ({ page }) => {
 for (const tracks of [false, true]) {
   test(`cloth retains snapshots and resets physics on repeated zero seeks (tracks=${tracks})`, async ({ page }) => {
     const result = await page.evaluate(async tracks => {
-      const { RigPlayer, loadRig } = window.probeEdges;
+      const { RigPlayer, loadRig } = window.probeSeekClipSlotEdges;
       const assets = await loadRig('cloth', { regions: 'none' });
       const root = document.createElement('div');
       const player = new RigPlayer(root, assets, { mode: 'canvas', tracks });
@@ -81,7 +81,7 @@ for (const tracks of [false, true]) {
 
 test('a refused seek during a mix leaves the current pose and generation intact', async ({ page }) => {
   const result = await page.evaluate(async () => {
-    const { RigPlayer, loadRig } = window.probeEdges;
+    const { RigPlayer, loadRig } = window.probeSeekClipSlotEdges;
     const assets = await loadRig('figure', { regions: 'none' });
     const player = new RigPlayer(document.createElement('div'), assets, { mode: 'canvas', tracks: true });
     try {
@@ -110,7 +110,7 @@ for (const [shape, polygon] of [
 ] as const) {
   test(`${shape} releases the previous root clip and permits a valid redraw`, async ({ page }) => {
     const result = await page.evaluate(async polygon => {
-      const { loadRig, frameAt, rigidOnly, DomRenderer } = window.probeEdges;
+      const { loadRig, frameAt, rigidOnly, DomRenderer } = window.probeSeekClipSlotEdges;
       const assets = await loadRig('figure');
       const root = document.createElement('div');
       const renderer = new DomRenderer(root, assets.regionImages, assets.pageImages);
@@ -139,7 +139,7 @@ for (const [shape, polygon] of [
 for (const end of [null, 'clip_inner'] as const) {
   test(`nested clip at outer end ${end ?? 'null'} uses the correct polygon`, async ({ page }) => {
     const result = await page.evaluate(async end => {
-      const { loadRig, poseAt, clipCover } = window.probeEdges;
+      const { loadRig, poseAt, clipCover } = window.probeSeekClipSlotEdges;
       const assets = await loadRig('figure', { regions: 'none' });
       try {
         const { pose } = poseAt(assets, 'nested', 0.5);
@@ -163,7 +163,7 @@ for (const end of [null, 'clip_inner'] as const) {
 
 test('set swaps reuse rigid nodes, replace a changed tier and restore hidden slots', async ({ page }) => {
   const result = await page.evaluate(async () => {
-    const { loadRig, RigPlayer } = window.probeEdges;
+    const { loadRig, RigPlayer } = window.probeSeekClipSlotEdges;
     const assets = await loadRig('sets-packed');
     const root = document.createElement('div');
     const player = new RigPlayer(root, assets, { meshBackend: 'canvas2d' });
@@ -203,7 +203,7 @@ test('set swaps reuse rigid nodes, replace a changed tier and restore hidden slo
 
 test('draw order moves existing nodes and double disposal leaves a fresh renderer independent', async ({ page }) => {
   const result = await page.evaluate(async () => {
-    const { loadRig, RigPlayer } = window.probeEdges;
+    const { loadRig, RigPlayer } = window.probeSeekClipSlotEdges;
     const assets = await loadRig('draw');
     const root = document.createElement('div');
     const first = new RigPlayer(root, assets, { skin: 'base' });
