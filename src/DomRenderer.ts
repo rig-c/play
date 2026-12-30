@@ -3,7 +3,11 @@ import type { LiveFrame } from './liveFrame.js';
 import { syncedPixelRatio } from './pixelRatio.js';
 import { type AtlasRegion, drawAtlasRegion, type PageSource, type RegionImage, straightAlphaSource } from './DomTexture.js';
 import { getMeshGlBlitter, meshGlUnavailableReason, triangleReadSource, type MeshBlitJob, type WebGLFallbackReason } from './MeshGlBlitter.js';
-import type { BlendMode, PosedClip, PosedFrame, PosedMesh, PosedRegion, PosedSlot } from './posedFrame.js';
+import type { PosedClip, PosedFrame, PosedMesh, PosedRegion, PosedSlot } from './posedFrame.js';
+import { defaultMeshSourceRect as canvasSourceRect, drawTexturedTriangle as rasterizeTriangle, offsetTriangle as expandTriangle } from './dom-renderer/canvas-raster.js';
+import { copyClipToCss, localClipPath, rootClipPath } from './dom-renderer/clip-path.js';
+import { meshRasterIsDirty, recordMeshVertices, resizeMeshBacking } from './dom-renderer/mesh-cache.js';
+import { appendTintDefs, appendTintMatrix, applySlotStyle, slotView, type SlotKind, type SlotView } from './dom-renderer/slot-view.js';
 
 /** Rasterizer used for the mesh (deform) tier. */
 export type MeshBackend = 'canvas2d' | 'webgl';
@@ -27,18 +31,10 @@ export type MeshSourceRect = 'triangle' | 'page';
  * @internal Exported for the tests; not part of the package API.
  */
 export function defaultMeshSourceRect(userAgent: string = typeof navigator === 'object' ? navigator.userAgent : ''): MeshSourceRect {
-  const linuxWebKit = /AppleWebKit/.test(userAgent) && /Linux|X11/.test(userAgent) &&
-    !/Android|Chrome|Chromium|CriOS|Edg/.test(userAgent);
-  return linuxWebKit ? 'triangle' : 'page';
+  return canvasSourceRect(userAgent);
 }
 
 const regionVertices = new Float32Array(8);
-const SVG_NS = 'http://www.w3.org/2000/svg';
-/** Unique tint-filter ids across renderer instances (ids are document-global). */
-let tintFilterSeq = 0;
-/** How far a corner of an expanded triangle may move, in multiples of the expansion. */
-const MITRE_LIMIT = 4;
-const offsetCorners = new Float64Array(6);
 
 /**
  * Moves each edge of a triangle `amount` pixels outward along its own normal
@@ -57,162 +53,8 @@ const offsetCorners = new Float64Array(6);
 export function offsetTriangle(
   x0: number, y0: number, x1: number, y1: number, x2: number, y2: number, amount: number,
 ): Float64Array {
-  const out = offsetCorners;
-  out[0] = x0; out[1] = y0; out[2] = x1; out[3] = y1; out[4] = x2; out[5] = y2;
-  const area = (x1 - x0) * (y2 - y0) - (x2 - x0) * (y1 - y0);
-  if (amount === 0 || area === 0) return out;
-  // Outward unit normals of the edges 0→1, 1→2, 2→0, whichever way the triangle winds.
-  const sign = area > 0 ? 1 : -1;
-  let len = Math.hypot(x1 - x0, y1 - y0);
-  const n0x = ((y1 - y0) / len) * sign, n0y = (-(x1 - x0) / len) * sign;
-  len = Math.hypot(x2 - x1, y2 - y1);
-  const n1x = ((y2 - y1) / len) * sign, n1y = (-(x2 - x1) / len) * sign;
-  len = Math.hypot(x0 - x2, y0 - y2);
-  const n2x = ((y0 - y2) / len) * sign, n2y = (-(x0 - x2) / len) * sign;
-  offsetCorner(out, 0, n2x, n2y, n0x, n0y, amount);
-  offsetCorner(out, 2, n0x, n0y, n1x, n1y, amount);
-  offsetCorner(out, 4, n1x, n1y, n2x, n2y, amount);
-  return out;
+  return expandTriangle(x0, y0, x1, y1, x2, y2, amount);
 }
-
-/** Moves the corner at `out[i], out[i + 1]` to where its two edges, each moved `amount` along its normal, meet. */
-function offsetCorner(out: Float64Array, i: number, ax: number, ay: number, bx: number, by: number, amount: number): void {
-  const k = amount / (1 + ax * bx + ay * by);
-  let dx = (ax + bx) * k, dy = (ay + by) * k;
-  const reach = Math.hypot(dx, dy);
-  const limit = MITRE_LIMIT * amount;
-  if (reach > limit) {
-    dx *= limit / reach;
-    dy *= limit / reach;
-  }
-  out[i] += dx;
-  out[i + 1] += dy;
-}
-
-/**
- * Formats one clip-path coordinate, rounded to 1/1000 of the element's local
- * unit so that a pose which recomputes to a bit-different float does not
- * defeat the write cache.
- *
- * Why 1/1000: the local unit is an atlas unit for a rigid `<img>` (the matrix
- * denominator) and a CSS pixel for a mesh canvas, so the worst error this can
- * add on screen is half a quantum times the element's local-to-screen scale.
- * At a 50× upscale — far past anything a skeleton is posed at — that is
- * 0.025 px, an order of magnitude under one device pixel at dpr 3, while
- * still sitting three orders of magnitude above the f32 recomputation jitter
- * of coordinates that run 10²–10³ units. Shortest-round-trip number
- * formatting then keeps every coordinate at three decimals or fewer.
- */
-function clipCoord(v: number): string {
-  return `${clipNum(v)}px`;
-}
-
-/**
- * The same quantized number without a unit, for `path()` data — SVG path
- * coordinates are user units and a `px` suffix there is a parse error.
- */
-function clipNum(v: number): number {
-  return Math.round(v * 1000) / 1000;
-}
-
-/**
- * Bound past which a local coordinate is treated as degenerate rather than
- * written. Two reasons, and the second is the hard one: a near-singular
- * element matrix sends the inverse — and with it these coordinates — toward
- * infinity, and JavaScript switches to exponential notation at 1e21, which is
- * not valid CSS. The browser would then drop the whole declaration and the
- * element would render UNCLIPPED, which is the one failure mode a clip must
- * never have. A billion local units is already far outside anything a
- * skeleton poses, so nothing expressible is lost by stopping here.
- */
-const CLIP_COORD_LIMIT = 1e9;
-
-/** Half the Float32 spacing at a world coordinate, including zero/subnormals. */
-function float32HalfUlp(value: number): number {
-  // Invalid coordinates must never acquire an infinite comparison allowance.
-  if (!Number.isFinite(value)) return 0;
-  return 2 ** (Math.max(-149, Math.floor(Math.log2(Math.abs(value))) - 23) - 1);
-}
-
-/** A translated coordinate may differ only by its Float32 rounding (#130). */
-function sameMeshCoordinate(relative: number, cached: number, world: number, offset: number): boolean {
-  if (relative === cached) return true;
-  // No translation on this axis: a deformation stays an exact comparison,
-  // even when the other axis moves. Both origins are integer bbox corners.
-  if (offset === 0) return false;
-  // The current coordinate defines the available precision: a large old
-  // coordinate must not lend its coarse quantum to new, precise geometry.
-  const tolerance = float32HalfUlp(world);
-  const residual = Math.abs(relative - cached);
-  // A nearest-integer identity is unique only strictly inside half a pixel;
-  // a large Float32 quantum cannot turn integer deformation into translation.
-  return residual < 0.5 && residual <= tolerance;
-}
-
-type SlotKind = 'image' | 'canvas' | 'region-canvas';
-
-interface SlotView {
-  kind: SlotKind;
-  el: HTMLImageElement | HTMLCanvasElement;
-  /** Region name currently shown (image kind), to skip src rewrites. */
-  regionName: string;
-  /** Native (1) or the minification band last drawn for an atlas region. */
-  regionRatio: number;
-  visible: boolean;
-  zIndex: number;
-  opacity: number;
-  blendMode: BlendMode;
-  /** Last transform string written, to skip no-op style writes. */
-  transform: string;
-  /** Last clip-path string written ('' = none), to skip no-op style writes. */
-  clipPath: string;
-  /** Current RGB tint; (1,1,1) means untinted (no filter applied). */
-  tintR: number;
-  tintG: number;
-  tintB: number;
-  /** Lazily created SVG reference filter for non-white tints. */
-  tintId: string;
-  tintMatrix: SVGFEColorMatrixElement | null;
-  /** Canvas kind: allocated backing-store size (grow-only, quantized). */
-  canvasW: number;
-  canvasH: number;
-  /** Canvas kind: pixelRatio the backing/CSS sizing was computed with. */
-  meshRatio: number;
-  /**
-   * Canvas kind: shape signature of the last raster, for dirty-skipping. The
-   * UV and triangle arrays are compared by identity: the frame hands the same
-   * objects for the same region and attachment (see PosedMesh), so a new array
-   * is a new texture mapping and an old one is not.
-   */
-  meshUvs: ArrayLike<number> | null;
-  meshTriangles: ArrayLike<number> | null;
-  meshPage: HTMLImageElement | null;
-  meshSequenceIndex: number;
-  meshExpand: number;
-  meshSourceRect: MeshSourceRect | '';
-  meshVertexCount: number;
-  /** Backend that produced the last raster — a backend switch re-dirties. */
-  meshBackendDrawn: MeshBackend | '';
-  /**
-   * Canvas-space (bbox-relative) vertices of the last raster. Float64: the
-   * compared values are f64 (f32 world vertex minus integer bbox origin);
-   * storing them as f32 would round some of them and leave those meshes
-   * permanently "dirty".
-   */
-  meshVertices: Float64Array;
-  /** Integer bbox origin of that same last raster, never the last reused frame. */
-  meshOriginX: number;
-  meshOriginY: number;
-  /** The render() call that last drew this view — a view not drawn by the current one is hidden. */
-  drawnIn: number;
-}
-
-const BLEND_CSS: Record<BlendMode, string> = {
-  Normal: '',
-  Additive: 'plus-lighter',
-  Multiply: 'multiply',
-  Screen: 'screen',
-};
 
 /**
  * Renders a posed frame (`PosedFrame`) as DOM, split by slot kind:
@@ -671,62 +513,13 @@ export class DomRenderer {
       view.meshSourceRect !== this.meshSourceRect ||
       view.meshVertexCount !== count ||
       view.meshBackendDrawn !== this.meshBackendActive;
-    // The backing store only grows, in 32-device-px steps. Setting
-    // canvas.width recreates the GPU surface, and a deforming mesh changes
-    // its bbox every frame — reallocating every mesh canvas per frame
-    // stalled real Safari to ~3 fps while the JS split showed ~4 ms (the
-    // cost lives in the compositor, invisible to in-callback timing). With
-    // grow-only quantized backing, steady-state animation reallocates
-    // nothing. A pixelRatio change is the one exception to grow-only: it
-    // reallocates every mesh canvas anyway, so the new size comes from the
-    // new need alone. Keeping the old size as a floor there would make a
-    // ratio *drop* pay the reallocation and keep every oversized pixel — the
-    // backing would never come back down to what that ratio needs. The CSS
-    // size mirrors the whole backing so the pixel mapping stays 1:1; the mesh
-    // draws into the top-left w×h logical region and the rest stays
-    // transparent.
-    const needW = Math.max(1, Math.round(w * ratio));
-    const needH = Math.max(1, Math.round(h * ratio));
-    const ratioChanged = view.meshRatio !== ratio;
-    if (needW > view.canvasW || needH > view.canvasH || ratioChanged) {
-      // 25% slack: at low fps the animation is sampled sparsely, so new bbox
-      // maxima keep being discovered for many seconds — allocate ahead of the
-      // curve instead of chasing it.
-      const step = 32;
-      const floorW = ratioChanged ? 0 : view.canvasW;
-      const floorH = ratioChanged ? 0 : view.canvasH;
-      view.canvasW = Math.ceil(Math.max(needW * 1.25, floorW) / step) * step;
-      view.canvasH = Math.ceil(Math.max(needH * 1.25, floorH) / step) * step;
-      view.meshRatio = ratio;
-      canvas.width = view.canvasW;
-      canvas.height = view.canvasH;
-      canvas.style.width = `${view.canvasW / ratio}px`;
-      canvas.style.height = `${view.canvasH / ratio}px`;
+    if (resizeMeshBacking(view, canvas, w, h, ratio)) {
       this.canvasReallocCount++;
       dirty = true;
     }
 
-    // Compare with the actual last raster, not the last frame: otherwise a
-    // sequence of tolerated changes could keep moving the comparison anchor.
-    // Whole-pixel translations can leave a vertex off the integer by Float32
-    // rounding at a world-coordinate exponent boundary (#130). Allow at most
-    // the current coordinate's half-ULP on a translated axis, strictly below
-    // half a pixel. Borrowing an old, larger quantum would erase newly precise
-    // deformation when moving toward zero. The one shared bbox offset keeps
-    // a different integer move of one vertex a deformation, not a translate.
-    if (view.meshVertices.length < count) {
-      view.meshVertices = new Float64Array(count);
-      dirty = true;
-    }
+    dirty = meshRasterIsDirty(view, vertices, count, minX, minY, dirty);
     const rel = view.meshVertices;
-    if (!dirty) {
-      const offsetX = minX - view.meshOriginX;
-      const offsetY = minY - view.meshOriginY;
-      for (let v = 0; v < count && !dirty; v += 2) {
-        dirty = !sameMeshCoordinate(vertices[v] - minX, rel[v], vertices[v], offsetX)
-          || !sameMeshCoordinate(vertices[v + 1] - minY, rel[v + 1], vertices[v + 1], offsetY);
-      }
-    }
 
     this.setTransform(view, `translate(${minX}px,${minY}px)`);
     // A mesh canvas is posed by a translate only, so its local frame is the
@@ -738,13 +531,7 @@ export class DomRenderer {
     if (!dirty) {
       this.meshReuseCount++;
     } else {
-      // Commit geometry and its world origin together only when rasterized.
-      for (let v = 0; v < count; v += 2) {
-        rel[v] = vertices[v] - minX;
-        rel[v + 1] = vertices[v + 1] - minY;
-      }
-      view.meshOriginX = minX;
-      view.meshOriginY = minY;
+      recordMeshVertices(view, rel, vertices, count, minX, minY);
       view.meshUvs = uvs;
       view.meshTriangles = triangles;
       view.meshPage = page;
@@ -907,7 +694,7 @@ export class DomRenderer {
     x1: number, y1: number, u1: number, v1: number,
     x2: number, y2: number, u2: number, v2: number,
   ): void {
-    drawTexturedTriangle(ctx, img, this.triangleExpand, this.meshSourceRect, x0, y0, u0, v0, x1, y1, u1, v1, x2, y2, u2, v2);
+    rasterizeTriangle(ctx, img, this.triangleExpand, this.meshSourceRect, x0, y0, u0, v0, x1, y1, u1, v1, x2, y2, u2, v2);
   }
 
   // --- clipping tier ---------------------------------------------------------
@@ -951,11 +738,7 @@ export class DomRenderer {
     const world = this.scratchVertices;
     for (let v = 0; v < count; v++) world[v] = polygon[v];
     if (this.clipPolygon.length < count) this.clipPolygon = new Float64Array(count);
-    const poly = this.clipPolygon;
-    for (let v = 0; v < count; v += 2) {
-      poly[v] = world[v];
-      poly[v + 1] = -world[v + 1]; // The frame is Y-up, CSS is Y-down.
-    }
+    copyClipToCss(world, this.clipPolygon, count);
     this.clipPolygonLength = count;
     this.clipActive = clip;
     this.clipInverse = clip.inverse;
@@ -987,41 +770,8 @@ export class DomRenderer {
       this.setClipPath(view, '');
       return;
     }
-    const det = a * d - b * c;
-    // Singular: the element is collapsed onto a line or a point and draws
-    // nothing, so there is no clip to express and no style write to pay for.
-    if (det === 0) return;
-    const inv = 1 / det;
-    const poly = this.clipPolygon;
-    const n = this.clipPolygonLength;
-    // An inverse clip shows what is OUTSIDE the polygon. That shape has a hole
-    // in it, so it needs TWO rings — an outer one and the polygon — and
-    // `polygon()` cannot carry two: it is one closed ring, and listing a box
-    // and a polygon inside it just makes one self-intersecting ring whose
-    // even-odd fill leaves a wedge of the seam between them (measured, on a
-    // corner of spineboy's boot). `path()` takes subpaths, so an inverse clip
-    // is written as two of them with the even-odd rule. The outer ring is the
-    // element's own box: the element paints nothing outside it anyway, so
-    // box-minus-polygon is exactly the visible part of the inverse region.
-    const inverse = this.clipInverse;
-    let s = inverse
-      ? `path(evenodd,'M0 0H${clipNum(boxW)}V${clipNum(boxH)}H0Z`
-      : 'polygon(';
-    for (let v = 0; v < n; v += 2) {
-      const dx = poly[v] - e;
-      const dy = poly[v + 1] - f;
-      const lx = (d * dx - c * dy) * inv;
-      const ly = (a * dy - b * dx) * inv;
-      // Near-singular matrices blow the inverse up; see CLIP_COORD_LIMIT for
-      // why an unwritable coordinate must not become a written-and-ignored one.
-      if (!(Math.abs(lx) <= CLIP_COORD_LIMIT) || !(Math.abs(ly) <= CLIP_COORD_LIMIT)) return;
-      if (inverse) {
-        s += `${v > 0 ? 'L' : 'M'}${clipNum(lx)} ${clipNum(ly)}`;
-      } else {
-        s += `${v > 0 ? ',' : ''}${clipCoord(lx)} ${clipCoord(ly)}`;
-      }
-    }
-    this.setClipPath(view, inverse ? `${s}Z')` : `${s})`);
+    const path = localClipPath(this.clipPolygon, this.clipPolygonLength, this.clipInverse, a, b, c, d, e, f, boxW, boxH);
+    if (path !== undefined) this.setClipPath(view, path);
   }
 
   private setClipPath(view: SlotView, clipPath: string): void {
@@ -1033,13 +783,7 @@ export class DomRenderer {
 
   /** The active polygon in the root's own frame — no element transform. */
   private rootClipPath(): string {
-    const poly = this.clipPolygon;
-    let s = 'polygon(';
-    for (let v = 0, n = this.clipPolygonLength; v < n; v += 2) {
-      if (v > 0) s += ',';
-      s += `${clipCoord(poly[v])} ${clipCoord(poly[v + 1])}`;
-    }
-    return `${s})`;
+    return rootClipPath(this.clipPolygon, this.clipPolygonLength);
   }
 
   private writeRootClip(clipPath: string): void {
@@ -1070,127 +814,17 @@ export class DomRenderer {
   }
 
   private applyCommon(view: SlotView, slot: PosedSlot): void {
-    const zIndex = slot.z;
-    const tint = slot.tint;
-    if (view.zIndex !== zIndex) {
-      view.zIndex = zIndex;
-      view.el.style.zIndex = String(zIndex);
-    }
-    const alpha = tint[3];
-    if (view.opacity !== alpha) {
-      view.opacity = alpha;
-      view.el.style.opacity = alpha === 1 ? '' : String(alpha);
-    }
-    // RGB tint (uniform per slot) rides an feColorMatrix reference filter:
-    // scaling the channels is an exact multiply, applies to <img> and
-    // <canvas> alike, and never touches the raster. Needs reference-filter
-    // support (Safari 15+).
-    const r = tint[0];
-    const g = tint[1];
-    const b = tint[2];
-    if (view.tintR !== r || view.tintG !== g || view.tintB !== b) {
-      view.tintR = r;
-      view.tintG = g;
-      view.tintB = b;
-      if (r === 1 && g === 1 && b === 1) {
-        view.el.style.filter = '';
-      } else {
-        this.tintMatrixFor(view).setAttribute(
-          'values',
-          `${r} 0 0 0 0 0 ${g} 0 0 0 0 0 ${b} 0 0 0 0 0 1 0`,
-        );
-        view.el.style.filter = `url(#${view.tintId})`;
-      }
-    }
-    const blendMode = slot.blend;
-    if (view.blendMode !== blendMode) {
-      view.blendMode = blendMode;
-      view.el.style.mixBlendMode = BLEND_CSS[blendMode];
-    }
-    if (!view.visible) {
-      view.visible = true;
-      view.el.style.display = '';
-    }
+    applySlotStyle(view, slot, this, this.tintMatrixFor);
   }
 
   private tintMatrixFor(view: SlotView): SVGFEColorMatrixElement {
     if (view.tintMatrix) return view.tintMatrix;
-    if (!this.tintDefs) {
-      const svg = document.createElementNS(SVG_NS, 'svg');
-      svg.setAttribute('width', '0');
-      svg.setAttribute('height', '0');
-      svg.style.position = 'absolute';
-      this.root.appendChild(svg);
-      this.tintDefs = svg;
-    }
-    const filter = document.createElementNS(SVG_NS, 'filter');
-    view.tintId = `rig-play-tint-${tintFilterSeq++}`;
-    filter.setAttribute('id', view.tintId);
-    // Filter math must happen in sRGB to match Spine's color multiply
-    // (SVG filters default to linearRGB).
-    filter.setAttribute('color-interpolation-filters', 'sRGB');
-    const matrix = document.createElementNS(SVG_NS, 'feColorMatrix');
-    matrix.setAttribute('in', 'SourceGraphic');
-    matrix.setAttribute('type', 'matrix');
-    filter.appendChild(matrix);
-    this.tintDefs.appendChild(filter);
-    view.tintMatrix = matrix;
-    return matrix;
+    if (!this.tintDefs) this.tintDefs = appendTintDefs(this.root);
+    return appendTintMatrix(this.tintDefs, view);
   }
 
   private view(slot: string, kind: SlotKind): SlotView {
-    let view = this.views.get(slot);
-    if (view && view.kind !== kind) {
-      view.el.remove();
-      view.tintMatrix?.parentElement?.remove();
-      view = undefined;
-    }
-    if (!view) {
-      const el = kind === 'image' ? document.createElement('img') : document.createElement('canvas');
-      if (el instanceof HTMLImageElement) el.draggable = false;
-      el.style.position = 'absolute';
-      el.style.left = '0';
-      el.style.top = '0';
-      el.style.transformOrigin = '0 0';
-      el.style.pointerEvents = 'none';
-      el.style.userSelect = 'none';
-      el.style.display = 'none';
-      view = {
-        kind,
-        el,
-        regionName: '',
-        regionRatio: -1,
-        visible: false,
-        zIndex: -1,
-        opacity: 1,
-        blendMode: 'Normal',
-        transform: '',
-        clipPath: '',
-        tintR: 1,
-        tintG: 1,
-        tintB: 1,
-        tintId: '',
-        tintMatrix: null,
-        canvasW: 0,
-        canvasH: 0,
-        meshRatio: -1,
-        meshUvs: null,
-        meshTriangles: null,
-        meshPage: null,
-        meshSequenceIndex: -1,
-        meshExpand: -1,
-        meshSourceRect: '',
-        meshVertexCount: -1,
-        meshBackendDrawn: '',
-        meshVertices: new Float64Array(0),
-        meshOriginX: 0,
-        meshOriginY: 0,
-        drawnIn: 0,
-      };
-      this.views.set(slot, view);
-      this.root.appendChild(el);
-    }
-    return view;
+    return slotView(this.root, this.views, slot, kind);
   }
 
   private hide(view: SlotView): void {
@@ -1219,79 +853,5 @@ export function drawTexturedTriangle(
   x1: number, y1: number, u1: number, v1: number,
   x2: number, y2: number, u2: number, v2: number,
 ): void {
-  const corners = offsetTriangle(x0, y0, x1, y1, x2, y2, expand);
-  const px0 = corners[0], py0 = corners[1];
-  const px1 = corners[2], py1 = corners[3];
-  const px2 = corners[4], py2 = corners[5];
-  ctx.beginPath();
-  ctx.moveTo(px0, py0);
-  ctx.lineTo(px1, py1);
-  ctx.lineTo(px2, py2);
-  ctx.closePath();
-
-  // Edge vectors, in canvas space and in texture space.
-  const ex1 = x1 - x0, ey1 = y1 - y0;
-  const ex2 = x2 - x0, ey2 = y2 - y0;
-  const eu1 = u1 - u0, ev1 = v1 - v0;
-  const eu2 = u2 - u0, ev2 = v2 - v0;
-
-  let det = eu1 * ev2 - eu2 * ev1;
-  if (det === 0) return;
-  det = 1 / det;
-
-  const a = (ev2 * ex1 - ev1 * ex2) * det;
-  const b = (ev2 * ey1 - ev1 * ey2) * det;
-  const c = (eu1 * ex2 - eu2 * ex1) * det;
-  const d = (eu1 * ey2 - eu2 * ey1) * det;
-  const e = x0 - a * u0 - c * v0;
-  const f = y0 - b * u0 - d * v0;
-
-  if (sourceRect === 'page') {
-    ctx.save();
-    ctx.transform(a, b, c, d, e, f);
-    ctx.clip();
-    ctx.drawImage(img, 0, 0);
-    ctx.restore();
-    return;
-  }
-
-  // Texture-space bounds of the clip polygon. The triangle's own corners
-  // first, then the three expansion offsets carried back through the inverse
-  // of [[a, c], [b, d]] — the clip reaches exactly that far and no further.
-  let minU = Math.min(u0, u1, u2);
-  let maxU = Math.max(u0, u1, u2);
-  let minV = Math.min(v0, v1, v2);
-  let maxV = Math.max(v0, v1, v2);
-  const detM = a * d - b * c;
-  if (detM !== 0) {
-    const im = 1 / detM;
-    const ia = d * im, ic = -c * im, ib = -b * im, id = a * im;
-    let gx = px0 - x0, gy = py0 - y0;
-    let tu = u0 + ia * gx + ic * gy, tv = v0 + ib * gx + id * gy;
-    minU = Math.min(minU, tu); maxU = Math.max(maxU, tu);
-    minV = Math.min(minV, tv); maxV = Math.max(maxV, tv);
-    gx = px1 - x1; gy = py1 - y1;
-    tu = u1 + ia * gx + ic * gy; tv = v1 + ib * gx + id * gy;
-    minU = Math.min(minU, tu); maxU = Math.max(maxU, tu);
-    minV = Math.min(minV, tv); maxV = Math.max(maxV, tv);
-    gx = px2 - x2; gy = py2 - y2;
-    tu = u2 + ia * gx + ic * gy; tv = v2 + ib * gx + id * gy;
-    minU = Math.min(minU, tu); maxU = Math.max(maxU, tu);
-    minV = Math.min(minV, tv); maxV = Math.max(maxV, tv);
-  }
-  // One texel of bilinear support on every side, snapped outward to texel
-  // boundaries, clamped to the page. Source rect and destination rect are the
-  // same rect in texture space, so the affine below maps it exactly as it
-  // mapped the whole page.
-  const sx = Math.max(0, Math.floor(minU - 1));
-  const sy = Math.max(0, Math.floor(minV - 1));
-  const sw = Math.min(img.width, Math.ceil(maxU + 1)) - sx;
-  const sh = Math.min(img.height, Math.ceil(maxV + 1)) - sy;
-  if (!(sw > 0) || !(sh > 0)) return;
-
-  ctx.save();
-  ctx.transform(a, b, c, d, e, f);
-  ctx.clip();
-  ctx.drawImage(img, sx, sy, sw, sh, sx, sy, sw, sh);
-  ctx.restore();
+  rasterizeTriangle(ctx, img, expand, sourceRect, x0, y0, u0, v0, x1, y1, u1, v1, x2, y2, u2, v2);
 }

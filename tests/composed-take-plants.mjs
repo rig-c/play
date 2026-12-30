@@ -221,6 +221,7 @@ const vite = join(deps, 'vite/bin/vite.js');
 const inputs = [
   'package.json', 'src', 'samples', 'composed-parallax.html',
   'tests/composed-take.spec.ts', 'tests/composed-take-harness.ts', 'tests/composed-take-harness.html',
+  'tests/composed-take',
   ...['original', 'overscan', 'clip'].map(variant => join(fixture, variant)),
 ];
 const sha = path => createHash('sha256').update(readFileSync(path)).digest('hex');
