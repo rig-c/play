@@ -1,11 +1,17 @@
 import { renderFrameOf } from './liveFrameSource.js';
 import type { LiveFrame } from './liveFrame.js';
 import { syncedPixelRatio } from './pixelRatio.js';
-import { clipThrough, REGION_TRIANGLES } from '@rig-c/core/core';
-import { defaultMeshSourceRect, drawTexturedTriangle, type MeshSourceRect } from './DomRenderer.js';
-import { type PageSource, straightAlphaSource } from './DomTexture.js';
+import { clipThrough } from '@rig-c/core/core';
+import { defaultMeshSourceRect, type MeshSourceRect } from './DomRenderer.js';
 import { type FrameRun, getMeshGlBlitter, meshGlUnavailableReason, triangleReadSource, type WebGLFallbackReason } from './MeshGlBlitter.js';
-import type { BlendMode, PosedClip, PosedFrame, PosedSlot } from './posedFrame.js';
+import type { PosedClip, PosedFrame, PosedSlot } from './posedFrame.js';
+import { composedClips, cutSlot } from './canvas-renderer/clips.js';
+import { drawFallback } from './canvas-renderer/fallback.js';
+import { appendSlots } from './canvas-renderer/signature.js';
+import { drawablePage } from './canvas-renderer/page.js';
+
+/** @internal */
+export { rememberComposedClip } from './canvas-renderer/clips.js';
 
 /** What actually drew the last frame of a `CanvasRenderer`. */
 export type CanvasBackend = 'webgl' | 'canvas2d';
@@ -18,23 +24,12 @@ export interface CanvasViewport {
   height: number;
 }
 
-const BLEND_CODE: Record<BlendMode, number> = { Normal: 0, Additive: 1, Multiply: 2, Screen: 3 };
-const COMPOSITE: Record<BlendMode, GlobalCompositeOperation> = {
-  Normal: 'source-over',
-  Additive: 'lighter',
-  Multiply: 'multiply',
-  Screen: 'screen',
-};
 /** Root units added round the drawn bounds when the automatic viewport grows. */
 const GROW_PAD = 16;
 
-type Point = { readonly x: number; readonly y: number };
-const composedClips = new WeakMap<PosedSlot, { source: PosedSlot; shift: Point; origin: Point; scale: Point }>();
-
-/** @internal Keep the stock clip input for the composed Canvas2D draw. */
-export function rememberComposedClip(slot: PosedSlot, source: PosedSlot, shift: Point, origin: Point, scale: Point): PosedSlot {
-  if (source.clip) composedClips.set(slot, { source, shift, origin, scale });
-  return slot;
+function backingSize(span: number, ratio: number): number {
+  const pixels = Math.ceil(span * ratio);
+  return Number.isFinite(pixels) && pixels > 0 ? pixels : 0;
 }
 
 /**
@@ -296,17 +291,17 @@ export class CanvasRenderer {
 
   /** The backing store at `rect × pixelRatio`; reallocated only when that changes. */
   private sizeBacking(): void {
-    const ratio = this.pixelRatio;
-    const w = this.hasRect ? Math.max(0, Math.ceil((this.right - this.left) * ratio)) : 0;
-    const h = this.hasRect ? Math.max(0, Math.ceil((this.bottom - this.top) * ratio)) : 0;
+    const ratio = Number.isFinite(this.pixelRatio) && this.pixelRatio > 0 ? this.pixelRatio : 0;
+    const w = this.hasRect ? backingSize(this.right - this.left, ratio) : 0;
+    const h = this.hasRect ? backingSize(this.bottom - this.top, ratio) : 0;
     if (w === this.backingW && h === this.backingH && ratio === this.backingRatio) return;
     this.backingW = w;
     this.backingH = h;
     this.backingRatio = ratio;
     this.canvas.width = w;
     this.canvas.height = h;
-    this.canvas.style.width = `${w / ratio}px`;
-    this.canvas.style.height = `${h / ratio}px`;
+    this.canvas.style.width = `${ratio ? w / ratio : 0}px`;
+    this.canvas.style.height = `${ratio ? h / ratio : 0}px`;
     this.canvasReallocCount++;
     this.sigLength = -1;
   }
@@ -315,84 +310,22 @@ export class CanvasRenderer {
 
   /** Writes this frame's signature and compares it with the last one drawn; keeps it when it differs. */
   private signatureChanged(order: PosedSlot[]): boolean {
-    let n = 0;
     const refs = this.nextRefs;
     refs.length = 0;
-    let sig = this.nextSig;
-    const need = (k: number): void => {
-      if (n + k > sig.length) {
-        const grown = new Float64Array(Math.max(sig.length * 2, n + k));
-        grown.set(sig.subarray(0, n));
-        sig = grown;
-        this.nextSig = grown;
-      }
-    };
-    need(9);
-    sig[n++] = this.meshSourceRect === 'triangle' ? 1 : 0;
-    sig[n++] = this.left;
-    sig[n++] = this.top;
-    sig[n++] = this.backingW;
-    sig[n++] = this.backingH;
-    sig[n++] = this.backingRatio;
-    sig[n++] = this.backendActive === 'webgl' ? 1 : 0;
-    sig[n++] = this.clipping ? 1 : 0;
-    sig[n++] = order.length;
+    const header = this.nextSig;
+    let offset = 0;
+    header[offset++] = this.meshSourceRect === 'triangle' ? 1 : 0;
+    header[offset++] = this.left;
+    header[offset++] = this.top;
+    header[offset++] = this.backingW;
+    header[offset++] = this.backingH;
+    header[offset++] = this.backingRatio;
+    header[offset++] = this.backendActive === 'webgl' ? 1 : 0;
+    header[offset++] = this.clipping ? 1 : 0;
+    header[offset++] = order.length;
     const stockClipping = this.backendActive === 'canvas2d' && this.clipping;
-    let lastClip: PosedClip | undefined;
-    for (let i = 0; i < order.length; i++) {
-      const slot = order[i];
-      const v = slot.kind === 'region' ? slot.corners : slot.vertices;
-      const clip = slot.clip;
-      need(10 + v.length + (clip && clip !== lastClip ? clip.polygon.length + 3 : 1));
-      sig[n++] = slot.kind === 'region' ? 0 : 1;
-      sig[n++] = BLEND_CODE[slot.blend];
-      const t = slot.tint;
-      sig[n++] = t[0];
-      sig[n++] = t[1];
-      sig[n++] = t[2];
-      sig[n++] = t[3];
-      const d = slot.dark;
-      sig[n++] = d ? d[0] : -1;
-      sig[n++] = d ? d[1] : -1;
-      sig[n++] = d ? d[2] : -1;
-      sig[n++] = v.length;
-      for (let k = 0; k < v.length; k++) sig[n++] = v[k];
-      if (!clip) {
-        sig[n++] = 0;
-      } else if (clip === lastClip) {
-        sig[n++] = 1;
-      } else {
-        sig[n++] = 2;
-        sig[n++] = (clip.inverse ? 1 : 0) + (clip.convex ? 2 : 0);
-        sig[n++] = clip.polygon.length;
-        for (let k = 0; k < clip.polygon.length; k++) sig[n++] = clip.polygon[k];
-        lastClip = clip;
-      }
-      if (stockClipping && clip && clip.polygon.length >= 6) {
-        const composed = composedClips.get(slot);
-        need(1);
-        sig[n++] = composed ? 1 : 0;
-        if (composed) {
-          // Identical projected inputs can round differently when cut in stock space.
-          const { source, shift, origin, scale } = composed;
-          const vertices = source.kind === 'region' ? source.corners : source.vertices;
-          const polygon = source.clip!.polygon;
-          need(8 + vertices.length + polygon.length);
-          sig[n++] = shift.x;
-          sig[n++] = shift.y;
-          sig[n++] = origin.x;
-          sig[n++] = origin.y;
-          sig[n++] = scale.x;
-          sig[n++] = scale.y;
-          sig[n++] = vertices.length;
-          for (let k = 0; k < vertices.length; k++) sig[n++] = vertices[k];
-          sig[n++] = polygon.length;
-          for (let k = 0; k < polygon.length; k++) sig[n++] = polygon[k];
-        }
-      }
-      refs.push(this.pages.get(slot.page), slot.uvs);
-      if (slot.kind === 'mesh') refs.push(slot.triangles);
-    }
+    const { sig, n } = appendSlots(order, this.pages, stockClipping, header, refs, offset);
+    this.nextSig = sig;
     let same = n === this.sigLength && refs.length === this.sigRefs.length;
     for (let k = 0; same && k < n; k++) same = sig[k] === this.sig[k];
     for (let k = 0; same && k < refs.length; k++) same = refs[k] === this.sigRefs[k];
@@ -433,28 +366,7 @@ export class CanvasRenderer {
     slot: PosedSlot,
     clips: Map<PosedClip, boolean>,
   ): { vertices: ArrayLike<number>; uvs: ArrayLike<number>; triangles: ArrayLike<number> } | null {
-    const vertices = slot.kind === 'region' ? slot.corners : slot.vertices;
-    const triangles = slot.kind === 'region' ? REGION_TRIANGLES : slot.triangles;
-    const clip = slot.clip;
-    if (!clip) return { vertices, uvs: slot.uvs, triangles };
-    let applies = clips.get(clip);
-    if (applies === undefined) {
-      applies = this.clipping && clip.polygon.length >= 6;
-      clips.set(clip, applies);
-      if (applies) this.clipCount++;
-      else this.clipSkipCount++;
-    }
-    if (!applies) return { vertices, uvs: slot.uvs, triangles };
-    const cut = clipThrough({ polygon: clip.polygon, inverse: clip.inverse, convex: clip.convex }, vertices, triangles, slot.uvs);
-    if (cut === null) {
-      // A polygon the core does not draw (self-crossing, collinear): counted
-      // once as skipped, and the slot drawn unclipped as for a skipped clip.
-      clips.set(clip, false);
-      this.clipCount--;
-      this.clipSkipCount++;
-      return { vertices, uvs: slot.uvs, triangles };
-    }
-    return cut.clipped ? cut : { vertices, uvs: slot.uvs, triangles };
+    return cutSlot(this, slot, clips);
   }
 
   /** Fills `data` and `runs` for the GL path. */
@@ -474,7 +386,7 @@ export class CanvasRenderer {
     let run: FrameRun | null = null;
     for (let i = 0; i < order.length; i++) {
       const slot = order[i];
-      const page = this.pages.get(slot.page);
+      const page = drawablePage(this.pages, slot.page);
       if (!page) continue;
       const piece = this.piecesOf(slot, clips);
       if (!piece) continue;
@@ -529,94 +441,6 @@ export class CanvasRenderer {
   private draw2d(order: PosedSlot[]): void {
     const ctx = this.ctx;
     if (!ctx) return;
-    ctx.setTransform(1, 0, 0, 1, 0, 0);
-    ctx.globalAlpha = 1;
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
-    const clips = new Map<PosedClip, boolean>();
-    const ratio = this.backingRatio;
-    const left = this.left;
-    const top = this.top;
-    const X = (x: number): number => (x - left) * ratio;
-    const Y = (y: number): number => (-y - top) * ratio;
-    let blend: BlendMode | null = null;
-    for (let i = 0; i < order.length; i++) {
-      const slot = order[i];
-      const image = this.pages.get(slot.page);
-      if (!image) continue;
-      const composed = this.clipping && slot.clip ? composedClips.get(slot) : undefined;
-      const sourceSlot = composed?.source ?? slot;
-      const piece = this.piecesOf(sourceSlot, clips);
-      if (!piece) continue;
-      const sourceVertices = sourceSlot.kind === 'region' ? sourceSlot.corners : sourceSlot.vertices;
-      const cut = piece.vertices !== sourceVertices;
-      const project = cut ? composed : undefined;
-      const drawX = project ? (x: number) => X((x + project.shift.x - project.origin.x) * project.scale.x) : X;
-      const drawY = project ? (y: number) => Y((y - project.shift.y - project.origin.y) * project.scale.y) : Y;
-      const source: PageSource = straightAlphaSource(image, slot.pma);
-      const uw = source.width;
-      const uh = source.height;
-      if (slot.blend !== blend) {
-        if (blend !== null) this.blendFlushes++;
-        blend = slot.blend;
-        ctx.globalCompositeOperation = COMPOSITE[blend];
-      }
-      ctx.globalAlpha = Math.max(0, Math.min(1, slot.tint[3]));
-      this.drawCalls++;
-      const { uvs } = piece;
-      const triangles = triangleReadSource(piece.triangles);
-      if (slot.kind === 'region' && !cut) {
-        // A whole quad: its page sub-rect under the affine that sends the UL,
-        // UR and BL texel corners to their device corners (BL, UL, UR, BR).
-        const c = slot.corners;
-        const sx0 = uvs[2] * uw, sy0 = uvs[3] * uh; // UL
-        const sx1 = uvs[4] * uw, sy1 = uvs[5] * uh; // UR
-        const sx2 = uvs[0] * uw, sy2 = uvs[1] * uh; // BL
-        const m = affine(sx0, sy0, sx1, sy1, sx2, sy2, X(c[2]), Y(c[3]), X(c[4]), Y(c[5]), X(c[0]), Y(c[1]));
-        if (m) {
-          const minU = Math.min(uvs[0], uvs[2], uvs[4], uvs[6]) * uw;
-          const minV = Math.min(uvs[1], uvs[3], uvs[5], uvs[7]) * uh;
-          const maxU = Math.max(uvs[0], uvs[2], uvs[4], uvs[6]) * uw;
-          const maxV = Math.max(uvs[1], uvs[3], uvs[5], uvs[7]) * uh;
-          ctx.setTransform(m[0], m[1], m[2], m[3], m[4], m[5]);
-          if (maxU > minU && maxV > minV) ctx.drawImage(source, minU, minV, maxU - minU, maxV - minV, minU, minV, maxU - minU, maxV - minV);
-          ctx.setTransform(1, 0, 0, 1, 0, 0);
-        }
-        this.trianglesDrawn += 2;
-        continue;
-      }
-      const vertices = cut ? piece.vertices : slot.kind === 'region' ? slot.corners : slot.vertices;
-      for (let t = 0; t + 2 < triangles.length; t += 3) {
-        const i0 = triangles[t] * 2;
-        const i1 = triangles[t + 1] * 2;
-        const i2 = triangles[t + 2] * 2;
-        drawTexturedTriangle(
-          ctx, source, 0.5, this.meshSourceRect,
-          drawX(vertices[i0]), drawY(vertices[i0 + 1]), uvs[i0] * uw, uvs[i0 + 1] * uh,
-          drawX(vertices[i1]), drawY(vertices[i1 + 1]), uvs[i1] * uw, uvs[i1 + 1] * uh,
-          drawX(vertices[i2]), drawY(vertices[i2 + 1]), uvs[i2] * uw, uvs[i2 + 1] * uh,
-        );
-      }
-      this.trianglesDrawn += triangles.length / 3;
-    }
-    ctx.globalAlpha = 1;
-    ctx.globalCompositeOperation = 'source-over';
+    drawFallback(this, ctx, order, this.pages, this.backingRatio, this.left, this.top);
   }
-}
-
-/** The affine sending three source points to three destination points, as canvas `setTransform` arguments; null when degenerate. */
-function affine(
-  u0: number, v0: number, u1: number, v1: number, u2: number, v2: number,
-  x0: number, y0: number, x1: number, y1: number, x2: number, y2: number,
-): [number, number, number, number, number, number] | null {
-  const eu1 = u1 - u0, ev1 = v1 - v0, eu2 = u2 - u0, ev2 = v2 - v0;
-  const det = eu1 * ev2 - eu2 * ev1;
-  if (det === 0) return null;
-  const inv = 1 / det;
-  const ex1 = x1 - x0, ey1 = y1 - y0, ex2 = x2 - x0, ey2 = y2 - y0;
-  const a = (ev2 * ex1 - ev1 * ex2) * inv;
-  const b = (ev2 * ey1 - ev1 * ey2) * inv;
-  const c = (eu1 * ex2 - eu2 * ex1) * inv;
-  const d = (eu1 * ey2 - eu2 * ey1) * inv;
-  return [a, b, c, d, x0 - a * u0 - c * v0, y0 - b * u0 - d * v0];
 }
