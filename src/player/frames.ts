@@ -1,8 +1,9 @@
+import { frameBounds } from './geometry.js';
 import { openTrack, physicsClockStep, poseRawSetup, type RawPose } from '@rig-c/core/core';
-import { oracleLiveFrame, type LiveFrame } from '../liveFrame.js';
+import { checkedLiveFrame, oracleLiveFrame, type LiveFrame } from '../liveFrame.js';
 import { frameOf, type PosedFrame } from '../posedFrame.js';
 import { applySetToPose } from './sets.js';
-import { collectSlotIdentities, predicateOf } from './slots.js';
+import { collectSlotIdentities, predicateOf, selectSlots, timelineClearsSlot } from './slots.js';
 
 import type { PlayerState, SlotFilter, SlotIdentitySnapshot } from './state.js';
 
@@ -95,4 +96,31 @@ export function dispose(player: PlayerState): void {
   player.track = null;
   player.pose = null;
   player.rawPose = null;
+}
+
+export function bounds(player: PlayerState) {
+  const frame = player.runtimeFrames === null && player.pose === null
+    ? frameOf(player.source, player.posed(), player.color, player.draws)
+    : player.posedFrame();
+  return frameBounds(frame);
+}
+
+export function checkedFrame(player: PlayerState, frame: LiveFrame): LiveFrame {
+  const generation = player.poseGeneration;
+  const state = player.runtimeFrames;
+  const revision = state?.revision;
+  return checkedLiveFrame(frame, () => player.poseGeneration === generation && (state === null || state.revision === revision) ? generation : -1);
+}
+
+export function setSlots(player: PlayerState, filter: SlotFilter | null): void {
+  const selection = selectSlots(player.read.doc, filter);
+  player.slotFilter = selection.filter;
+  player.draws = selection.draws;
+  player.poseGeneration++;
+  player.cachedIdentity = null;
+}
+
+export function isSlotKeyedNullByTimeline(player: PlayerState, slotName: string, animationTime: number): boolean {
+  const single = player.track !== null || player.runtimeFrames !== null ? player.animation : null;
+  return timelineClearsSlot(player.view, player.tracks, player.trackCount, single, slotName, animationTime);
 }

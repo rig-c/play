@@ -105,3 +105,19 @@ export function oracle(player: PlayerState, reason: string): void {
   player.poseGeneration = generation;
   player.applyEnvironment(player.track);
 }
+
+export function repose(player: PlayerState): void {
+  if (player.runtimeFrames !== null) { player.applyRuntimeTime(); return; }
+  player.clearSeekCache();
+  const stepper = player.tracks ?? player.track;
+  if (stepper === null || player.pose === null) return;
+  player.setRawPose(stepper.step(0));
+}
+
+export function setAdjustment(player: PlayerState, fn: PlayerState['adjustFn']): void {
+  if (fn !== null && typeof fn !== 'function') throw new Error(`adjust must be a function or null, got ${typeof fn}`);
+  player.oracle('local adjustment');
+  player.adjustFn = fn;
+  player.clearSeekCache();
+  player.repose();
+}

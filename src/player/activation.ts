@@ -1,6 +1,7 @@
-import { poseRawSetup } from '@rig-c/core/core';
+import { transferPhysics } from './physics.js';
+import { poseRawSetup, type RawPose } from '@rig-c/core/core';
 import type { RigSet } from '../loadModel.js';
-import { applySetToPose, assertDisjoint, composeSets, createEase, drawnChanged, drawnLocals, type SetEase, setEaseOption, setPhysicsOption, touchedBySet } from './sets.js';
+import { poseWithDrawnLocals, applySetToPose, assertDisjoint, composeSets, createEase, drawnChanged, drawnLocals, type SetEase, setEaseOption, setPhysicsOption, touchedBySet } from './sets.js';
 
 import type { PlayerState, SetActivationOptions } from './state.js';
 
@@ -133,4 +134,15 @@ export function activate(player: PlayerState, sets: readonly RigSet[], physics?:
   player.pose = player.activeSet === null ? base : applySetToPose(player.view, base, player.activeSet);
   player.poseGeneration++;
   player.cachedIdentity = null;
+}
+
+export function drawnSetup(player: PlayerState): RawPose {
+  const setup = player.setup ?? (player.setup = poseRawSetup(player.view));
+  return player.drawnPose === null ? setup : poseWithDrawnLocals(player.view, player.drawnPose);
+}
+
+export function handOverPhysics(player: PlayerState, changed: ReadonlySet<string>, mode: 'carry' | 'reset', carryPlant: boolean): void {
+  const stepper = player.tracks ?? player.track;
+  if (stepper === null || player.pose === null || player.rawPose === null) return;
+  transferPhysics(stepper, player.view, player.rawPose, changed, mode, carryPlant);
 }
