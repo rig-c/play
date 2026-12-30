@@ -16,9 +16,11 @@ bun run dev
 
 ## Before you open a pull request
 
-Run the offline README and release-workflow checks, the demo and library builds, and the pack list check from `package.json` and `.github/workflows/ci.yml`:
+Run `bun run typecheck` and `bun run lint` first. Then run the offline README and release-workflow checks, build the demo and library, and check the pack list.
 
 ```sh
+bun run typecheck
+bun run lint
 node scripts/check-readme.mjs
 node --test scripts/check-readme.test.mjs
 bun test scripts/release-workflow.test.ts

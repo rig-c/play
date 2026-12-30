@@ -50,6 +50,8 @@ jobs:
         with:
           bun-version-file: .bun-version
       - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run lint
       - name: Check README scope and planted failures (offline)
         run: |
           node scripts/check-readme.mjs
