@@ -1,10 +1,18 @@
-import { type CompiledDocument, type CoreSlotRow, eventsFired, type LiveTrack, type LiveTracks, type LocalAdjust as CoreLocalAdjust, openTrack, openTracks, physicsClockStep, poseRawSetup, type RawClip, type RawDrawn, type RawPose, type TrackEntryView, underNoSkin, underSkin } from '@rig-c/core/core';
+import { type CompiledDocument, type LiveTrack, type LiveTracks, type LocalAdjust as CoreLocalAdjust, openTrack, openTracks, physicsClockStep, poseRawSetup, type RawPose, type TrackEntryView, underNoSkin, underSkin } from '@rig-c/core/core';
 import { compileRuntime, RuntimeRefusal, type RuntimeModel } from '@rig-c/core/runtime';
 import { checkedLiveFrame, oracleLiveFrame, RuntimeFrames, type LiveFrame } from './liveFrame.js';
 import { CanvasRenderer } from './CanvasRenderer.js';
 import { DomRenderer, type MeshBackend } from './DomRenderer.js';
 import type { ModelAssets, ReadDocument, RigSet } from './loadModel.js';
 import { type FrameSource, frameOf, frameSource, type PosedFrame } from './posedFrame.js';
+import { boneWorld, frameBounds } from './player/geometry.js';
+import { captureStepperState, resolveMotion, restoreStepperState, transferPhysics } from './player/physics.js';
+import { extendGrid, rememberExact, SEEK_COARSE_STRIDE, type SeekCache, type SeekExactEntry, type SeekGridEntry } from './player/seek.js';
+import {
+  applySetToPose, assertDisjoint, composeSets, drawnChanged, drawnLocals, easeProgress, hiddenBySet,
+  normaliseDegrees, type SetEase, setEaseOption, setPhysicsOption, smoothstep, touchedBySet,
+} from './player/sets.js';
+import { dispatchTrackEvents, sameEntry } from './player/tracks.js';
 
 /**
  * Plays a rig built by `rigc build` on a DOM root.
@@ -292,67 +300,6 @@ export interface SetActivationOptions {
   ease?: number;
 }
 
-/** `options.ease` of a set call, checked before anything changes: 0 when absent. */
-function setEaseOption(call: string, options: SetActivationOptions | undefined): number {
-  const ease = options?.ease;
-  if (ease === undefined) return 0;
-  if (typeof ease !== 'number' || !Number.isFinite(ease) || ease < 0) {
-    throw new Error(`${call}: options.ease must be a finite number of seconds at or above 0, got ${typeof ease === 'number' ? String(ease) : JSON.stringify(ease)}`);
-  }
-  return ease;
-}
-
-/**
- * An eased set switch in flight (#174). Each eased bone turns from `from` to
- * `to`, each a fixed local rotation or `null` for the clip's value at the
- * time; `clip` holds the clip's local of each eased bone as the last pose
- * read it, before the override.
- */
-interface SetEase {
-  readonly duration: number;
-  elapsed: number;
-  readonly bones: ReadonlyMap<string, { readonly from: number | null; readonly to: number | null }>;
-  readonly clip: Map<string, number>;
-  /** The composition drawn until the swap: the one shown when the call was made. */
-  readonly fromSet: RigSet | null;
-  swapped: boolean;
-  readonly physics: 'carry' | 'reset' | undefined;
-}
-
-/** u = elapsed / duration, clamped to [0, 1]. */
-function easeProgress(ease: SetEase): number {
-  return Math.min(Math.max(ease.elapsed / ease.duration, 0), 1);
-}
-
-/** smoothstep(u) = u²(3 − 2u): 0 → 1, flat at both ends, never outside [0, 1]. */
-function smoothstep(u: number): number {
-  return u * u * (3 - 2 * u);
-}
-
-/** `options.physics` of a set call, checked before anything changes. */
-function setPhysicsOption(call: string, options: SetActivationOptions | undefined): 'carry' | 'reset' | undefined {
-  if (options === undefined) return undefined;
-  if (options === null || typeof options !== 'object') {
-    throw new Error(`${call}: options must be an object like { physics: 'carry' }, got ${JSON.stringify(options)}`);
-  }
-  const physics = options.physics;
-  if (physics === undefined || physics === 'carry' || physics === 'reset') return physics;
-  throw new Error(`${call}: options.physics must be 'carry' or 'reset', got ${JSON.stringify(physics)}`);
-}
-
-/** The bones whose drawn rotation differs between `before` and `after` (added, removed or changed). */
-function drawnChanged(before: ReadonlyMap<string, number> | null, after: ReadonlyMap<string, number> | null): Set<string> {
-  const changed = new Set<string>();
-  if (before !== null) for (const [bone, rotation] of before) if (after?.get(bone) !== rotation) changed.add(bone);
-  if (after !== null) for (const [bone, rotation] of after) if (before?.get(bone) !== rotation) changed.add(bone);
-  return changed;
-}
-
-/** The physics context a live stepper carries from step to step. */
-function physicsContextOf(stepper: LiveTrack | LiveTracks): PhysicsContextInternal {
-  return 'first' in stepper ? (stepper as unknown as TrackInternal).track.ctx : (stepper as unknown as TracksInternal).path.ctx;
-}
-
 /** A box in world units, Y up: `y` is the bottom edge. */
 export interface PoseBounds {
   x: number;
@@ -412,433 +359,6 @@ export interface SlotIdentitySnapshot {
 function predicateOf(names: readonly string[]): (slot: string) => boolean {
   const allowed = new Set(names);
   return (slot) => allowed.has(slot);
-}
-
-/** Whether `slotName` is hidden by `set` (`set.hides` or a `<base>_still` companion of a covered/hidden base slot). */
-function hiddenBySet(slotName: string, set: RigSet): boolean {
-  if (set.hides.includes(slotName)) return true;
-  if (slotName.endsWith('_still') && !(slotName in set.slots)) {
-    const base = slotName.slice(0, -'_still'.length);
-    if (base in set.slots || set.hides.includes(base)) return true;
-  }
-  return false;
-}
-
-/**
- * The slots `set` touches on `view`: every slot it covers plus every slot it
- * hides (`hides` and `<base>_still` companions). Two active sets must touch
- * disjoint slots (#168).
- */
-function touchedBySet(view: CompiledDocument, set: RigSet): ReadonlySet<string> {
-  const touched = new Set<string>();
-  for (const slot of view.slots) {
-    if (slot.name in set.slots || hiddenBySet(slot.name, set)) touched.add(slot.name);
-  }
-  return touched;
-}
-
-/** Degrees into (-180, 180]. */
-function normaliseDegrees(deg: number): number {
-  let v = ((deg % 360) + 360) % 360;
-  if (v > 180) v -= 360;
-  return v;
-}
-
-/**
- * The local rotations that put `drawn`'s bones at their world rotations at
- * the setup pose (#170), the way `@rig-c/parts` poses a set for `check --set`
- * (`poseRigBonesForDrawn`): bones in document order, each drawn bone's local
- * rotation the drawn angle less its world rotation at local 0, under its
- * already-posed parents, with no constraint applied. A bone hanging from a
- * stopped link's drawn twin `<link>_d` reads its parent as `<link>`, as
- * parts reads it (parts #404).
- */
-function drawnLocals(view: CompiledDocument, drawn: Readonly<Record<string, number>>): ReadonlyMap<string, number> {
-  const names = new Set(view.bones.map((b) => b.name));
-  const realParent = (parent: string | undefined): string | undefined =>
-    parent !== undefined && parent.endsWith('_d') && names.has(parent.slice(0, -2)) ? parent.slice(0, -2) : parent;
-  const bones = view.bones.map((b) => ({ ...b, parent: realParent(b.parent) }));
-  const locals = new Map<string, number>();
-  for (let i = 0; i < bones.length; i++) {
-    const target = drawn[bones[i].name];
-    if (target === undefined) continue;
-    bones[i] = { ...bones[i], rotation: 0 };
-    const pose = poseRawSetup({ ...view, bones, slots: [], constraints: [] });
-    const world = pose.bones.find((b) => b.name === bones[i].name);
-    if (world === undefined) throw new Error(`drawn bone ${JSON.stringify(bones[i].name)} was not posed`);
-    const rotation = normaliseDegrees(target - normaliseDegrees((Math.atan2(world.c, world.a) * 180) / Math.PI));
-    bones[i] = { ...bones[i], rotation };
-    locals.set(bones[i].name, rotation);
-  }
-  return locals;
-}
-
-/**
- * One set equivalent to `sets` applied together, or `null` for none. One set is
- * returned as it is; several, already checked disjoint, merge their `slots` and
- * `hides` (a slot one set touches no other set names, so the merge hides and
- * covers exactly what each set does alone and does not depend on order).
- */
-function composeSets(sets: readonly RigSet[]): RigSet | null {
-  if (sets.length === 0) return null;
-  if (sets.length === 1) return sets[0];
-  const drawn = sets.filter((s) => s.drawn !== undefined);
-  return {
-    name: sets.map((s) => s.name).join('+'),
-    slots: Object.assign({}, ...sets.map((s) => s.slots)) as Record<string, string>,
-    hides: sets.flatMap((s) => s.hides),
-    ...(drawn.length === 0 ? {} : { drawn: Object.assign({}, ...drawn.map((s) => s.drawn)) as Record<string, number> }),
-  };
-}
-
-/**
- * Applies `set` to `raw` over `view`: every slot the set covers takes the set's
- * attachment posed against `raw.bones` (keeping the slot's animated colour and
- * dark tint from `raw.slots`); every slot the set `hides` (plus any `<base>_still`
- * slot of a covered or hidden base slot) takes `attachment: null` and is removed
- * from `shown` / `drawn` / `clips`; every uncovered slot keeps its exact `raw.slots`
- * row, `shown` entry and `drawn` geometry (including any track attachment,
- * mesh deform or sequence frame).
- */
-function applySetToPose(view: CompiledDocument, raw: RawPose, set: RigSet): RawPose {
-  const coveredNames = new Set(Object.keys(set.slots));
-  const overrideSlots = view.slots.flatMap((slot) => {
-    const setup = set.slots[slot.name];
-    return setup !== undefined ? [{ ...slot, setup }] : [];
-  });
-  const world = new Map(
-    raw.bones.map((bone) => [
-      bone.name,
-      { a: bone.a, b: bone.b, c: bone.c, d: bone.d, worldX: bone.worldX, worldY: bone.worldY },
-    ]),
-  );
-  const overridePose =
-    overrideSlots.length > 0
-      ? poseRawSetup(
-          { ...view, slots: overrideSlots, constraints: [] },
-          { evaluate: () => world, constraints: () => [] },
-        )
-      : null;
-  const overRowBySlot = new Map<string, CoreSlotRow>();
-  const overShownBySlot = new Map<string, RawPose['shown'][number]>();
-  const overDrawnBySlot = new Map<string, RawDrawn>();
-  const overClipBySlot = new Map<string, RawClip>();
-  if (overridePose !== null) {
-    for (const row of overridePose.slots) overRowBySlot.set(row[0], row);
-    for (const s of overridePose.shown) overShownBySlot.set(s.slot, s);
-    for (const d of overridePose.drawn) overDrawnBySlot.set(d.slot, d);
-    for (const c of overridePose.clips) overClipBySlot.set(c[0], c);
-  }
-  const rawShownBySlot = new Map(raw.shown.map((s) => [s.slot, s]));
-  const rawDrawnBySlot = new Map(raw.drawn.map((d) => [d.slot, d]));
-  const rawClipBySlot = new Map(raw.clips.map((c) => [c[0], c]));
-  const hiddenSlot = (slotName: string): boolean => hiddenBySet(slotName, set);
-  const slots: CoreSlotRow[] = raw.slots.map((rawRow): CoreSlotRow => {
-    const slotName = rawRow[0];
-    if (hiddenSlot(slotName)) {
-      return [slotName, null, rawRow[2], rawRow[3], rawRow[4], rawRow[5], rawRow[6], null, rawRow[8]];
-    }
-    const overRow = overRowBySlot.get(slotName);
-    if (overRow !== undefined) {
-      return [slotName, overRow[1], rawRow[2], rawRow[3], rawRow[4], rawRow[5], rawRow[6], overRow[7], rawRow[8]];
-    }
-    return rawRow;
-  });
-  const shown: RawPose['shown'][number][] = [];
-  const drawn: RawDrawn[] = [];
-  const clips: RawClip[] = [];
-  for (const slotName of raw.drawOrder) {
-    if (hiddenSlot(slotName)) continue;
-    if (coveredNames.has(slotName)) {
-      const s = overShownBySlot.get(slotName);
-      if (s !== undefined) shown.push(s);
-      const d = overDrawnBySlot.get(slotName);
-      if (d !== undefined) drawn.push(d);
-      const c = overClipBySlot.get(slotName);
-      if (c !== undefined) clips.push(c);
-    } else {
-      const s = rawShownBySlot.get(slotName);
-      if (s !== undefined) shown.push(s);
-      const d = rawDrawnBySlot.get(slotName);
-      if (d !== undefined) drawn.push(d);
-      const c = rawClipBySlot.get(slotName);
-      if (c !== undefined) clips.push(c);
-    }
-  }
-  return {
-    ...raw,
-    slots,
-    shown,
-    drawn,
-    clips,
-  };
-}
-
-/** Up to 4,096 steps (~68.3 s at 60 Hz) are kept at stride 1; beyond that, every 8th step is kept. */
-const SEEK_FINE_STEP_LIMIT = 4096;
-const SEEK_COARSE_STRIDE = 8;
-/** Maximum number of exact target-time snapshots retained per player. */
-const SEEK_EXACT_LIMIT = 1024;
-
-interface PhysicsStateInternal {
-  pending: boolean;
-  lastTime: number;
-  remaining: number;
-  ux: number;
-  uy: number;
-  cx: number;
-  cy: number;
-  tx: number;
-  ty: number;
-  xOffset: number;
-  xLag: number;
-  xVelocity: number;
-  yOffset: number;
-  yLag: number;
-  yVelocity: number;
-  rotateOffset: number;
-  rotateLag: number;
-  rotateVelocity: number;
-  scaleOffset: number;
-  scaleLag: number;
-  scaleVelocity: number;
-}
-
-interface PhysicsContextInternal {
-  phase: 'reset' | 'update';
-  time: number;
-  states: Map<string, PhysicsStateInternal>;
-  last: number;
-  loop?: boolean;
-  env?: RigEnvironment;
-}
-
-interface TrackInternal {
-  readonly first: RawPose;
-  readonly track: {
-    trackTime: number;
-    last: number;
-    readonly ctx: PhysicsContextInternal;
-  };
-  steps: number;
-  latest: number;
-  refused: string | null;
-}
-
-interface MixerEntryInternal {
-  delay: number;
-  trackTime: number;
-  trackLast: number;
-  nextTrackLast: number;
-  trackEnd: number;
-  animationLast: number;
-  nextAnimationLast: number;
-  mixTime: number;
-  mixDuration: number;
-  totalAlpha: number;
-  alpha: number;
-  additive: boolean;
-  keepHold: boolean;
-  timelineMode: number[];
-  timelineHoldMix: unknown[];
-  timelinesRotation: number[];
-}
-
-interface TracksInternal {
-  started: boolean;
-  steps: number;
-  time: number;
-  refused: string | null;
-  readonly path: {
-    readonly ctx: PhysicsContextInternal;
-  };
-  readonly mixer: {
-    readonly tracks: Array<MixerEntryInternal | null>;
-    animationsChanged: boolean;
-    readonly propertyIds: Map<string, number>;
-  };
-}
-
-interface PhysicsContextSnapshot {
-  readonly phase: 'reset' | 'update';
-  readonly time: number;
-  readonly last: number;
-  readonly loop: boolean | undefined;
-  readonly env: RigEnvironment | undefined;
-  readonly states: ReadonlyMap<string, PhysicsStateInternal>;
-}
-
-interface TrackStateSnapshot {
-  readonly kind: 'track';
-  readonly steps: number;
-  readonly latest: number;
-  readonly refused: string | null;
-  readonly trackTime: number;
-  readonly last: number;
-  readonly ctx: PhysicsContextSnapshot;
-}
-
-interface TracksStateSnapshot {
-  readonly kind: 'tracks';
-  readonly started: boolean;
-  readonly steps: number;
-  readonly time: number;
-  readonly refused: string | null;
-  readonly animationsChanged: boolean;
-  readonly propertyIds: ReadonlyMap<string, number>;
-  readonly entry: {
-    readonly delay: number;
-    readonly trackTime: number;
-    readonly trackLast: number;
-    readonly nextTrackLast: number;
-    readonly trackEnd: number;
-    readonly animationLast: number;
-    readonly nextAnimationLast: number;
-    readonly mixTime: number;
-    readonly mixDuration: number;
-    readonly totalAlpha: number;
-    readonly alpha: number;
-    readonly additive: boolean;
-    readonly keepHold: boolean;
-    readonly timelineMode: readonly number[];
-    readonly timelineHoldMix: readonly unknown[];
-    readonly timelinesRotation: readonly number[];
-  } | null;
-  readonly ctx: PhysicsContextSnapshot;
-}
-
-type StepperStateSnapshot = TrackStateSnapshot | TracksStateSnapshot;
-
-interface SeekGridEntry {
-  readonly state: StepperStateSnapshot;
-  readonly rawPose: RawPose;
-  readonly parameters: ReadonlyMap<string, PhysicsParameterRead>;
-}
-
-interface SeekExactEntry extends SeekGridEntry {
-  readonly pose: RawPose;
-}
-
-interface SeekCache {
-  readonly mode: 'track' | 'tracks';
-  readonly frontier: LiveTrack | LiveTracks;
-  frontierSteps: number;
-  readonly grid: Map<number, SeekGridEntry>;
-  readonly exact: Map<number, SeekExactEntry>;
-}
-
-function capturePhysicsContext(ctx: PhysicsContextInternal): PhysicsContextSnapshot {
-  const states = new Map<string, PhysicsStateInternal>();
-  for (const [name, s] of ctx.states) states.set(name, { ...s });
-  return {
-    phase: ctx.phase,
-    time: ctx.time,
-    last: ctx.last,
-    loop: ctx.loop,
-    env: ctx.env,
-    states,
-  };
-}
-
-function restorePhysicsContext(ctx: PhysicsContextInternal, snap: PhysicsContextSnapshot): void {
-  ctx.phase = snap.phase;
-  ctx.time = snap.time;
-  ctx.last = snap.last;
-  if (snap.loop === undefined) delete ctx.loop;
-  else ctx.loop = snap.loop;
-  if (snap.env === undefined) delete ctx.env;
-  else ctx.env = snap.env;
-  ctx.states.clear();
-  for (const [name, s] of snap.states) ctx.states.set(name, { ...s });
-}
-
-function captureStepperState(stepper: LiveTrack | LiveTracks): StepperStateSnapshot {
-  if ('first' in stepper) {
-    const internal = stepper as unknown as TrackInternal;
-    return {
-      kind: 'track',
-      steps: internal.steps,
-      latest: internal.latest,
-      refused: internal.refused,
-      trackTime: internal.track.trackTime,
-      last: internal.track.last,
-      ctx: capturePhysicsContext(internal.track.ctx),
-    };
-  }
-  const internal = stepper as unknown as TracksInternal;
-  const entry = internal.mixer.tracks[0] ?? null;
-  return {
-    kind: 'tracks',
-    started: internal.started,
-    steps: internal.steps,
-    time: internal.time,
-    refused: internal.refused,
-    animationsChanged: internal.mixer.animationsChanged,
-    propertyIds: new Map(internal.mixer.propertyIds),
-    entry:
-      entry === null
-        ? null
-        : {
-            delay: entry.delay,
-            trackTime: entry.trackTime,
-            trackLast: entry.trackLast,
-            nextTrackLast: entry.nextTrackLast,
-            trackEnd: entry.trackEnd,
-            animationLast: entry.animationLast,
-            nextAnimationLast: entry.nextAnimationLast,
-            mixTime: entry.mixTime,
-            mixDuration: entry.mixDuration,
-            totalAlpha: entry.totalAlpha,
-            alpha: entry.alpha,
-            additive: entry.additive,
-            keepHold: entry.keepHold,
-            timelineMode: [...entry.timelineMode],
-            timelineHoldMix: [...entry.timelineHoldMix],
-            timelinesRotation: [...entry.timelinesRotation],
-          },
-    ctx: capturePhysicsContext(internal.path.ctx),
-  };
-}
-
-function restoreStepperState(stepper: LiveTrack | LiveTracks, snap: StepperStateSnapshot): void {
-  if (snap.kind === 'track') {
-    const internal = stepper as unknown as TrackInternal;
-    internal.steps = snap.steps;
-    internal.latest = snap.latest;
-    internal.refused = snap.refused;
-    internal.track.trackTime = snap.trackTime;
-    internal.track.last = snap.last;
-    restorePhysicsContext(internal.track.ctx, snap.ctx);
-    return;
-  }
-  const internal = stepper as unknown as TracksInternal;
-  internal.started = snap.started;
-  internal.steps = snap.steps;
-  internal.time = snap.time;
-  internal.refused = snap.refused;
-  internal.mixer.animationsChanged = snap.animationsChanged;
-  internal.mixer.propertyIds.clear();
-  for (const [k, v] of snap.propertyIds) internal.mixer.propertyIds.set(k, v);
-  const entry = internal.mixer.tracks[0] ?? null;
-  if (entry !== null && snap.entry !== null) {
-    entry.delay = snap.entry.delay;
-    entry.trackTime = snap.entry.trackTime;
-    entry.trackLast = snap.entry.trackLast;
-    entry.nextTrackLast = snap.entry.nextTrackLast;
-    entry.trackEnd = snap.entry.trackEnd;
-    entry.animationLast = snap.entry.animationLast;
-    entry.nextAnimationLast = snap.entry.nextAnimationLast;
-    entry.mixTime = snap.entry.mixTime;
-    entry.mixDuration = snap.entry.mixDuration;
-    entry.totalAlpha = snap.entry.totalAlpha;
-    entry.alpha = snap.entry.alpha;
-    entry.additive = snap.entry.additive;
-    entry.keepHold = snap.entry.keepHold;
-    entry.timelineMode = [...snap.entry.timelineMode];
-    entry.timelineHoldMix = [...snap.entry.timelineHoldMix];
-    entry.timelinesRotation = [...snap.entry.timelinesRotation];
-  }
-  restorePhysicsContext(internal.path.ctx, snap.ctx);
 }
 
 export class RigPlayer {
@@ -1311,56 +831,9 @@ export class RigPlayer {
    * Writes outside the selection are untouched; solver dependencies still apply.
    */
   physicsMoved(scope: PhysicsMotionScope, motion: PhysicsMotion): void {
-    const object = (value: unknown, fields: readonly string[], where: string): Record<string, unknown> => {
-      if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error(`physicsMoved: ${where} must be an object`);
-      for (const key of Reflect.ownKeys(value)) if (typeof key !== 'string' || !fields.includes(key)) throw new Error(`physicsMoved: unknown ${where} field ${String(key)}`);
-      return value as Record<string, unknown>;
-    };
-    const finite = (value: unknown, field: string): number => {
-      if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`physicsMoved: ${field} must be a finite number, got ${String(value)}`);
-      return value;
-    };
-    const selection = object(scope, ['bone', 'subtree', 'constraints'], 'scope');
-    const keys = Object.keys(selection);
-    if (keys.length !== 1) throw new Error('physicsMoved: scope must name exactly one of bone, subtree, constraints');
-    const kind = keys[0];
-    let names: string[];
-    if (kind === 'constraints') {
-      if (!Array.isArray(selection.constraints)) throw new Error('physicsMoved: constraints must be an array of exact physics names');
-      names = [];
-      for (const name of selection.constraints) {
-        if (typeof name !== 'string') throw new Error(`physicsMoved: constraint name ${String(name)} must be a string`);
-        const c = this.view.constraints.find((c) => c.kind === 'physics' && c.name === name)
-          ?? this.view.constraints.find((c) => c.name === name);
-        if (c === undefined) throw new Error(`physicsMoved: no constraint ${JSON.stringify(name)}`);
-        if (c.kind !== 'physics') throw new Error(`physicsMoved: constraint ${JSON.stringify(name)} is ${c.kind}, not physics`);
-        if (!names.includes(name)) names.push(name);
-      }
-    } else {
-      const name = selection[kind];
-      if (typeof name !== 'string' || !this.view.bones.some((b) => b.name === name)) throw new Error(`physicsMoved: no bone ${JSON.stringify(name)}`);
-      const parents = new Map(this.view.bones.map((b) => [b.name, b.parent]));
-      const includes = (bone: string | undefined): boolean => {
-        if (kind === 'bone') return bone === name;
-        for (let at = bone; at !== undefined; at = parents.get(at)) if (at === name) return true;
-        return false;
-      };
-      names = this.view.constraints.filter((c) => c.kind === 'physics' && includes((c.record as { bone?: string } | undefined)?.bone)).map((c) => c.name);
-    }
-    const input = object(motion, ['translation', 'rotation'], 'motion');
-    if (Object.keys(input).length !== 1) throw new Error('physicsMoved: motion must name exactly one of translation, rotation');
-    let x: number, y: number, degrees: number | undefined;
-    if ('translation' in input) {
-      const t = object(input.translation, ['x', 'y'], 'translation');
-      x = finite(t.x, 'translation.x'); y = finite(t.y, 'translation.y');
-    } else {
-      const r = object(input.rotation, ['degrees', 'pivot'], 'rotation');
-      degrees = finite(r.degrees, 'rotation.degrees');
-      if (!Array.isArray(r.pivot) || r.pivot.length !== 2) throw new Error('physicsMoved: rotation.pivot must be two finite world coordinates');
-      x = finite(r.pivot[0], 'rotation.pivot[0]'); y = finite(r.pivot[1], 'rotation.pivot[1]');
-    }
-    // Validate even zero/before-play calls, then preserve the exact no-op path.
-    if (names.length === 0 || (degrees === undefined ? x === 0 && y === 0 : degrees === 0)) return;
+    const resolved = resolveMotion(this.view, scope, motion);
+    if (resolved === null) return;
+    const { names, x, y, degrees } = resolved;
     const live = this.stepper();
     if (live === null) return;
     if (degrees === undefined) live.physicsTranslate(x, y, names);
@@ -1471,17 +944,7 @@ export class RigPlayer {
       return;
     }
     const steps = Math.floor(time / this.seekStep);
-    while (cache.frontierSteps < steps) {
-      const raw = cache.frontier.step(this.seekStep);
-      cache.frontierSteps++;
-      if (cache.frontierSteps <= SEEK_FINE_STEP_LIMIT || cache.frontierSteps % SEEK_COARSE_STRIDE === 0) {
-        cache.grid.set(cache.frontierSteps, {
-          state: captureStepperState(cache.frontier),
-          rawPose: raw,
-          parameters: this.readParameters(cache.frontier),
-        });
-      }
-    }
+    extendGrid(cache, steps, this.seekStep, live => this.readParameters(live));
     let parameters: ReadonlyMap<string, PhysicsParameterRead>;
     const gridHit = cache.grid.get(steps);
     if (gridHit !== undefined) {
@@ -1504,11 +967,7 @@ export class RigPlayer {
     if (this.rawPose !== null) this.setRawPose(this.rawPose);
     this.heldParameters = parameters;
     if (this.rawPose !== null && this.pose !== null) {
-      if (cache.exact.size >= SEEK_EXACT_LIMIT) {
-        const oldest = cache.exact.keys().next().value;
-        if (oldest !== undefined) cache.exact.delete(oldest);
-      }
-      cache.exact.set(time, {
+      rememberExact(cache, time, {
         state: captureStepperState(stepper),
         rawPose: this.rawPose,
         pose: this.pose,
@@ -1971,90 +1430,7 @@ export class RigPlayer {
   private handOverPhysics(changed: ReadonlySet<string>, mode: 'carry' | 'reset'): void {
     const stepper = this.tracks ?? this.track;
     if (stepper === null || this.pose === null || this.rawPose === null) return;
-    if (changed.size === 0) return;
-    const parentOf = new Map(this.view.bones.map((b) => [b.name, b.parent]));
-    /** The deepest changed bone on the way from `bone` to the root (itself included). */
-    const anchorOf = (bone: string): string | undefined => {
-      for (let b: string | undefined = bone; b !== undefined; b = parentOf.get(b)) if (changed.has(b)) return b;
-      return undefined;
-    };
-    const ctx = physicsContextOf(stepper);
-    const affected: Array<{ name: string; anchor: string }> = [];
-    for (const c of this.view.constraints) {
-      if (c.kind !== 'physics') continue;
-      const bone = (c.record as { bone?: string } | undefined)?.bone;
-      const anchor = bone === undefined ? undefined : anchorOf(bone);
-      if (anchor === undefined) continue;
-      const state = ctx.states.get(c.name);
-      // A constraint not updated yet, or pending, takes its bone as it finds it on its next update.
-      if (state === undefined || state.pending) continue;
-      affected.push({ name: c.name, anchor });
-    }
-    if (affected.length === 0) return;
-    if (mode === 'reset') {
-      for (const { name } of affected) {
-        const s = ctx.states.get(name) as PhysicsStateInternal;
-        s.remaining = 0;
-        s.lastTime = ctx.time;
-        s.pending = true;
-        s.xOffset = s.xLag = s.xVelocity = 0;
-        s.yOffset = s.yLag = s.yVelocity = 0;
-        s.rotateOffset = s.rotateLag = s.rotateVelocity = 0;
-        s.scaleOffset = s.scaleLag = s.scaleVelocity = 0;
-      }
-      return;
-    }
-    // carry: W_old from the held pose, W_new from a trial step(0) under the new drawn rotations, undone.
-    const anchors = new Set(affected.map((a) => a.anchor));
-    const worlds = (pose: RawPose): Map<string, RawPose['bones'][number]> => {
-      const out = new Map<string, RawPose['bones'][number]>();
-      for (const b of pose.bones) if (anchors.has(b.name)) out.set(b.name, b);
-      return out;
-    };
-    const old = worlds(this.rawPose);
-    const snapshot = captureStepperState(stepper);
-    const now = worlds(stepper.step(0));
-    // The restore puts copies back: the states are read again by name below.
-    restoreStepperState(stepper, snapshot);
-    const maps = new Map<string, readonly [number, number, number, number, number, number]>();
-    for (const anchor of anchors) {
-      const o = old.get(anchor);
-      const n = now.get(anchor);
-      if (o === undefined || n === undefined) continue;
-      if (this.carryPlant) {
-        maps.set(anchor, [1, 0, 0, 1, 0, 0]);
-        continue;
-      }
-      // M = W_new ∘ W_old⁻¹, as [a, b, c, d, x, y].
-      const det = o.a * o.d - o.b * o.c;
-      // A zero-scale anchor has no inverse: its chains are left as they are, as without the option, rather than written NaN.
-      if (!Number.isFinite(det) || det === 0) continue;
-      const ia = o.d / det;
-      const ib = -o.b / det;
-      const ic = -o.c / det;
-      const id = o.a / det;
-      const a = n.a * ia + n.b * ic;
-      const b = n.a * ib + n.b * id;
-      const c = n.c * ia + n.d * ic;
-      const d = n.c * ib + n.d * id;
-      maps.set(anchor, [a, b, c, d, n.worldX - (a * o.worldX + b * o.worldY), n.worldY - (c * o.worldX + d * o.worldY)]);
-    }
-    const states = physicsContextOf(stepper).states;
-    for (const { name, anchor } of affected) {
-      const m = maps.get(anchor);
-      const s = states.get(name);
-      if (m === undefined || s === undefined) continue;
-      const [a, b, c, d, x, y] = m;
-      const ux = s.ux;
-      s.ux = a * ux + b * s.uy + x;
-      s.uy = c * ux + d * s.uy + y;
-      const cx = s.cx;
-      s.cx = a * cx + b * s.cy + x;
-      s.cy = c * cx + d * s.cy + y;
-      const tx = s.tx;
-      s.tx = a * tx + b * s.ty;
-      s.ty = c * tx + d * s.ty;
-    }
+    transferPhysics(stepper, this.view, this.rawPose, changed, mode, this.carryPlant);
   }
 
   /**
@@ -2173,28 +1549,7 @@ export class RigPlayer {
    */
   private activate(sets: readonly RigSet[], physics?: 'carry' | 'reset', ease = 0): void {
     this.oracle('attachment sets');
-    for (let i = 0; i < sets.length; i++) {
-      for (let j = 0; j < i; j++) {
-        const other = this.touched(sets[j]);
-        for (const slot of this.touched(sets[i])) {
-          if (other.has(slot)) {
-            throw new Error(
-              `sets ${JSON.stringify(sets[j].name)} and ${JSON.stringify(sets[i].name)} both touch slot ${JSON.stringify(slot)}; ` +
-                'active sets must cover and hide disjoint slots',
-            );
-          }
-        }
-        const otherDrawn = sets[j].drawn;
-        for (const bone of Object.keys(sets[i].drawn ?? {})) {
-          if (otherDrawn !== undefined && bone in otherDrawn) {
-            throw new Error(
-              `sets ${JSON.stringify(sets[j].name)} and ${JSON.stringify(sets[i].name)} both pose bone ${JSON.stringify(bone)}; ` +
-                'active sets must draw disjoint bones',
-            );
-          }
-        }
-      }
-    }
+    assertDisjoint(sets, set => this.touched(set));
     const drawnBefore = this.activeSet?.drawn;
     const shownBefore = this.shownSet();
     this.activeList = this.setList.filter((s) => sets.includes(s));
@@ -2309,25 +1664,7 @@ export class RigPlayer {
    * until called. An unknown bone is refused by name.
    */
   bone(name: string): BoneWorld {
-    const pose = this.posed();
-    for (const bone of pose.bones) {
-      if (bone.name !== name) continue;
-      return {
-        name,
-        active: bone.active,
-        x: bone.worldX,
-        y: bone.worldY,
-        a: bone.a,
-        b: bone.b,
-        c: bone.c,
-        d: bone.d,
-        rotationX: bone.rotationX,
-        rotationY: bone.rotationY,
-        scaleX: bone.scaleX,
-        scaleY: bone.scaleY,
-      };
-    }
-    throw new Error(`no bone named ${JSON.stringify(name)} in this document (bones: ${pose.bones.map((b) => b.name).join(', ')})`);
+    return boneWorld(this.posed(), name);
   }
 
   /**
@@ -2341,31 +1678,7 @@ export class RigPlayer {
    */
   bounds(): PoseBounds | null {
     const frame = this.runtimeFrames !== null ? this.posedFrame() : this.pose === null ? frameOf(this.source, this.posed(), this.color, this.draws) : this.posedFrame();
-    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-    for (const slot of frame.order) {
-      const points = slot.kind === 'region' ? slot.corners : slot.vertices;
-      let lo = -Infinity, lb = -Infinity, hi = Infinity, hb = Infinity;
-      if (slot.clip && !slot.clip.inverse) {
-        const c = slot.clip.polygon;
-        lo = Infinity; lb = Infinity; hi = -Infinity; hb = -Infinity;
-        for (let i = 0; i < c.length; i += 2) {
-          if (c[i] < lo) lo = c[i];
-          if (c[i] > hi) hi = c[i];
-          if (c[i + 1] < lb) lb = c[i + 1];
-          if (c[i + 1] > hb) hb = c[i + 1];
-        }
-      }
-      for (let i = 0; i < points.length; i += 2) {
-        const x = Math.min(Math.max(points[i], lo), hi);
-        const y = Math.min(Math.max(points[i + 1], lb), hb);
-        if (x < minX) minX = x;
-        if (x > maxX) maxX = x;
-        if (y < minY) minY = y;
-        if (y > maxY) maxY = y;
-      }
-    }
-    if (minX === Infinity) return null;
-    return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+    return frameBounds(frame);
   }
 
   /** The pose the reads above see: the track's, or the setup pose before `play` (posed once). */
@@ -2683,47 +1996,15 @@ export class RigPlayer {
   private dispatch(pose: RawPose, before: ReadonlyArray<TrackEntryView | null>, tracks: LiveTracks): void {
     const after: Array<TrackEntryView | null> = [];
     for (let t = 0; t < this.trackCount; t++) after.push(tracks.current(t));
-    const same = (b: TrackEntryView | null, a: TrackEntryView | null): boolean =>
-      b !== null && a !== null && b.animation === a.animation && b.loop === a.loop && a.trackTime >= b.trackTime;
 
     if (this.listeners.event.size > 0 && pose.events.length > 0) {
-      // Attribute by count: what each track's current entry fired over the step.
-      const counts: number[] = [];
-      let total = 0;
-      for (let t = 0; t < this.trackCount; t++) {
-        const a = after[t];
-        const b = before[t];
-        let n = 0;
-        if (a !== null && a.animation !== null) {
-          const keys = this.view.animations.find((anim) => anim.name === a.animation)?.timelines.events ?? [];
-          if (keys.length > 0) {
-            const last = same(b, a) ? (b as TrackEntryView).animationTime : -1;
-            n = eventsFired(keys, last, a.animationTime, undefined, a.animationTime < last).length;
-          }
-        }
-        counts.push(n);
-        total += n;
-      }
-      const attributed = total === pose.events.length;
-      let track = 0;
-      let left = counts[0] ?? 0;
-      for (const [name, time, int, float, string] of pose.events) {
-        if (attributed) {
-          while (left === 0 && track < counts.length - 1) {
-            track++;
-            left = counts[track];
-          }
-          left--;
-        }
-        const event: RigEvent = attributed ? { name, time, int, float, string, track } : { name, time, int, float, string };
-        for (const listener of this.listeners.event) listener(event);
-      }
+      dispatchTrackEvents(this.view, pose, before, after, this.listeners.event);
     }
     if (this.listeners.complete.size > 0) {
       for (let t = 0; t < this.trackCount; t++) {
         const a = after[t];
         const b = before[t];
-        if (!same(b, a) || a === null || a.animation === null) continue;
+        if (!sameEntry(b, a) || a === null || a.animation === null) continue;
         const d = a.duration;
         const cycles = d > 0 ? Math.floor(a.trackTime / d) : Infinity;
         const was = d > 0 ? Math.floor((b as TrackEntryView).trackTime / d) : -Infinity;
