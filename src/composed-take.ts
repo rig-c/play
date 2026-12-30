@@ -637,7 +637,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
   if (!Number.isFinite(options.transitionMs ?? DEFAULT_TRANSITION_MS) || !(transitionSeconds > 0)) {
     throw new ComposedTakeError('COMPOSED_INVALID_DISPLACEMENT', 'transitionMs must be positive and finite');
   }
-  const report = sceneReportUrl === undefined ? undefined : await fetchSceneReport(sceneReportUrl, phaseEnabled, refuseSceneCamera, ComposedTakeError);
+  const report = sceneReportUrl === undefined ? undefined : await fetchSceneReport(sceneReportUrl, phaseEnabled, refuseSceneCamera, error => error instanceof ComposedTakeError);
   const digest = sceneReportUrl === undefined ? null : sceneCameraModelDigest(report, refuseSceneCamera);
   if (digest === null && loop !== true) throw new ComposedTakeError('COMPOSED_LOOP_REQUIRED', 'declare the existing take as loop: true');
   let sha256 = '';
@@ -708,7 +708,8 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     const scene = createScenePlayback({
       initial, hoverHold, phaseEnabled, transitionSeconds, assets, report, bound,
       sampledBackdrop: driftEvidence?.backdrop, planes, backdropPlane, dialBones, cameraFor, phaseUnavailable,
-      isHovering: () => hover !== undefined, pointerPhase: () => phasePointerX, ErrorType: ComposedTakeError,
+      isHovering: () => hover !== undefined, pointerPhase: () => phasePointerX,
+      refuse(code, detail) { throw new ComposedTakeError(code, detail); },
     });
     scene.configureScene(initial, initialAnimation, loop, 0, true, true);
     let turnInput = { weight: 0, pointer: NEUTRAL };
