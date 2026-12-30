@@ -1,14 +1,13 @@
 import {
   checkSceneCameraReportSize, decodeSceneCameraReport, SCENE_CAMERA_REPORT_MAX_BYTES, type SceneCameraRefusal,
 } from '../scene-camera.js';
-import type { ComposedTakeError } from '../composed-take.js';
 
 type RefuseSceneCamera = (code: SceneCameraRefusal, detail: string, cause?: unknown) => never;
 
 /** @internal */
 export async function fetchSceneReport(
   url: string, observePhaseKeyTimes: boolean,
-  refuseSceneCamera: RefuseSceneCamera, ErrorType: typeof ComposedTakeError,
+  refuseSceneCamera: RefuseSceneCamera, isTakeError: (error: unknown) => boolean,
 ): Promise<unknown> {
   if (typeof url !== 'string' || !url.trim()) {
     return refuseSceneCamera('SCENE_CAMERA_REPORT_INVALID', 'expected a scene report URL');
@@ -43,7 +42,7 @@ export async function fetchSceneReport(
     }
     return decodeSceneCameraReport(bytes.subarray(0, total), refuseSceneCamera, observePhaseKeyTimes);
   } catch (error) {
-    if (error instanceof ErrorType) throw error;
+    if (isTakeError(error)) throw error;
     return refuseSceneCamera('SCENE_CAMERA_REPORT_INVALID', `could not read the scene report at ${url}`, error);
   }
 }

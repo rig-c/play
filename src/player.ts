@@ -1,21 +1,59 @@
-import { type CompiledDocument, type LiveTrack, type LiveTracks, type LocalAdjust as CoreLocalAdjust, openTrack, openTracks, physicsClockStep, poseRawSetup, type RawPose, type TrackEntryView, underNoSkin, underSkin } from '@rig-c/core/core';
+import { type CompiledDocument, type LiveTrack, type LiveTracks, type LocalAdjust as CoreLocalAdjust, physicsClockStep, poseRawSetup, type RawPose, type TrackEntryView, underNoSkin, underSkin } from '@rig-c/core/core';
 import type { RuntimeModel } from '@rig-c/core/runtime';
-import { checkedLiveFrame, oracleLiveFrame, RuntimeFrames, type LiveFrame } from './liveFrame.js';
+import { checkedLiveFrame, RuntimeFrames, type LiveFrame } from './liveFrame.js';
 import { CanvasRenderer } from './CanvasRenderer.js';
 import { DomRenderer, type MeshBackend } from './DomRenderer.js';
 import type { ModelAssets, ReadDocument, RigSet } from './loadModel.js';
 import { type FrameSource, frameOf, frameSource, type PosedFrame } from './posedFrame.js';
 import { boneWorld, frameBounds } from './player/geometry.js';
-import { resolveMotion, transferPhysics } from './player/physics.js';
+import { transferPhysics } from './player/physics.js';
 import { createRenderer } from './player/renderer.js';
-import { runtimeAnimationRefusal, runtimeAnimationTime, selectRuntimeModel } from './player/runtime.js';
-import { createSeekCache, replayClock, replaySteps, type SeekCache, seekPose } from './player/seek.js';
-import {
-  applyEasedLocals, applySetToPose, assertDisjoint, composeSets, createEase, drawnChanged, drawnLocals,
-  easeRotation, poseWithDrawnLocals, type SetEase, setEaseOption, setPhysicsOption, touchedBySet,
-} from './player/sets.js';
-import { collectSlotIdentities, predicateOf, selectSlots, timelineClearsSlot } from './player/slots.js';
-import { currentEntry, dispatchCompletion, dispatchRuntimeEvents, dispatchSingleEvents, dispatchTrackCompletions, dispatchTrackEvents } from './player/tracks.js';
+import { replaySteps, type SeekCache } from './player/seek.js';
+import { applyEasedLocals, easeRotation, poseWithDrawnLocals, type SetEase } from './player/sets.js';
+import { selectSlots, timelineClearsSlot } from './player/slots.js';
+import { currentEntry } from './player/tracks.js';
+import * as playback from './player/playback.js';
+import * as physics from './player/motion.js';
+import * as replay from './player/replay.js';
+import * as frames from './player/frames.js';
+import * as posing from './player/posing.js';
+import * as activation from './player/activation.js';
+import type { PlayerState } from './player/state.js';
+
+// A live view, never a copy: callbacks can re-enter the player mid-step.
+// Check every internal key in both directions before bridging private visibility.
+type StateFields = Pick<RigPlayer, keyof RigPlayer & keyof PlayerState> & {
+  view: RigPlayer['view']; source: RigPlayer['source']; read: RigPlayer['read']; skinName: RigPlayer['skinName'];
+  seekStep: RigPlayer['seekStep']; env: RigPlayer['env']; track: RigPlayer['track']; tracks: RigPlayer['tracks'];
+  animation: RigPlayer['animation']; loop: RigPlayer['loop']; trackCount: RigPlayer['trackCount']; trackMode: RigPlayer['trackMode'];
+  beyondBase: RigPlayer['beyondBase']; paused: RigPlayer['paused']; holding: RigPlayer['holding']; heldClockStep: RigPlayer['heldClockStep'];
+  heldPlant: RigPlayer['heldPlant']; clockHook: RigPlayer['clockHook']; pose: RigPlayer['pose']; rawPose: RigPlayer['rawPose'];
+  setup: RigPlayer['setup']; seekCache: RigPlayer['seekCache']; poseGeneration: RigPlayer['poseGeneration'];
+  runtimeModel: RigPlayer['runtimeModel']; runtimeFrames: RigPlayer['runtimeFrames']; runtimeReadback: RigPlayer['runtimeReadback'];
+  runtimeCompletionClock: RigPlayer['runtimeCompletionClock']; poserLabel: RigPlayer['poserLabel']; oracleOnly: RigPlayer['oracleOnly'];
+  liveChecks: RigPlayer['liveChecks']; liveDisposed: RigPlayer['liveDisposed']; cachedIdentity: RigPlayer['cachedIdentity'];
+  cachedIdentityGen: RigPlayer['cachedIdentityGen']; setList: RigPlayer['setList']; setsByName: RigPlayer['setsByName'];
+  activeList: RigPlayer['activeList']; activeSet: RigPlayer['activeSet']; touchedSets: RigPlayer['touchedSets'];
+  drawnPose: RigPlayer['drawnPose']; easing: RigPlayer['easing']; lastStep: RigPlayer['lastStep']; easePlant: RigPlayer['easePlant'];
+  adjustFn: RigPlayer['adjustFn']; physicsPatches: RigPlayer['physicsPatches']; heldParameters: RigPlayer['heldParameters'];
+  slotFilter: RigPlayer['slotFilter']; draws: RigPlayer['draws']; adjustHook: RigPlayer['adjustHook']; adjustLocals: RigPlayer['adjustLocals'];
+  listeners: RigPlayer['listeners']; compose: RigPlayer['compose']; setRawPose: RigPlayer['setRawPose'];
+  requirePhysicsTrack: RigPlayer['requirePhysicsTrack']; readParameters: RigPlayer['readParameters'];
+  applyPhysicsParameters: RigPlayer['applyPhysicsParameters']; initializeSingle: RigPlayer['initializeSingle']; heldStep: RigPlayer['heldStep'];
+  seekWithEnvironment: RigPlayer['seekWithEnvironment']; clearSeekCache: RigPlayer['clearSeekCache'];
+  ensureSeekCache: RigPlayer['ensureSeekCache']; openReplay: RigPlayer['openReplay']; reopen: RigPlayer['reopen'];
+  stepper: RigPlayer['stepper']; applyEnvironment: RigPlayer['applyEnvironment']; stepTo: RigPlayer['stepTo'];
+  replaySteps: RigPlayer['replaySteps']; namedSet: RigPlayer['namedSet']; reposeDrawn: RigPlayer['reposeDrawn'];
+  drawnSetup: RigPlayer['drawnSetup']; touched: RigPlayer['touched']; handOverPhysics: RigPlayer['handOverPhysics'];
+  shownSet: RigPlayer['shownSet']; easedLocal: RigPlayer['easedLocal']; startEase: RigPlayer['startEase']; swapsNow: RigPlayer['swapsNow'];
+  advanceEase: RigPlayer['advanceEase']; activate: RigPlayer['activate']; posed: RigPlayer['posed']; selectRuntime: RigPlayer['selectRuntime'];
+  tryRuntimePlay: RigPlayer['tryRuntimePlay']; applyRuntimeTime: RigPlayer['applyRuntimeTime']; oracle: RigPlayer['oracle'];
+  checkedFrame: RigPlayer['checkedFrame']; isSlotKeyedNullByTimeline: RigPlayer['isSlotKeyedNullByTimeline'];
+  dispatchSingle: RigPlayer['dispatchSingle']; dispatch: RigPlayer['dispatch'];
+};
+function state(player: PlayerState extends StateFields ? RigPlayer : never): PlayerState {
+  return player as unknown as StateFields;
+}
 
 /**
  * Plays a rig built by `rigc build` on a DOM root.
@@ -93,9 +131,6 @@ export type PhysicsMotionScope = { bone: string } | { subtree: string } | { cons
 export type PhysicsMotion =
   | { translation: { x: number; y: number } }
   | { rotation: { degrees: number; pivot: readonly [number, number] } };
-
-/** The runtime's start values — spine-core 4.3.13's `Skeleton` defaults. */
-const DEFAULT_ENVIRONMENT: RigEnvironment = Object.freeze({ wind: Object.freeze([1, 0] as const), gravity: Object.freeze([0, 1] as const) });
 
 export interface RigEvent {
   name: string;
@@ -364,14 +399,11 @@ export class RigPlayer {
    * caller's to read and set. A `DomRenderer` in the DOM mode, a
    * `CanvasRenderer` in the canvas mode; a new object after `mode` changes.
    */
-  get renderer(): DomRenderer | CanvasRenderer {
-    return this.active;
-  }
+  get renderer(): DomRenderer | CanvasRenderer { return this.active; }
   /** Multiplies every step. 0 holds the pose (nothing is re-posed); negative is refused by the track. */
   timeScale = 1;
   /** The player's whole-rig colour, r g b a — multiplied into every slot's tint. Not a document value. */
   color: [number, number, number, number] = [1, 1, 1, 1];
-
   private active: DomRenderer | CanvasRenderer;
   private readonly root: HTMLElement;
   private readonly assets: ModelAssets;
@@ -459,13 +491,11 @@ export class RigPlayer {
   private draws: (slot: string) => boolean = () => true;
   /** Reads the current `adjust` and set ease during live evaluation. */
   private readonly adjustHook: CoreLocalAdjust = (locals, ctx) => this.adjustLocals(locals, ctx, this.easing);
-
   private adjustLocals(locals: Parameters<CoreLocalAdjust>[0], ctx: Parameters<CoreLocalAdjust>[1], easing: SetEase | null): void {
     if (easing !== null) this.applyEase(easing, locals);
     else if (this.drawnPose !== null) for (const [bone, rotation] of this.drawnPose) locals.bone(bone).rotation = rotation;
     if (this.adjustFn !== null) this.adjustFn(locals, ctx);
   }
-
   private readonly listeners = {
     event: new Set<Listener<RigEvent>>(),
     complete: new Set<Listener<RigComplete>>(),
@@ -503,10 +533,7 @@ export class RigPlayer {
    * assets, `pixelRatio` and `clipping` carry over, and the pose the player
    * holds is drawn again at once.
    */
-  get mode(): RenderMode {
-    return this.active instanceof CanvasRenderer ? 'canvas' : 'dom';
-  }
-
+  get mode(): RenderMode { return this.active instanceof CanvasRenderer ? 'canvas' : 'dom'; }
   set mode(mode: RenderMode) {
     if (mode !== 'dom' && mode !== 'canvas') throw new Error(`mode must be 'dom' or 'canvas', got ${String(mode)}`);
     if (mode === this.mode) return;
@@ -518,20 +545,11 @@ export class RigPlayer {
     this.active = next;
     this.draw();
   }
-
-  private create(mode: RenderMode): DomRenderer | CanvasRenderer {
-    return createRenderer(mode, this.root, this.assets, this.meshBackend);
-  }
-
+  private create(mode: RenderMode): DomRenderer | CanvasRenderer { return createRenderer(mode, this.root, this.assets, this.meshBackend); }
   /** What track 0 plays, or null before `play` and after a `clear` of track 0 has mixed out. */
-  get current(): string | null {
-    return this.tracks !== null ? (this.tracks.current(0)?.animation ?? null) : this.animation;
-  }
-
+  get current(): string | null { return this.tracks !== null ? (this.tracks.current(0)?.animation ?? null) : this.animation; }
   /** The player's time — the running sum of the steps since `play` (or the last `seek`). */
-  get time(): number {
-    return this.runtimeFrames?.pose.trackTime ?? this.tracks?.trackTime ?? this.track?.trackTime ?? 0;
-  }
+  get time(): number { return this.runtimeFrames?.pose.trackTime ?? this.tracks?.trackTime ?? this.track?.trackTime ?? 0; }
 
   /**
    * Plays `name` on a track — track 0 by default, which is what `play(name)`
@@ -545,38 +563,7 @@ export class RigPlayer {
    * not mix — a constraint, a sequence, the draw order, a path's deform — is
    * refused here, by name, in the core's words.
    */
-  play(name: string, options: PlayOptions = {}): void {
-    const track = options.track ?? 0;
-    const loop = options.loop ?? true;
-    const mix = options.mix ?? 0;
-    const alpha = options.alpha ?? 1;
-    const additive = options.additive ?? false;
-    this.paused = false;
-    this.holding = false;
-    this.clearSeekCache();
-    const plain = track === 0 && mix === 0 && alpha === 1 && !additive;
-    if (!plain) this.beyondBase = true;
-    if (this.tracks === null && plain && !this.trackMode) {
-      if (this.tryRuntimePlay(name, loop)) return;
-      this.oracle('animation not supported by the runtime');
-      // A plain play on track 0: the single live track, reopened at the
-      // animation's first pose with the physics reset there.
-      this.animation = name;
-      this.loop = loop;
-      this.track = openTrack(this.view, name, { loop, reset: 'animation', adjust: this.adjustHook, clock: this.clockHook });
-      this.setRawPose(this.initializeSingle(this.track));
-      this.applyEnvironment(this.track);
-      return;
-    }
-    const tracks = this.compose();
-    tracks.setAnimation(track, name, { loop, mixDuration: mix, alpha, additive });
-    this.trackCount = Math.max(this.trackCount, track + 1);
-    if (track === 0) {
-      this.animation = name;
-      this.loop = loop;
-    }
-    this.setRawPose(tracks.step(0));
-  }
+  play(name: string, options: PlayOptions = {}): void { playback.play(state(this), name, options); }
 
   /**
    * Queues `name` after the last entry on `track` (`QueueOptions`): with
@@ -584,29 +571,14 @@ export class RigPlayer {
    * `mix`, so a one-shot hands over to it across a mix; on an empty track it
    * is set. Before any `play`, the tracks are opened for it.
    */
-  queue(name: string, options: QueueOptions = {}): void {
-    const track = options.track ?? 0;
-    this.beyondBase = true;
-    this.clearSeekCache();
-    const tracks = this.compose();
-    tracks.addAnimation(track, name, { loop: options.loop ?? true, mixDuration: options.mix ?? 0, delay: options.delay ?? 0, alpha: options.alpha ?? 1, additive: options.additive ?? false });
-    this.trackCount = Math.max(this.trackCount, track + 1);
-    this.setRawPose(tracks.step(0));
-  }
+  queue(name: string, options: QueueOptions = {}): void { playback.queue(state(this), name, options); }
 
   /**
    * Mixes `track` out to nothing over `mix` seconds — the layer or one-shot
    * gone and the tracks below showing through. Track 0 cleared shows the
    * setup pose. The pose the player holds is re-posed at once.
    */
-  clear(track = 0, options: { mix?: number } = {}): void {
-    this.beyondBase = true;
-    this.clearSeekCache();
-    const tracks = this.compose();
-    tracks.setEmptyAnimation(track, options.mix ?? 0);
-    this.trackCount = Math.max(this.trackCount, track + 1);
-    this.setRawPose(tracks.step(0));
-  }
+  clear(track = 0, options: { mix?: number } = {}): void { playback.clear(state(this), track, options); }
 
   /**
    * Queues a mix out to nothing after the last entry on `track`, over `mix`
@@ -614,14 +586,7 @@ export class RigPlayer {
    * completes, so a one-shot queued this way plays once and fades out over
    * its last `mix` seconds.
    */
-  queueClear(track = 0, options: { mix?: number; delay?: number } = {}): void {
-    this.beyondBase = true;
-    this.clearSeekCache();
-    const tracks = this.compose();
-    tracks.addEmptyAnimation(track, options.mix ?? 0, options.delay ?? 0);
-    this.trackCount = Math.max(this.trackCount, track + 1);
-    this.setRawPose(tracks.step(0));
-  }
+  queueClear(track = 0, options: { mix?: number; delay?: number } = {}): void { playback.queueClear(state(this), track, options); }
 
   /**
    * Sets the weight of `track`'s current entry, from 0 to 1, from the next pose
@@ -630,23 +595,11 @@ export class RigPlayer {
    * track playing nothing, or a weight outside 0..1, is refused in the core's
    * words. On the single track this composes: the player moves onto the tracks.
    */
-  setAlpha(track: number, alpha: number): void {
-    this.beyondBase = true;
-    this.clearSeekCache();
-    const tracks = this.compose();
-    tracks.setAlpha(track, alpha);
-    this.setRawPose(tracks.step(0));
-  }
-
+  setAlpha(track: number, alpha: number): void { playback.setAlpha(state(this), track, alpha); }
   /** `track`'s current entry, or null where it plays nothing (and before `play`). */
-  entry(track = 0): TrackEntry | null {
-    return currentEntry(track, this.animation, this.loop, this.runtimeFrames, this.tracks, this.track);
-  }
-
+  entry(track = 0): TrackEntry | null { return currentEntry(track, this.animation, this.loop, this.runtimeFrames, this.tracks, this.track); }
   /** Whether the player is composed: on the live tracks rather than the single track. */
-  get composed(): boolean {
-    return this.tracks !== null;
-  }
+  get composed(): boolean { return this.tracks !== null; }
 
   /**
    * The live tracks, opened by the first composing call (or by the first
@@ -658,35 +611,9 @@ export class RigPlayer {
    * hand-over of a live track's state, so that replay costs one pose per
    * `seekStep` of time played — which `tracks: true` avoids entirely.
    */
-  private compose(): LiveTracks {
-    this.oracle('track composition');
-    if (this.tracks !== null) return this.tracks;
-    this.clearSeekCache();
-    const tracks = openTracks(this.view, { reset: 'animation', adjust: this.adjustHook, clock: this.clockHook });
-    const single = this.track;
-    const time = single?.trackTime ?? 0;
-    if (single !== null && this.animation !== null) {
-      tracks.setAnimation(0, this.animation, { loop: this.loop, mixDuration: 0 });
-      this.trackCount = 1;
-    }
-    this.tracks = tracks;
-    this.track = null;
-    this.setRawPose(tracks.start());
-    this.applyPhysicsParameters(tracks);
-    this.applyEnvironment(tracks);
-    if (time > 0) this.stepTo(time);
-    return tracks;
-  }
-
+  private compose(): LiveTracks { return playback.compose(state(this)); }
   /** Stores `raw` and applies the shown set (`activeSet`, or before an ease's swap the composition it eases from). Zero work when none. */
-  private setRawPose(raw: RawPose, set = this.shownSet()): void {
-    const pose = set === null ? raw : applySetToPose(this.view, raw, set);
-    this.rawPose = raw;
-    this.heldParameters = null;
-    this.pose = pose;
-    this.poseGeneration++;
-    this.cachedIdentity = null;
-  }
+  private setRawPose(raw: RawPose, set = this.shownSet()): void { playback.setRawPose(state(this), raw, set); }
 
   /**
    * Sets a named physics constraint's pending patch, after keyed/slider values
@@ -694,45 +621,18 @@ export class RigPlayer {
    * Unknown names/kinds/fields and non-finite values are refused atomically by
    * the core. Requires a live track (call play/queue first).
    */
-  setPhysicsParameters(name: string, patch: PhysicsParameterPatch): void {
-    const live = this.requirePhysicsTrack('setPhysicsParameters', name);
-    live.setPhysicsParameters(name, patch);
-    const standing = live.readPhysicsParameters(name).override;
-    if (standing !== null) this.physicsPatches.set(name, standing);
-    this.clearSeekCache();
-  }
-
+  setPhysicsParameters(name: string, patch: PhysicsParameterPatch): void { physics.setPhysicsParameters(state(this), name, patch); }
   /** Pending override and the held pose's last active evaluation, detached. Does not evaluate a pose. */
-  readPhysicsParameters(name: string): PhysicsParameterRead {
-    const read = this.requirePhysicsTrack('readPhysicsParameters', name).readPhysicsParameters(name);
-    if (this.heldParameters === null) return read;
-    const effective = this.heldParameters.get(name)?.effective ?? null;
-    return { override: read.override, effective: effective === null ? null : { ...effective } };
-  }
-
+  readPhysicsParameters(name: string): PhysicsParameterRead { return physics.readPhysicsParameters(state(this), name); }
   /** Removes only the patch; authored values resume next evaluation. Physics history is retained. */
-  clearPhysicsParameters(name: string): void {
-    this.requirePhysicsTrack('clearPhysicsParameters', name).clearPhysicsParameters(name);
-    this.physicsPatches.delete(name);
-    this.clearSeekCache();
-  }
-
-  private requirePhysicsTrack(operation: string, name: string): LiveTrack | LiveTracks {
-    const live = this.stepper();
-    if (live === null) throw new Error(`${operation}(${JSON.stringify(name)}) before play: no live track`);
-    return live;
-  }
-
+  clearPhysicsParameters(name: string): void { physics.clearPhysicsParameters(state(this), name); }
+  private requirePhysicsTrack(operation: string, name: string): LiveTrack | LiveTracks { return physics.requirePhysicsTrack(state(this), operation, name); }
   /** No private parameter state is copied into the core's seek snapshots. */
   private readParameters(live: LiveTrack | LiveTracks): ReadonlyMap<string, PhysicsParameterRead> {
     return new Map(this.view.constraints.filter((c) => c.kind === 'physics')
       .map((c) => [c.name, live.readPhysicsParameters(c.name)]));
   }
-
-  private applyPhysicsParameters(live: LiveTrack | LiveTracks): void {
-    for (const [name, patch] of this.physicsPatches) live.setPhysicsParameters(name, patch);
-  }
-
+  private applyPhysicsParameters(live: LiveTrack | LiveTracks): void { for (const [name, patch] of this.physicsPatches) live.setPhysicsParameters(name, patch); }
   /** Like the environment, standing patches are pending after the ordinary first pose; no extra evaluation. */
   private initializeSingle(live: LiveTrack): RawPose {
     this.applyPhysicsParameters(live);
@@ -753,24 +653,7 @@ export class RigPlayer {
    * environment as it stands (no history is kept). `seek` accepts a schedule
    * for that replay alone. Returns the environment now standing.
    */
-  environment(environment?: Partial<RigEnvironment> | null): RigEnvironment {
-    if (environment === null) {
-      this.env = null;
-      this.clearSeekCache();
-      this.stepper()?.setEnvironment(DEFAULT_ENVIRONMENT);
-    } else if (environment !== undefined) {
-      this.clearSeekCache();
-      const live = this.stepper();
-      if (live) {
-        live.setEnvironment(environment);
-        this.env = live.environment;
-      } else {
-        const base = this.env ?? DEFAULT_ENVIRONMENT;
-        this.env = { wind: environment.wind ?? base.wind, gravity: environment.gravity ?? base.gravity };
-      }
-    }
-    return this.stepper()?.environment ?? this.env ?? DEFAULT_ENVIRONMENT;
-  }
+  environment(environment?: Partial<RigEnvironment> | null): RigEnvironment { return physics.environment(state(this), environment); }
 
   /**
    * The page moved or turned the whole rig since the last step (#121), in the
@@ -782,15 +665,7 @@ export class RigPlayer {
    * root's scale, its y negated). Applies to the next step; before `play`
    * there is nothing to move.
    */
-  moved(motion: { x?: number; y?: number; rotation?: number }): void {
-    if (this.runtimeFrames !== null && Number.isFinite(motion.x ?? 0) && Number.isFinite(motion.y ?? 0) && Number.isFinite(motion.rotation ?? 0)) return;
-    const live = this.stepper();
-    if (!live) return;
-    const x = motion.x ?? 0;
-    const y = motion.y ?? 0;
-    if (x !== 0 || y !== 0) live.physicsTranslate(x, y);
-    if (motion.rotation) live.physicsRotate(0, 0, motion.rotation);
-  }
+  moved(motion: { x?: number; y?: number; rotation?: number }): void { physics.moved(state(this), motion); }
 
   /**
    * Extra apparent motion for selected physics, synchronously before evaluation.
@@ -799,26 +674,11 @@ export class RigPlayer {
    * seek/skin replay or track promotion may consume/discard external history.
    * Writes outside the selection are untouched; solver dependencies still apply.
    */
-  physicsMoved(scope: PhysicsMotionScope, motion: PhysicsMotion): void {
-    const resolved = resolveMotion(this.view, scope, motion);
-    if (resolved === null) return;
-    const { names, x, y, degrees } = resolved;
-    const live = this.stepper();
-    if (live === null) return;
-    if (degrees === undefined) live.physicsTranslate(x, y, names);
-    else live.physicsRotate(x, y, degrees, names);
-    this.clearSeekCache();
-  }
-
+  physicsMoved(scope: PhysicsMotionScope, motion: PhysicsMotion): void { physics.physicsMoved(state(this), scope, motion); }
   /** Stops stepping; `frame` keeps drawing the pose it holds. */
-  pause(): void {
-    this.paused = true;
-  }
-
+  pause(): void { this.paused = true; }
   /** Resumes stepping after `pause`. */
-  resume(): void {
-    this.paused = false;
-  }
+  resume(): void { this.paused = false; }
 
   /**
    * Holds the track time while the physics keeps running (#248). While held,
@@ -834,36 +694,11 @@ export class RigPlayer {
    * still stops everything, held or not; `play` releases the hold, as it
    * releases a pause; `seek` keeps it, and replays the time as it always does.
    */
-  hold(on = true): void {
-    if (on !== true && on !== false) throw new Error(`hold expects true or false, got ${JSON.stringify(on)}`);
-    const releasing = this.holding && !on;
-    this.holding = on;
-    // The planted control replays the time on release, the way a seek-based workaround would.
-    if (releasing && this.heldPlant === 'reset' && this.animation !== null && this.runtimeFrames === null && !this.beyondBase) this.seek(this.time);
-  }
-
+  hold(on = true): void { physics.hold(state(this), on); }
   /** Whether `hold(true)` is in force. */
-  get held(): boolean {
-    return this.holding;
-  }
-
+  get held(): boolean { return this.holding; }
   /** One held step (`hold`): the open track or tracks stepped by 0 while their physics clock moves by `step`. */
-  private heldStep(step: number): void {
-    if (!Number.isFinite(step)) throw new Error(`advance step must be finite, got ${String(step)}`);
-    if (this.heldPlant === 'freeze') return;
-    if (!this.view.constraints.some((constraint) => constraint.kind === 'physics')) return;
-    const live = this.tracks ?? this.track;
-    if (live === null) return;
-    const previous = this.rawPose;
-    this.heldClockStep = step;
-    let raw: RawPose;
-    try {
-      raw = live.step(0);
-    } finally {
-      this.heldClockStep = null;
-    }
-    if (this.rawPose === previous) this.setRawPose(raw);
-  }
+  private heldStep(step: number): void { physics.heldStep(state(this), step); }
 
   /**
    * Moves a single animation on track 0 to `time` with the pose and physics
@@ -879,139 +714,24 @@ export class RigPlayer {
    * environment. A failed replay leaves the held state in place. The runtime
    * poser seeks as usual and does not call `environmentAt`.
    */
-  seek(time: number, environmentAt?: RigEnvironmentSchedule): void {
-    if (this.animation === null) throw new Error('seek before play: no animation is open');
-    if (!(time >= 0) || !Number.isFinite(time)) throw new Error(`seek time must be a finite time at or above 0, got ${String(time)}`);
-    if (this.beyondBase) throw new Error('seek is defined for a single animation on track 0; after a mix, another track, a queue or a clear the player cannot replay to a time — step it forward with frame/advance instead');
-    if (this.runtimeFrames !== null) {
-      // Keep the documented replay clock, including floating-point accumulation.
-      // A direct jump to `time` can differ from the old seek's last pose by ulps.
-      const replayTime = replayClock(time, this.seekStep);
-      this.runtimeFrames.pose.trackTime = replayTime;
-      this.applyRuntimeTime();
-      return;
-    }
-    if (environmentAt !== undefined) {
-      this.seekWithEnvironment(time, environmentAt);
-      return;
-    }
-    // A replay has no history to ease through: an eased switch in flight lands at once.
-    this.easing = null;
-    const cache = this.ensureSeekCache();
-    if (cache === null) return;
-    const stepper = this.tracks ?? this.track!;
-    const previous = this.rawPose;
-    const entry = seekPose(cache, stepper, time, this.seekStep,
-      live => this.readParameters(live), () => this.rawPose === previous,
-      raw => this.activeSet === null ? raw : applySetToPose(this.view, raw, this.activeSet));
-    if (entry === null) return;
-    this.rawPose = entry.rawPose;
-    this.pose = entry.pose;
-    this.heldParameters = entry.parameters;
-    this.poseGeneration++;
-    this.cachedIdentity = null;
-  }
-
-  private seekWithEnvironment(time: number, environmentAt: RigEnvironmentSchedule): void {
-    // Replay with the active set's final locals. Once published, the same track
-    // must also support new eases during live playback.
-    const previous = this.rawPose;
-    let replaying = true;
-    const { stepper, firstPose } = this.openReplay((locals, ctx) => this.adjustLocals(locals, ctx, replaying ? null : this.easing));
-    const standing = stepper.environment;
-    let rawPose = firstPose;
-    this.replaySteps(stepper, time, (dt) => {
-      if (this.rawPose !== previous) return;
-      const environment = environmentAt(stepper.trackTime);
-      if (this.rawPose !== previous) return;
-      stepper.setEnvironment(environment);
-      rawPose = stepper.step(dt);
-    });
-    if (this.rawPose !== previous) return;
-    // A refused stepper cannot accept setEnvironment. Restore only after a
-    // successful replay, then publish the pose and the integrated state.
-    stepper.setEnvironment(standing);
-    this.setRawPose(rawPose, this.activeSet);
-    this.easing = null;
-    replaying = false;
-    if ('first' in stepper) this.track = stepper;
-    else this.tracks = stepper;
-  }
-
-  private clearSeekCache(): void {
-    this.seekCache = null;
-  }
-
-  private ensureSeekCache(): SeekCache | null {
-    const mode = this.tracks !== null ? 'tracks' : 'track';
-    if (this.seekCache !== null && this.seekCache.mode === mode) {
-      return this.seekCache;
-    }
-    if (this.tracks === null && this.track === null) {
-      this.reopen();
-    }
-    const previous = this.rawPose;
-    const { stepper: frontier, firstPose } = this.openReplay();
-    if (this.rawPose !== previous) return null;
-    this.seekCache = createSeekCache(mode, frontier, firstPose, live => this.readParameters(live));
-    return this.seekCache;
-  }
-
+  seek(time: number, environmentAt?: RigEnvironmentSchedule): void { replay.seek(state(this), time, environmentAt); }
+  private seekWithEnvironment(time: number, environmentAt: RigEnvironmentSchedule): void { replay.seekWithEnvironment(state(this), time, environmentAt); }
+  private clearSeekCache(): void { this.seekCache = null; }
+  private ensureSeekCache(): SeekCache | null { return replay.ensureSeekCache(state(this)); }
   /** Opens a separate stepper at pose 0 for a seek, without publishing it. */
-  private openReplay(adjust = this.adjustHook): { stepper: LiveTrack | LiveTracks; firstPose: RawPose } {
-    if (this.tracks !== null) {
-      const tracks = openTracks(this.view, { reset: 'animation', adjust, clock: this.clockHook });
-      tracks.setAnimation(0, this.animation as string, { loop: this.loop, mixDuration: 0 });
-      const firstPose = tracks.start();
-      this.applyPhysicsParameters(tracks);
-      this.applyEnvironment(tracks);
-      return { stepper: tracks, firstPose };
-    }
-    const track = openTrack(this.view, this.animation as string, { loop: this.loop, reset: 'animation', adjust, clock: this.clockHook });
-    const firstPose = this.initializeSingle(track);
-    this.applyEnvironment(track);
-    return { stepper: track, firstPose };
-  }
-
+  private openReplay(adjust = this.adjustHook): { stepper: LiveTrack | LiveTracks; firstPose: RawPose } { return replay.openReplay(state(this), adjust); }
   /** Whatever is open, opened again with track 0's animation as `play` last set it, at pose 0: the single track, or the tracks under `tracks: true`. */
-  private reopen(): void {
-    if (this.tracks !== null) {
-      const tracks = openTracks(this.view, { reset: 'animation', adjust: this.adjustHook, clock: this.clockHook });
-      tracks.setAnimation(0, this.animation as string, { loop: this.loop, mixDuration: 0 });
-      this.trackCount = 1;
-      this.tracks = tracks;
-      this.setRawPose(tracks.start());
-      this.applyPhysicsParameters(tracks);
-      this.applyEnvironment(tracks);
-      return;
-    }
-    this.track = openTrack(this.view, this.animation as string, { loop: this.loop, reset: 'animation', adjust: this.adjustHook, clock: this.clockHook });
-    this.setRawPose(this.initializeSingle(this.track));
-    this.applyEnvironment(this.track);
-  }
-
+  private reopen(): void { replay.reopen(state(this)); }
   /** What is open: the tracks, the single track, or nothing before `play`. */
   private stepper(): LiveTrack | LiveTracks | null {
     this.oracle('oracle track operation');
     return this.tracks ?? this.track;
   }
-
   /** A newly opened track or tracks answer the environment the player stands in; one never set leaves it untouched. */
-  private applyEnvironment(live: LiveTrack | LiveTracks): void {
-    if (this.env !== null) live.setEnvironment(this.env);
-  }
-
+  private applyEnvironment(live: LiveTrack | LiveTracks): void { if (this.env !== null) live.setEnvironment(this.env); }
   /** Steps whatever is open forward to `time` in `seekStep` increments, the last one shorter. */
-  private stepTo(time: number): void {
-    const stepper = this.tracks ?? (this.track as LiveTrack);
-    this.replaySteps(stepper, time, (dt) => { this.rawPose = stepper.step(dt); });
-    if (this.rawPose !== null) this.setRawPose(this.rawPose);
-  }
-
-  private replaySteps(stepper: LiveTrack | LiveTracks, time: number, step: (dt: number) => void): void {
-    replaySteps(stepper, time, this.seekStep, step);
-  }
-
+  private stepTo(time: number): void { replay.stepTo(state(this), time); }
+  private replaySteps(stepper: LiveTrack | LiveTracks, time: number, step: (dt: number) => void): void { replaySteps(stepper, time, this.seekStep, step); }
   /** Adds a listener; returns a function that removes it. */
   on(type: 'event', listener: Listener<RigEvent>): () => void;
   on(type: 'complete', listener: Listener<RigComplete>): () => void;
@@ -1040,77 +760,9 @@ export class RigPlayer {
    * steps (`frame(1/60)`, a capture) shows no spring jump; the animation time,
    * the events and `time` stay on the steps themselves (#103).
    */
-  advance(dt: number): void {
-    if (this.runtimeFrames !== null) {
-      const step = dt * this.timeScale;
-      if (this.paused || !(step > 0)) return;
-      if (!Number.isFinite(step)) throw new Error(`advance step must be finite, got ${String(step)}`);
-      // The runtime poser carries no physics constraint, so a held step has nothing to move.
-      if (this.holding && this.heldPlant !== 'advance') return;
-      const before = this.runtimeFrames.pose.trackTime;
-      const animation = this.animation as string;
-      const loop = this.loop;
-      const duration = this.runtimeFrames.model.animations.get(animation)!.duration;
-      this.runtimeFrames.pose.trackTime += step;
-      this.lastStep = step;
-      this.applyRuntimeTime();
-      const completionClock = this.runtimeCompletionClock;
-      if (this.listeners.event.size > 0) {
-        dispatchRuntimeEvents(this.runtimeFrames.pose.events, this.listeners.event);
-      }
-      if (this.listeners.complete.size > 0) {
-        // Retain this play entry, as dispatchSingle retains its LiveTrack.
-        // seek/advance inside delivery changes its clock; play replaces it.
-        dispatchCompletion(animation, 0, loop, duration, before, completionClock.trackTime, this.listeners.complete);
-      }
-      return;
-    }
-    if (this.pose === null) return;
-    const step = dt * this.timeScale;
-    if (this.paused || !(step > 0)) return;
-    if (this.holding && this.heldPlant !== 'advance') {
-      this.heldStep(step);
-      return;
-    }
-    if (!Number.isFinite(step)) {
-      // Let the core name the offending step before we change an ease or its predicted swap.
-      (this.tracks ?? this.track)?.step(step);
-      return;
-    }
-    this.lastStep = step;
-    if (this.easing !== null) this.advanceEase(this.easing, step);
-    // An adjust callback can play again, even on the same LiveTracks object.
-    // A plain attachment override keeps the raw pose and still applies to this step.
-    const previous = this.rawPose;
-    const tracks = this.tracks;
-    if (tracks !== null) {
-      const before: Array<TrackEntryView | null> = [];
-      for (let t = 0; t < this.trackCount; t++) before.push(tracks.current(t));
-      const raw = tracks.step(step);
-      if (this.rawPose !== previous) return;
-      this.setRawPose(raw);
-      this.dispatch(raw, before, tracks);
-      return;
-    }
-    const track = this.track;
-    if (track === null) return;
-    const before = track.trackTime;
-    const raw = track.step(step);
-    if (this.rawPose !== previous) return;
-    this.setRawPose(raw);
-    this.dispatchSingle(raw, before, track);
-  }
-
+  advance(dt: number): void { playback.advance(state(this), dt); }
   /** Draws the pose the player holds. */
-  draw(): void {
-    if (this.runtimeFrames !== null) {
-      this.runtimeFrames.update(this.poseGeneration, this.color, this.draws, false);
-      this.renderer.render(this.runtimeFrames.live);
-      return;
-    }
-    if (this.pose === null) return;
-    this.renderer.render(this.posedFrame());
-  }
+  draw(): void { frames.draw(state(this)); }
 
   /**
    * The skin the rig is posed under — `RigPlayerOptions.skin`, or undefined
@@ -1122,67 +774,24 @@ export class RigPlayer {
    * fired on the way. The pose is drawn on the next `draw`/`frame`. An
    * unknown skin is refused by name, and the player is left as it was.
    */
-  get skin(): string | undefined {
-    return this.skinName;
-  }
-
-  set skin(name: string | undefined) {
-    if (name === this.skinName) return;
-    if (this.beyondBase) throw new Error('skin cannot change after a mix, another track, a queue or a clear: the player cannot replay those to the current time — set it before composing, or play again');
-    const view = name === undefined ? underNoSkin(this.read.doc) : underSkin(this.read.doc, name);
-    this.oracle('skin change');
-    this.view = view;
-    this.source = frameSource(view, this.read.parsed);
-    this.selectRuntime();
-    this.skinName = name;
-    this.setup = null;
-    this.easing = null;
-    this.clearSeekCache();
-    if (this.animation !== null && (this.track !== null || this.tracks !== null)) {
-      const time = this.time;
-      const animation = this.animation;
-      const animationTime = this.entry(0)!.animationTime;
-      if (this.tryRuntimePlay(animation, this.loop)) {
-        const frames = this.runtimeFrames!;
-        frames.pose.restore(animation, time, animationTime);
-        this.poseGeneration++;
-        this.cachedIdentity = null;
-        this.runtimeReadback = null;
-        frames.update(this.poseGeneration, this.color, this.draws);
-        return;
-      }
-      this.reopen();
-      this.stepTo(time);
-    } else if (this.rawPose !== null) {
-      this.setRawPose(this.drawnSetup());
-    } else {
-      this.poseGeneration++;
-      this.cachedIdentity = null;
-    }
-  }
+  get skin(): string | undefined { return this.skinName; }
+  set skin(name: string | undefined) { posing.changeSkin(state(this), name); }
 
   /**
    * The named attachment sets declared in `sets.json` (`ModelAssets.sets`),
    * with the slots each covers (`slots`) and hides (`hides`). Empty (`[]`)
    * when the build has no `sets.json`.
    */
-  sets(): readonly RigSet[] {
-    return this.setList;
-  }
+  sets(): readonly RigSet[] { return this.setList; }
 
   /**
    * The active attachment set's name when exactly one is active; `null` when
    * the base attachments are active or when several sets are (read
    * `activeSets` for the list).
    */
-  get set(): string | null {
-    return this.activeList.length === 1 ? this.activeList[0].name : null;
-  }
-
+  get set(): string | null { return this.activeList.length === 1 ? this.activeList[0].name : null; }
   /** Every active attachment set's name, in `sets.json` declaration order (`[]` when none). */
-  get activeSets(): readonly string[] {
-    return this.activeList.map((s) => s.name);
-  }
+  get activeSets(): readonly string[] { return this.activeList.map((s) => s.name); }
 
   /**
    * Switches the active attachment set (#134): every slot the set covers takes
@@ -1205,14 +814,7 @@ export class RigPlayer {
    * A name not in `sets.json` throws by name; a build without `sets.json` has
    * `sets()` empty and `setSet` throws.
    */
-  setSet(name: string | null, options?: SetActivationOptions): void {
-    if (this.setList.length === 0) {
-      throw new Error(`cannot setSet(${JSON.stringify(name)}): this model has no sets.json`);
-    }
-    const physics = setPhysicsOption('setSet', options);
-    const ease = setEaseOption('setSet', options);
-    this.activate(name === null ? [] : [this.namedSet(name)], physics, ease);
-  }
+  setSet(name: string | null, options?: SetActivationOptions): void { activation.setSet(state(this), name, options); }
 
   /**
    * Makes exactly `names` the active attachment sets (#168), together: each
@@ -1257,92 +859,36 @@ export class RigPlayer {
    * they restart once, at the call. `0` or absent is the instant switch on
    * the same code path; anything else throws by name before anything changes.
    */
-  setSets(names: readonly string[], options?: SetActivationOptions): void {
-    if (this.setList.length === 0) {
-      throw new Error(`cannot setSets(${JSON.stringify(names)}): this model has no sets.json`);
-    }
-    const physics = setPhysicsOption('setSets', options);
-    const ease = setEaseOption('setSets', options);
-    const sets = names.map((name) => this.namedSet(name));
-    for (let i = 0; i < sets.length; i++) {
-      for (let j = 0; j < i; j++) {
-        if (sets[i] === sets[j]) throw new Error(`set ${JSON.stringify(sets[i].name)} is named twice in setSets`);
-      }
-    }
-    this.activate(sets, physics, ease);
-  }
+  setSets(names: readonly string[], options?: SetActivationOptions): void { activation.setSets(state(this), names, options); }
 
   /**
    * Activates `name` beside the sets already active (#168): a set already
    * active is left as it is; one touching a slot an active set touches throws
    * by name (the slot and both sets) and changes nothing.
    */
-  addSet(name: string, options?: SetActivationOptions): void {
-    if (this.setList.length === 0) {
-      throw new Error(`cannot addSet(${JSON.stringify(name)}): this model has no sets.json`);
-    }
-    const physics = setPhysicsOption('addSet', options);
-    const ease = setEaseOption('addSet', options);
-    const found = this.namedSet(name);
-    if (this.activeList.includes(found)) return;
-    this.activate([...this.activeList, found], physics, ease);
-  }
+  addSet(name: string, options?: SetActivationOptions): void { activation.addSet(state(this), name, options); }
 
   /**
    * Deactivates `name`, keeping every other active set (#168). An unknown name
    * throws by name; a set that is not active is left as it is.
    */
-  removeSet(name: string, options?: SetActivationOptions): void {
-    if (this.setList.length === 0) {
-      throw new Error(`cannot removeSet(${JSON.stringify(name)}): this model has no sets.json`);
-    }
-    const physics = setPhysicsOption('removeSet', options);
-    const ease = setEaseOption('removeSet', options);
-    const found = this.namedSet(name);
-    if (!this.activeList.includes(found)) return;
-    this.activate(this.activeList.filter((s) => s !== found), physics, ease);
-  }
-
+  removeSet(name: string, options?: SetActivationOptions): void { activation.removeSet(state(this), name, options); }
   /** The declared set named `name`, or a throw naming it and the available sets. */
-  private namedSet(name: string): RigSet {
-    const found = this.setsByName.get(name);
-    if (found === undefined) {
-      throw new Error(
-        `no set named ${JSON.stringify(name)} in sets.json (available: ${this.setList.map((s) => s.name).join(', ')})`,
-      );
-    }
-    return found;
-  }
+  private namedSet(name: string): RigSet { return activation.namedSet(state(this), name); }
 
   /**
    * Poses again after the drawn bones changed (#170): through the tracks at
    * the same time when the player has played, else the setup pose with the
    * drawn bones at their rotations.
    */
-  private reposeDrawn(): void {
-    const stepper = this.tracks ?? this.track;
-    if (stepper !== null && this.pose !== null) {
-      this.setRawPose(stepper.step(0));
-      return;
-    }
-    this.setRawPose(this.drawnSetup());
-  }
-
+  private reposeDrawn(): void { activation.reposeDrawn(state(this)); }
   /** The setup pose with the active sets' drawn bones at their rotations (#170); the plain setup pose when none draws. */
   private drawnSetup(): RawPose {
     const setup = this.setup ?? (this.setup = poseRawSetup(this.view));
     return this.drawnPose === null ? setup : poseWithDrawnLocals(this.view, this.drawnPose);
   }
-
   /** The slots `set` touches, computed once per set. */
-  private touched(set: RigSet): ReadonlySet<string> {
-    let touched = this.touchedSets.get(set.name);
-    if (touched === undefined) {
-      touched = touchedBySet(this.view, set);
-      this.touchedSets.set(set.name, touched);
-    }
-    return touched;
-  }
+  private touched(set: RigSet): ReadonlySet<string> { return activation.touched(state(this), set); }
 
   /**
    * The physics under the bones a set switch re-poses (#173), before the
@@ -1367,20 +913,15 @@ export class RigPlayer {
     const easing = this.easing;
     return easing === null || easing.swapped ? this.activeSet : easing.fromSet;
   }
-
   /** The local an eased bone shows at the ease's current progress, given the clip's local `clip`. */
-  private easedLocal(easing: SetEase, from: number | null, to: number | null, clip: number): number {
-    return easeRotation(easing, from, to, clip, this.easePlant === 'overshoot');
-  }
+  private easedLocal(easing: SetEase, from: number | null, to: number | null, clip: number): number { return easeRotation(easing, from, to, clip, this.easePlant === 'overshoot'); }
 
   /**
    * The ease's part of `adjustHook` (#174): every drawn bone the ease does not
    * turn takes its drawn local, as without an ease; every eased bone reads
    * the clip's local (what the timelines left) and then takes its blend.
    */
-  private applyEase(easing: SetEase, locals: Parameters<CoreLocalAdjust>[0]): void {
-    applyEasedLocals(easing, locals, this.drawnPose, (ease, from, to, clip) => this.easedLocal(ease, from, to, clip));
-  }
+  private applyEase(easing: SetEase, locals: Parameters<CoreLocalAdjust>[0]): void { applyEasedLocals(easing, locals, this.drawnPose, (ease, from, to, clip) => this.easedLocal(ease, from, to, clip)); }
 
   /**
    * Starts an eased switch (#174) to the sets already made active, from what
@@ -1391,19 +932,7 @@ export class RigPlayer {
    * to ease over) or when no bone's rotation changes — and the call is then
    * an instant one.
    */
-  private startEase(duration: number, shownBefore: RigSet | null, drawn: Readonly<Record<string, number>> | undefined, physics: 'carry' | 'reset' | undefined): boolean {
-    if ((this.tracks ?? this.track) === null || this.pose === null) return false;
-    const after = drawn === undefined ? null : drawnLocals(this.view, drawn);
-    const easing = createEase(duration, shownBefore, physics, this.drawnPose, after, this.easing,
-      (ease, from, to, clip) => this.easedLocal(ease, from, to, clip));
-    if (easing === null) return false;
-    if (this.easePlant === 'swap-at-0' || this.swapsNow(0, this.lastStep / duration)) easing.swapped = true;
-    this.easing = easing;
-    this.drawnPose = after;
-    if (physics === 'reset') this.handOverPhysics(new Set(easing.bones.keys()), 'reset');
-    this.reposeDrawn();
-    return true;
-  }
+  private startEase(duration: number, shownBefore: RigSet | null, drawn: Readonly<Record<string, number>> | undefined, physics: 'carry' | 'reset' | undefined): boolean { return activation.startEase(state(this), duration, shownBefore, drawn, physics); }
 
   /**
    * Whether the frame at progress `u` is the one nearest ½, the next frame
@@ -1424,52 +953,13 @@ export class RigPlayer {
    * eased bones are carried by the turn this frame's blend makes, read by a
    * trial `step(0)` at the previous time (`handOverPhysics`).
    */
-  private advanceEase(easing: SetEase, step: number): void {
-    easing.elapsed += step;
-    if (easing.elapsed >= easing.duration) this.easing = null;
-    else if (!easing.swapped && this.swapsNow(easing.elapsed / easing.duration, (easing.elapsed + step) / easing.duration)) easing.swapped = true;
-    if (easing.physics === 'carry') this.handOverPhysics(new Set(easing.bones.keys()), 'carry');
-  }
+  private advanceEase(easing: SetEase, step: number): void { activation.advanceEase(state(this), easing, step); }
 
   /**
    * Makes `sets` (distinct) the active sets: refuses any two touching one slot
    * before changing anything, then applies their composition to the held pose.
    */
-  private activate(sets: readonly RigSet[], physics?: 'carry' | 'reset', ease = 0): void {
-    this.oracle('attachment sets');
-    assertDisjoint(sets, set => this.touched(set));
-    const drawnBefore = this.activeSet?.drawn;
-    const shownBefore = this.shownSet();
-    this.activeList = this.setList.filter((s) => sets.includes(s));
-    this.activeSet = composeSets(this.activeList);
-    this.clearSeekCache();
-    const drawn = this.activeSet?.drawn;
-    if (ease > 0 && this.startEase(ease, shownBefore, drawn, physics)) return;
-    const easing = this.easing;
-    if (easing !== null) {
-      // An instant call during an ease lands every eased bone at once, from what it shows.
-      this.easing = null;
-      const posedBefore = this.drawnPose;
-      this.drawnPose = drawn === undefined ? null : drawnLocals(this.view, drawn);
-      const changed = drawnChanged(posedBefore, this.drawnPose);
-      for (const bone of easing.bones.keys()) changed.add(bone);
-      if (physics !== undefined) this.handOverPhysics(changed, physics);
-      this.reposeDrawn();
-      return;
-    }
-    if (drawn !== drawnBefore && !(drawn === undefined && drawnBefore === undefined)) {
-      const posedBefore = this.drawnPose;
-      this.drawnPose = drawn === undefined ? null : drawnLocals(this.view, drawn);
-      if (physics !== undefined) this.handOverPhysics(drawnChanged(posedBefore, this.drawnPose), physics);
-      this.reposeDrawn();
-      return;
-    }
-    const base = this.rawPose ?? (this.setup ?? (this.setup = poseRawSetup(this.view)));
-    this.rawPose = base;
-    this.pose = this.activeSet === null ? base : applySetToPose(this.view, base, this.activeSet);
-    this.poseGeneration++;
-    this.cachedIdentity = null;
-  }
+  private activate(sets: readonly RigSet[], physics?: 'carry' | 'reset', ease = 0): void { activation.activate(state(this), sets, physics, ease); }
 
   /**
    * Which slots this player draws (`SlotFilter`), or null for every slot.
@@ -1478,10 +968,7 @@ export class RigPlayer {
    * is refused by name. The pose is the whole rig's: `bone()`, `adjust`, the
    * events and the tracks see no filter.
    */
-  get slots(): SlotFilter | null {
-    return this.slotFilter;
-  }
-
+  get slots(): SlotFilter | null { return this.slotFilter; }
   set slots(filter: SlotFilter | null) {
     const selection = selectSlots(this.read.doc, filter);
     this.slotFilter = selection.filter;
@@ -1498,10 +985,7 @@ export class RigPlayer {
    * the pose the player holds at once (`repose`), so a held or paused player
    * shows the change on its next `draw` without a step.
    */
-  get adjust(): BoneAdjust | null {
-    return this.adjustFn;
-  }
-
+  get adjust(): BoneAdjust | null { return this.adjustFn; }
   set adjust(fn: BoneAdjust | null) {
     if (fn !== null && typeof fn !== 'function') throw new Error(`adjust must be a function or null, got ${typeof fn}`);
     this.oracle('local adjustment');
@@ -1531,9 +1015,7 @@ export class RigPlayer {
    * core's pose, so it is the same in `dom` and `canvas` mode and costs nothing
    * until called. An unknown bone is refused by name.
    */
-  bone(name: string): BoneWorld {
-    return boneWorld(this.posed(), name);
-  }
+  bone(name: string): BoneWorld { return boneWorld(this.posed(), name); }
 
   /**
    * The box of what the pose the player holds draws, in world units, Y up:
@@ -1548,106 +1030,17 @@ export class RigPlayer {
     const frame = this.runtimeFrames !== null ? this.posedFrame() : this.pose === null ? frameOf(this.source, this.posed(), this.color, this.draws) : this.posedFrame();
     return frameBounds(frame);
   }
-
   /** The pose the reads above see: the track's, or the setup pose before `play` (posed once). */
-  private posed(): RawPose {
-    if (this.runtimeFrames !== null && this.animation !== null) {
-      if (this.runtimeReadback === null) {
-        const track = openTrack(this.view, this.animation, { loop: this.loop, reset: 'animation', clock: physicsClockStep });
-        this.runtimeReadback = this.time > 0 ? track.step(this.time) : track.first;
-      }
-      return this.runtimeReadback;
-    }
-    if (this.pose !== null) return this.pose;
-    if (this.setup === null) this.setup = poseRawSetup(this.view);
-    return this.activeSet === null ? this.setup : applySetToPose(this.view, this.setup, this.activeSet);
-  }
-
+  private posed(): RawPose { return frames.posed(state(this)); }
   /** Selected poser, including the named reason when the oracle is required. */
   get poser(): string { return this.runtimeFrames !== null ? 'runtime' : this.poserLabel === 'runtime' ? 'oracle: no runtime animation is active' : this.poserLabel; }
-
-  private selectRuntime(): void {
-    this.runtimeModel = null;
-    if (this.oracleOnly) { this.poserLabel = 'oracle: explicitly selected'; return; }
-    const selection = selectRuntimeModel(this.view);
-    if ('reason' in selection) {
-      this.poserLabel = `oracle: ${selection.reason}`;
-      return;
-    }
-    this.runtimeModel = selection.model;
-    this.poserLabel = this.trackMode ? 'oracle: track composition' : this.adjustFn !== null ? 'oracle: local adjustment' : 'runtime';
-  }
-
-  private tryRuntimePlay(name: string, loop: boolean): boolean {
-    if (this.runtimeModel === null) return false;
-    const blocked = this.trackMode ? 'track composition' : this.adjustFn !== null ? 'local adjustment' : this.activeSet !== null ? 'attachment sets' : this.easing !== null ? 'set easing' : this.env !== null ? 'environment configuration' : null;
-    if (blocked !== null) { this.poserLabel = `oracle: ${blocked}`; return false; }
-    if (!this.runtimeModel.animations.has(name)) {
-      const reason = runtimeAnimationRefusal(this.runtimeModel, name);
-      if (reason !== undefined) this.poserLabel = `oracle: ${reason}`;
-      return false;
-    }
-    const frames = this.runtimeFrames ?? new RuntimeFrames(this.source, this.runtimeModel);
-    frames.pose.setAnimation(name);
-    frames.pose.apply(0);
-    this.runtimeFrames = frames;
-    this.runtimeCompletionClock = { trackTime: 0 };
-    this.animation = name;
-    this.loop = loop;
-    this.track = null;
-    this.tracks = null;
-    this.pose = null;
-    this.rawPose = null;
-    this.poserLabel = 'runtime';
-    this.poseGeneration++;
-    this.cachedIdentity = null;
-    this.runtimeReadback = null;
-    frames.update(this.poseGeneration, this.color, this.draws);
-    return true;
-  }
-
-  private applyRuntimeTime(): void {
-    const frames = this.runtimeFrames!;
-    const duration = frames.model.animations.get(this.animation as string)!.duration;
-    const time = frames.pose.trackTime;
-    this.runtimeCompletionClock.trackTime = time;
-    frames.pose.apply(runtimeAnimationTime(time, duration, this.loop));
-    this.poseGeneration++;
-    this.cachedIdentity = null;
-    this.runtimeReadback = null;
-    frames.update(this.poseGeneration, this.color, this.draws);
-  }
-
+  private selectRuntime(): void { posing.selectRuntime(state(this)); }
+  private tryRuntimePlay(name: string, loop: boolean): boolean { return posing.tryRuntimePlay(state(this), name, loop); }
+  private applyRuntimeTime(): void { posing.applyRuntimeTime(state(this)); }
   /** Materialize the old track only at an operation stage 0 cannot execute. */
-  private oracle(reason: string): void {
-    if (this.runtimeFrames === null || this.animation === null) return;
-    const time = this.runtimeFrames.pose.trackTime;
-    const generation = this.poseGeneration;
-    this.runtimeFrames = null;
-    this.runtimeReadback = null;
-    if (this.poserLabel === 'runtime') this.poserLabel = `oracle: ${reason}`;
-    this.track = openTrack(this.view, this.animation, { loop: this.loop, reset: 'animation', adjust: this.adjustHook, clock: this.clockHook });
-    this.setRawPose(this.track.first);
-    if (time > 0) this.setRawPose(this.track.step(time));
-    this.poseGeneration = generation;
-    this.applyEnvironment(this.track);
-  }
-
+  private oracle(reason: string): void { posing.oracle(state(this), reason); }
   /** Borrow buffers until the next pose mutation. Request posedFrame() to retain a snapshot. */
-  liveFrame(): LiveFrame {
-    if (this.liveDisposed) throw new Error('LIVE_FRAME_DISPOSED: cannot borrow a frame after dispose');
-    let frame: LiveFrame;
-    if (this.runtimeFrames !== null) {
-      // A caller's predicate can change what it draws without a setter or pose step.
-      this.runtimeFrames.update(this.poseGeneration, this.color, this.draws, false, typeof this.slotFilter !== 'function');
-      frame = this.runtimeFrames.live;
-    } else {
-      const identities = new Map(this.slotIdentity().slots.map(slot => [slot.slot, slot]));
-      frame = oracleLiveFrame(this.posedFrame(), identities, this.source.slotIndex);
-    }
-    return this.liveChecks ? this.checkedFrame(frame) : frame;
-  }
-
+  liveFrame(): LiveFrame { return frames.liveFrame(state(this)); }
   /** Keep lease closures out of the production borrow's call environment. */
   private checkedFrame(frame: LiveFrame): LiveFrame {
     const generation = this.poseGeneration;
@@ -1655,11 +1048,8 @@ export class RigPlayer {
     const revision = state?.revision;
     return checkedLiveFrame(frame, () => this.poseGeneration === generation && (state === null || state.revision === revision) ? generation : -1);
   }
-
   /** Monotonic pose generation counter matching `posedFrame().generation` and `slotIdentity().generation`. */
-  get generation(): number {
-    return this.poseGeneration;
-  }
+  get generation(): number { return this.poseGeneration; }
 
   /**
    * The pose the player holds, as the frame record the renderer draws — under
@@ -1668,17 +1058,7 @@ export class RigPlayer {
    * another root: `other.render(player.posedFrame(['hand_f']))`, the one rig
    * posed once).
    */
-  posedFrame(slots?: SlotFilter | null): PosedFrame {
-    const draws = slots === undefined ? this.draws : slots === null ? () => true : typeof slots === 'function' ? slots : predicateOf(slots);
-    if (this.runtimeFrames !== null) this.runtimeFrames.update(this.poseGeneration, this.color, this.draws, false);
-    const frame: PosedFrame = this.runtimeFrames !== null ? this.runtimeFrames.snapshot(draws) : this.pose === null ? { order: [] } : frameOf(this.source, this.pose, this.color, draws);
-    Object.defineProperty(frame, 'generation', {
-      value: this.poseGeneration,
-      enumerable: false,
-      configurable: true,
-    });
-    return frame;
-  }
+  posedFrame(slots?: SlotFilter | null): PosedFrame { return frames.posedFrame(state(this), slots); }
 
   /**
    * A read-only slot identity snapshot coherent with `posedFrame()` (#144):
@@ -1690,67 +1070,16 @@ export class RigPlayer {
    * `generation`. Read off the held pose without `seek`, `repose`, or physics
    * restart.
    */
-  slotIdentity(): SlotIdentitySnapshot {
-    if (this.cachedIdentity !== null && this.cachedIdentityGen === this.poseGeneration) {
-      return this.cachedIdentity;
-    }
-    const setupPose = this.setup ?? (this.setup = poseRawSetup(this.view));
-    const pose = this.posed();
-    const raw = this.runtimeFrames !== null ? pose : this.rawPose ?? setupPose;
-    // The attachments the pose draws: before an ease's swap (#174), the composition it eases from.
-    const slots = collectSlotIdentities(setupPose, pose, raw, this.shownSet(), slotName => {
-      const bone = this.source.boneOf.get(slotName);
-      const boneActive = bone !== undefined && this.source.active.has(bone);
-      return this.draws(slotName) && boneActive;
-    }, (slotName, animationTime) => this.isSlotKeyedNullByTimeline(slotName, animationTime));
-    const snapshot: SlotIdentitySnapshot = Object.freeze({
-      generation: this.poseGeneration,
-      set: this.set,
-      sets: Object.freeze(this.activeSets),
-      skin: this.skinName ?? null,
-      slots: Object.freeze(slots),
-    });
-    this.cachedIdentity = snapshot;
-    this.cachedIdentityGen = this.poseGeneration;
-    return snapshot;
-  }
-
+  slotIdentity(): SlotIdentitySnapshot { return frames.slotIdentity(state(this)); }
   /** Whether an active animation's attachment timeline explicitly keyed `null` on `slotName` at `animationTime`. */
   private isSlotKeyedNullByTimeline(slotName: string, animationTime: number): boolean {
     const single = this.track !== null || this.runtimeFrames !== null ? this.animation : null;
     return timelineClearsSlot(this.view, this.tracks, this.trackCount, single, slotName, animationTime);
   }
-
   /** Removes the renderer's elements and hands its GPU pages back. The assets stay the caller's. */
-  dispose(): void {
-    this.runtimeFrames = null;
-    this.runtimeReadback = null;
-    this.liveDisposed = true;
-    this.poseGeneration++;
-    this.renderer.dispose();
-    this.clearSeekCache();
-    this.cachedIdentity = null;
-    this.easing = null;
-    // seek() can reopen a named animation even when its live track is gone.
-    this.animation = null;
-    this.tracks = null;
-    this.track = null;
-    this.pose = null;
-    this.rawPose = null;
-  }
-
+  dispose(): void { frames.dispose(state(this)); }
   /** The single track's step: its events (track 0) and its complete, as every 1.x player fired them. */
-  private dispatchSingle(pose: RawPose, before: number, track: LiveTrack): void {
-    // Keep the stepped entry's identity, but observe seeks on its clock during delivery.
-    const animation = this.animation as string;
-    const loop = this.loop;
-    if (this.listeners.event.size > 0) {
-      dispatchSingleEvents(pose, this.listeners.event);
-    }
-    if (this.listeners.complete.size > 0) {
-      dispatchCompletion(animation, 0, loop, track.duration, before, track.trackTime, this.listeners.complete);
-    }
-  }
+  private dispatchSingle(pose: RawPose, before: number, track: LiveTrack): void { playback.dispatchSingle(state(this), pose, before, track); }
 
   /**
    * The step's events, then its completes, each with its track. The core
@@ -1763,15 +1092,5 @@ export class RigPlayer {
    * entry starting at its completion less the mix — is no longer current and
    * completes no more than it fires, which is the runtime's rule too.
    */
-  private dispatch(pose: RawPose, before: ReadonlyArray<TrackEntryView | null>, tracks: LiveTracks): void {
-    const after: Array<TrackEntryView | null> = [];
-    for (let t = 0; t < this.trackCount; t++) after.push(tracks.current(t));
-
-    if (this.listeners.event.size > 0 && pose.events.length > 0) {
-      dispatchTrackEvents(this.view, pose, before, after, this.listeners.event);
-    }
-    if (this.listeners.complete.size > 0) {
-      dispatchTrackCompletions(before, after, this.listeners.complete);
-    }
-  }
+  private dispatch(pose: RawPose, before: ReadonlyArray<TrackEntryView | null>, tracks: LiveTracks): void { playback.dispatch(state(this), pose, before, tracks); }
 }

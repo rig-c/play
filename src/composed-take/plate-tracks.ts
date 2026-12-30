@@ -1,5 +1,4 @@
 import { poseRawSetup, underNoSkin } from '@rig-c/core/core';
-import type { ComposedPlane } from '../composed-take.js';
 import type { ReadDocument } from '../loadModel.js';
 import { frameOf, frameSource } from '../posedFrame.js';
 
@@ -38,7 +37,7 @@ export function bindPlateTracks(
     }
   }
 
-  function trackFor(id: string, slot: typeof doc.slots[number], baked: ComposedPlane['baked']): BakedTrack | undefined {
+  function trackFor(id: string, slot: typeof doc.slots[number], baked: { bone: string } | undefined): BakedTrack | undefined {
     const attachment = slot.setup === null ? undefined : skin?.attachments[slot.name]?.[slot.setup];
     if (attachment?.kind !== 'region' || (attachment.sequenceCount ?? 1) !== 1) {
       throw trackError(id, 'needs one stable setup region');

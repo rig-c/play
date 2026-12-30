@@ -1,4 +1,4 @@
-import { liveDrawings as drawings } from './liveFrameSource.js';
+import { liveDrawings as drawings } from './player/drawings.js';
 import { poseRawSetup } from '@rig-c/core/core';
 import { compileRuntime, RuntimePose, type RuntimeAttachment, type RuntimeModel } from '@rig-c/core/runtime';
 import { frameOf, type BlendMode, type FrameSource, type PosedClip, type PosedFrame, type PosedSlot } from './posedFrame.js';

@@ -1,5 +1,4 @@
 import { createPointerSceneClock, createSceneClock, type CameraMode } from '../composed-camera.js';
-import type { ComposedTakeError } from '../composed-take.js';
 import type { ModelAssets, ReadDocument } from '../loadModel.js';
 import { RigPlayer, type BoneAdjust } from '../player.js';
 import { bindSceneHold, buildScenePhase, type BoundSceneCamera, type SceneCameraFrame, type SceneHoldBinding } from '../scene-camera.js';
@@ -20,13 +19,13 @@ type ScenePlaybackOptions = {
   phaseUnavailable: (reason: string) => never;
   isHovering: () => boolean;
   pointerPhase: () => number;
-  ErrorType: typeof ComposedTakeError;
+  refuse: (code: 'COMPOSED_HOVER_HOLD_UNAVAILABLE' | 'COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE', detail: string) => never;
 };
 
 /** @internal */
 export function createScenePlayback({
   initial, hoverHold, phaseEnabled, transitionSeconds, assets, report, bound, sampledBackdrop, planes, backdropPlane,
-  dialBones, cameraFor, phaseUnavailable, isHovering, pointerPhase, ErrorType,
+  dialBones, cameraFor, phaseUnavailable, isHovering, pointerPhase, refuse,
 }: ScenePlaybackOptions) {
   let scene: {
     mode: CameraMode; animation: string | null; loop: boolean;
@@ -42,7 +41,7 @@ export function createScenePlayback({
   function requireFixedHold(next: CameraMode, binding: SceneHoldBinding): void {
     if (next !== 'fixed' || hoverHold !== true || binding.behavior === 'hold') return;
     const detail = binding.behavior === 'refused' ? binding.reason : 'the take needs a digest-bound scene_driven binding';
-    throw new ErrorType('COMPOSED_HOVER_HOLD_UNAVAILABLE', detail);
+    return refuse('COMPOSED_HOVER_HOLD_UNAVAILABLE', detail);
   }
 
   function sceneBinding(animation: string, loop: boolean): SceneHoldBinding {
@@ -65,7 +64,7 @@ export function createScenePlayback({
     if (cached) return cached;
     const backdrop = sampledBackdrop;
     if (backdrop === undefined || planes.get(backdrop) !== backdropPlane) {
-      throw new ErrorType('COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE', 'the sampled slot must belong to the backdrop plane');
+      return refuse('COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE', 'the sampled slot must belong to the backdrop plane');
     }
     const duration = assets.animations.find(take => take.name === animation)?.duration;
     const result = buildScenePhase({
@@ -75,7 +74,7 @@ export function createScenePlayback({
     });
     if (!result.ok) {
       if (result.kind === 'unavailable') return phaseUnavailable(result.reason);
-      throw new ErrorType('COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE', result.reason);
+      return refuse('COMPOSED_POINTER_SCENE_PHASE_UNVERIFIED_COVERAGE', result.reason);
     }
     travels.set(animation, result);
     return result;
