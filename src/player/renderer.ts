@@ -22,3 +22,18 @@ export function createRenderer(
   if (meshBackend) renderer.meshBackend = meshBackend;
   return renderer;
 }
+
+// Build the replacement before releasing the active renderer. A refused
+// switch (for example, missing DOM region images) leaves the old one usable.
+export function replaceRenderer(
+  mode: 'canvas' | 'dom', current: 'canvas' | 'dom', old: CanvasRenderer | DomRenderer,
+  create: (mode: 'canvas' | 'dom') => CanvasRenderer | DomRenderer,
+) {
+  if (mode !== 'dom' && mode !== 'canvas') throw new Error(`mode must be 'dom' or 'canvas', got ${String(mode)}`);
+  if (mode === current) return;
+  const next = create(mode);
+  next.pixelRatio = old.pixelRatio;
+  next.clipping = old.clipping;
+  old.dispose();
+  return next;
+}

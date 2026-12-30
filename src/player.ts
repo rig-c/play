@@ -1,16 +1,14 @@
-import { type CompiledDocument, type LiveTrack, type LiveTracks, type LocalAdjust as CoreLocalAdjust, physicsClockStep, poseRawSetup, type RawPose, type TrackEntryView, underNoSkin, underSkin } from '@rig-c/core/core';
+import { type CompiledDocument, type LiveTrack, type LiveTracks, type LocalAdjust as CoreLocalAdjust, physicsClockStep, type RawPose, type TrackEntryView, underNoSkin, underSkin } from '@rig-c/core/core';
 import type { RuntimeModel } from '@rig-c/core/runtime';
-import { checkedLiveFrame, RuntimeFrames, type LiveFrame } from './liveFrame.js';
+import { RuntimeFrames, type LiveFrame } from './liveFrame.js';
 import { CanvasRenderer } from './CanvasRenderer.js';
 import { DomRenderer, type MeshBackend } from './DomRenderer.js';
 import type { ModelAssets, ReadDocument, RigSet } from './loadModel.js';
-import { type FrameSource, frameOf, frameSource, type PosedFrame } from './posedFrame.js';
-import { boneWorld, frameBounds } from './player/geometry.js';
-import { transferPhysics } from './player/physics.js';
-import { createRenderer } from './player/renderer.js';
+import { type FrameSource, frameSource, type PosedFrame } from './posedFrame.js';
+import { boneWorld } from './player/geometry.js';
+import { createRenderer, replaceRenderer } from './player/renderer.js';
 import { replaySteps, type SeekCache } from './player/seek.js';
-import { applyEasedLocals, easeRotation, poseWithDrawnLocals, type SetEase } from './player/sets.js';
-import { selectSlots, timelineClearsSlot } from './player/slots.js';
+import { applyEasedLocals, easeRotation, type SetEase } from './player/sets.js';
 import { currentEntry } from './player/tracks.js';
 import * as playback from './player/playback.js';
 import * as physics from './player/motion.js';
@@ -535,13 +533,8 @@ export class RigPlayer {
    */
   get mode(): RenderMode { return this.active instanceof CanvasRenderer ? 'canvas' : 'dom'; }
   set mode(mode: RenderMode) {
-    if (mode !== 'dom' && mode !== 'canvas') throw new Error(`mode must be 'dom' or 'canvas', got ${String(mode)}`);
-    if (mode === this.mode) return;
-    const old = this.active;
-    const next = this.create(mode);
-    next.pixelRatio = old.pixelRatio;
-    next.clipping = old.clipping;
-    old.dispose();
+    const next = replaceRenderer(mode, this.mode, this.active, value => this.create(value));
+    if (!next) return;
     this.active = next;
     this.draw();
   }
@@ -883,10 +876,7 @@ export class RigPlayer {
    */
   private reposeDrawn(): void { activation.reposeDrawn(state(this)); }
   /** The setup pose with the active sets' drawn bones at their rotations (#170); the plain setup pose when none draws. */
-  private drawnSetup(): RawPose {
-    const setup = this.setup ?? (this.setup = poseRawSetup(this.view));
-    return this.drawnPose === null ? setup : poseWithDrawnLocals(this.view, this.drawnPose);
-  }
+  private drawnSetup(): RawPose { return activation.drawnSetup(state(this)); }
   /** The slots `set` touches, computed once per set. */
   private touched(set: RigSet): ReadonlySet<string> { return activation.touched(state(this), set); }
 
@@ -899,11 +889,7 @@ export class RigPlayer {
    * before `play` (the setup pose carries no physics state) or when no
    * constraint hangs under a changed bone.
    */
-  private handOverPhysics(changed: ReadonlySet<string>, mode: 'carry' | 'reset'): void {
-    const stepper = this.tracks ?? this.track;
-    if (stepper === null || this.pose === null || this.rawPose === null) return;
-    transferPhysics(stepper, this.view, this.rawPose, changed, mode, this.carryPlant);
-  }
+  private handOverPhysics(changed: ReadonlySet<string>, mode: 'carry' | 'reset'): void { activation.handOverPhysics(state(this), changed, mode, this.carryPlant); }
 
   /**
    * The composition the held pose draws: `activeSet`, except before an ease's
@@ -969,13 +955,7 @@ export class RigPlayer {
    * events and the tracks see no filter.
    */
   get slots(): SlotFilter | null { return this.slotFilter; }
-  set slots(filter: SlotFilter | null) {
-    const selection = selectSlots(this.read.doc, filter);
-    this.slotFilter = selection.filter;
-    this.draws = selection.draws;
-    this.poseGeneration++;
-    this.cachedIdentity = null;
-  }
+  set slots(filter: SlotFilter | null) { frames.setSlots(state(this), filter); }
 
   /**
    * The per-pose adjustment of bone locals (`BoneAdjust`), or null for none.
@@ -986,13 +966,7 @@ export class RigPlayer {
    * shows the change on its next `draw` without a step.
    */
   get adjust(): BoneAdjust | null { return this.adjustFn; }
-  set adjust(fn: BoneAdjust | null) {
-    if (fn !== null && typeof fn !== 'function') throw new Error(`adjust must be a function or null, got ${typeof fn}`);
-    this.oracle('local adjustment');
-    this.adjustFn = fn;
-    this.clearSeekCache();
-    this.repose();
-  }
+  set adjust(fn: BoneAdjust | null) { posing.setAdjustment(state(this), fn); }
 
   /**
    * Poses the held pose again at the same track time, through the current
@@ -1001,13 +975,7 @@ export class RigPlayer {
    * (a mouth driven while the body is held) calls this when that state
    * changed, then `draw`. Nothing before `play`.
    */
-  repose(): void {
-    if (this.runtimeFrames !== null) { this.applyRuntimeTime(); return; }
-    this.clearSeekCache();
-    const stepper = this.tracks ?? this.track;
-    if (stepper === null || this.pose === null) return;
-    this.setRawPose(stepper.step(0));
-  }
+  repose(): void { posing.repose(state(this)); }
 
   /**
    * Where `name` is in the pose the player holds — the pose of the last
@@ -1026,10 +994,7 @@ export class RigPlayer {
    * count. `null` when nothing draws. The same numbers in `dom` and `canvas`
    * mode; nothing is computed until called.
    */
-  bounds(): PoseBounds | null {
-    const frame = this.runtimeFrames !== null ? this.posedFrame() : this.pose === null ? frameOf(this.source, this.posed(), this.color, this.draws) : this.posedFrame();
-    return frameBounds(frame);
-  }
+  bounds(): PoseBounds | null { return frames.bounds(state(this)); }
   /** The pose the reads above see: the track's, or the setup pose before `play` (posed once). */
   private posed(): RawPose { return frames.posed(state(this)); }
   /** Selected poser, including the named reason when the oracle is required. */
@@ -1042,12 +1007,7 @@ export class RigPlayer {
   /** Borrow buffers until the next pose mutation. Request posedFrame() to retain a snapshot. */
   liveFrame(): LiveFrame { return frames.liveFrame(state(this)); }
   /** Keep lease closures out of the production borrow's call environment. */
-  private checkedFrame(frame: LiveFrame): LiveFrame {
-    const generation = this.poseGeneration;
-    const state = this.runtimeFrames;
-    const revision = state?.revision;
-    return checkedLiveFrame(frame, () => this.poseGeneration === generation && (state === null || state.revision === revision) ? generation : -1);
-  }
+  private checkedFrame(frame: LiveFrame): LiveFrame { return frames.checkedFrame(state(this), frame); }
   /** Monotonic pose generation counter matching `posedFrame().generation` and `slotIdentity().generation`. */
   get generation(): number { return this.poseGeneration; }
 
@@ -1072,10 +1032,7 @@ export class RigPlayer {
    */
   slotIdentity(): SlotIdentitySnapshot { return frames.slotIdentity(state(this)); }
   /** Whether an active animation's attachment timeline explicitly keyed `null` on `slotName` at `animationTime`. */
-  private isSlotKeyedNullByTimeline(slotName: string, animationTime: number): boolean {
-    const single = this.track !== null || this.runtimeFrames !== null ? this.animation : null;
-    return timelineClearsSlot(this.view, this.tracks, this.trackCount, single, slotName, animationTime);
-  }
+  private isSlotKeyedNullByTimeline(slotName: string, animationTime: number): boolean { return frames.isSlotKeyedNullByTimeline(state(this), slotName, animationTime); }
   /** Removes the renderer's elements and hands its GPU pages back. The assets stay the caller's. */
   dispose(): void { frames.dispose(state(this)); }
   /** The single track's step: its events (track 0) and its complete, as every 1.x player fired them. */

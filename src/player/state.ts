@@ -148,6 +148,7 @@ export interface PlayerState {
   posed(): RawPose;
   selectRuntime(): void;
   tryRuntimePlay(name: string, loop: boolean): boolean;
+  repose(): void;
   applyRuntimeTime(): void;
   oracle(reason: string): void;
   checkedFrame(frame: LiveFrame): LiveFrame;
