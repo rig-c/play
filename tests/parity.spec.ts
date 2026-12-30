@@ -1,9 +1,11 @@
 import { writeFileSync } from 'node:fs';
 
-import { expect, type Page, test } from '@playwright/test';
+import { expect, test } from '@playwright/test';
 
 import { CHANNEL_TOLERANCE, diffInPage } from './pixelDiff';
 import { SCENES, MODE_BAD_RATIO_LIMIT_TEST_RIGS, MODE_BAD_RATIO_LIMIT_GALLERY, MODE_CONTENT_MISMATCH_LIMIT } from './parityCases';
+import { captureMode, captureStage } from './parity/capture.js';
+import { BAD_RATIO_LIMIT, CONTENT_MISMATCH_LIMIT, PARITY_DIFF, SOURCE_RECT_RAW_LIMIT } from './parity/limits.js';
 
 /**
  * Backend A/B visual parity — the core rendering test.
@@ -79,131 +81,8 @@ const POSE = 'time=1.2&timescale=0&count=1&dpr=1';
 /** The demo — every scene is a rig built by `rigc build`, posed by rig-c/core through RigPlayer. */
 const DEMO = '/';
 
-/**
- * Scenes cover the element-level features both backends must agree on. The
- * test-rig scenes (tests/rigs/) carry what no gallery build does — additive
- * blend, clipping — and the whole-rig tint; the gallery scenes put contour,
- * grid and deform meshes under the same two backends, one part per page and
- * packed. Every scene goes through the model path: loadModel, RigPlayer, the
- * frame adapter.
- */
-
-
-/**
- * Bad (shift-tolerant, see below) pixels allowed, as a fraction of the union
- * of drawn-content pixels. Recalibrated 2026-08-22 after the texel-addressing
- * fix, on macOS (chromium 1234 / webkit 2336): honest backend noise now
- * measures 0.000–0.011% on chromium and 0.025–0.049% on webkit (it was
- * 0.29–1.30% before the fix), while a dropped tint still scores ~87% and a
- * blanked mesh its full area share.
- *
- * 0.005 keeps ~10× headroom over the worst floor. Ten, not the previous ~3×,
- * because the measured spread between raster flavors on one scene reaches
- * ~7.8× (pre-fix walk+tint: macOS WebKit 0.72% vs linux WebKit 5.59%) — a
- * limit under ~10× the floor would be one browser-raster change away from
- * red. Chromium's floor is platform-independent — ubuntu CI post-fix reads
- * 0.000% / 0.009% / 0.000%, matching macOS — so it keeps the strict limit
- * everywhere.
- *
- * Verified red, not just green: re-introducing the `- 1` texel offset takes
- * both hoverboard cells (1.25% / 1.29%) and webkit walk+tint (0.72%) past
- * this limit, so a relapse fails the suite.
- *
- * ## One limit, every project — there used to be two
- *
- * `BAD_RATIO_LIMIT_WEBKIT_LINUX = 0.13`, 26× looser, carried linux WebKit
- * alone, whose floors on ubuntu CI (run 32580117738, 2026-08-22,
- * post-texel-fix) read hoverboard 4.77%, walk+tint 4.32%, portal 0.53%
- * (contentMismatch ≤ 0.40%, seam canary rawBad=90). It was written up as a
- * noisier raster flavor, with additive blend and premultiplied alpha as the
- * unmeasured suspects.
- *
- * The evidence against that reading was already in the numbers: the texel fix
- * had halved this platform's raw diff (3422 → 1580 on hoverboard) while the
- * shift-tolerant count stood still (1049 → 1042), at maxDelta ~233. Pixels with
- * no in-tolerance match anywhere in the other backend's 3×3 are not sub-pixel
- * noise. PARITY_DUMP put them on the map: whole triangles of the head, goggles
- * and foot meshes, carrying displaced texture, while the webgl capture of the
- * same pose was clean. The canvas2d backend was the broken side, and the
- * platform limit had been absorbing a rendering bug for months.
- *
- * What triggers it is drawing the WHOLE atlas page under each triangle's steep
- * affine; drawing a source sub-rect instead — same mapping, same texture-space
- * position, see drawTriangle — takes those floors to hoverboard 2 bad pixels
- * (0.009%, maxDelta 233 → 30), portal 4, walk+tint 3, with every Chromium
- * capture byte-identical. [measured on the ubuntu CI runner through
- * PARITY_DUMP: run 35209262693 with a fixed 2-texel pad, run 35213286993 with
- * the derived pad that shipped — identical counts, and the whole suite green
- * there under this one limit; the mechanism inside that rasterizer is still
- * not identified.]
- *
- * ## The scenes those numbers were read on are gone
- *
- * Every figure above (hoverboard, portal, walk + tint) was measured on Spine's
- * own example export, drawn through a spine-core skeleton. Since #63 the
- * repository links no Spine runtime and fetches no example asset, and the
- * three scenes are the test rigs' (tests/rigs/): glow (additive), figure mask
- * (clipping), figure walk + tint. MEASURED, macOS chromium 1234, one run:
- * 0.007% / 0.000% / 0.000%, maxDelta 36 / 15 / 7 — the floor the limit was
- * calibrated against, with the same ~10× and more. WebKit is not measured
- * locally (CI runs it), and the `- 1` relapse was not re-run on these scenes.
- */
-/*
- * ## The gallery scenes sit much closer to it — measured, not yet re-calibrated
- *
- * The gallery scenes (added with the model path, #60) run under this same
- * limit, and their floors are an order of magnitude above the test rigs': macOS
- * chromium / webkit, flex 0.191% / 0.313%, flex packed 0.197% / 0.320%, look
- * packed 0.290% / 0.485%, squash and portrait 0.000%. The contour meshes'
- * hard outlines are where the two rasterizers' edge antialiasing disagrees.
- * That leaves webkit's look-packed cell 1.03× under the limit, and Linux WebKit
- * is unmeasured. The limit was not moved to make room: if a gallery cell
- * reddens, dump it (PARITY_DUMP=1) and read the mask — residue on outlines is
- * AA and calls for a gallery limit calibrated with mutants the way this one
- * was; residue on whole triangles is a defect.
- */
-const BAD_RATIO_LIMIT = 0.005;
-/**
- * Allowed relative difference in drawn-content pixel counts — the
- * missing-part guard. Measured noise ≤ 0.22%, except linux WebKit at ≤ 0.40%;
- * blanking even the smallest mesh of the Spine example export these limits
- * were first read on moved it past ~1.6%, a dropped tint ~6%. On the test
- * rigs (macOS chromium) the noise reads 0.000–0.038%.
- */
-const CONTENT_MISMATCH_LIMIT = 0.015;
-
 /** See the header: an on-demand instrument, never a threshold. */
 const DUMP = process.env.PARITY_DUMP === '1';
-
-/**
- * What this suite asks of the shared differ (`tests/pixelDiff.ts`): the demo
- * stage paints a floor strip along its bottom edge, which is backdrop and not
- * artwork, so it must not be counted as content.
- */
-const PARITY_DIFF = { floorStrip: true } as const;
-/** The two source rects under one clip: the same picture, so no more raw differences than the seam canary calls alive. */
-const SOURCE_RECT_RAW_LIMIT = 10;
-
-async function captureStage(
-  page: Page,
-  stage: string,
-  query: string,
-  backend: 'canvas2d' | 'webgl',
-): Promise<Buffer> {
-  await page.goto(`${stage}?${query}&backend=${backend}`);
-  const stats = page.locator('#stats');
-  // A frozen scene has settled when every mesh reuses its raster: the pose
-  // (including any physics) has stopped moving, so the screenshot is
-  // deterministic. Content-based wait — no arbitrary sleeps.
-  await expect(stats).toContainText(/mesh canvases 0 drawn \(0 tris\) \/ \d+ reused/);
-  if (backend === 'webgl') {
-    // Guard the guard: if WebGL were unavailable this test would diff
-    // canvas2d against itself and pass vacuously.
-    await expect(stats).toContainText('· webgl');
-    await expect(stats).not.toContainText('unavailable');
-  }
-  return page.locator('#stage').screenshot();
-}
 
 for (const scene of SCENES) {
   test(`canvas2d / webgl parity: ${scene.name}`, async ({ page }, testInfo) => {
@@ -314,20 +193,6 @@ for (const scene of SCENES) {
  * tolerance 0 by rig-c's own gate, and a pose doubt is a rigc issue.
  */
 
-/** Waits for a frozen scene to settle in either mode, then captures the stage. */
-async function captureMode(page: Page, stage: string, query: string, mode: 'dom' | 'canvas'): Promise<Buffer> {
-  if (mode === 'dom') return captureStage(page, stage, query, 'webgl');
-  await page.goto(`${stage}?${query}&mode=canvas`);
-  const stats = page.locator('#stats');
-  // Settled when the record stopped changing: the frame is reused, not redrawn.
-  await expect(stats).toContainText(/frames 0 drawn \/ \d+ reused/);
-  // Guard the guard: a canvas cell that fell back to canvas2d would be
-  // measuring the fallback, which is not the mode's path.
-  await expect(stats).toContainText('· webgl');
-  await expect(stats).not.toContainText('fallback');
-  return page.locator('#stage').screenshot();
-}
-
 /**
  * Shift-tolerant bad pixels allowed between the two modes, as a fraction of
  * drawn content — one limit for the test-rig scenes and one for the gallery
@@ -363,7 +228,6 @@ async function captureMode(page: Page, stage: string, query: string, mode: 'dom'
  * leave; Linux is unmeasured.
  */
 
-
 /**
  * The missing-part guard between the modes. MEASURED floor 0.000–1.401% (the
  * top was chromium's walk + tint on the Spine example export; webkit read
@@ -373,7 +237,6 @@ async function captureMode(page: Page, stage: string, query: string, mode: 'dom'
  * ever read. A missing mesh does not reliably move it everywhere (glow:
  * 0.17%), which is the bad-ratio limit's job.
  */
-
 
 for (const scene of SCENES) {
   test(`dom / canvas parity: ${scene.name}`, async ({ page }, testInfo) => {
