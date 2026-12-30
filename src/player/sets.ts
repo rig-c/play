@@ -1,4 +1,4 @@
-import { type CompiledDocument, type CoreSlotRow, poseRawSetup, type RawClip, type RawDrawn, type RawPose } from '@rig-c/core/core';
+import { type CompiledDocument, type CoreSlotRow, type LocalAdjust, poseRawSetup, type RawClip, type RawDrawn, type RawPose } from '@rig-c/core/core';
 import type { RigSet } from '../loadModel.js';
 import type { SetActivationOptions } from '../player.js';
 
@@ -37,6 +37,51 @@ export function easeProgress(ease: SetEase): number {
 /** smoothstep(u) = u²(3 − 2u): 0 → 1, flat at both ends, never outside [0, 1]. */
 export function smoothstep(u: number): number {
   return u * u * (3 - 2 * u);
+}
+
+type EaseLocal = (ease: SetEase, from: number | null, to: number | null, clip: number) => number;
+
+/** The local shown at this progress, from fixed rotations or the clip's local. */
+export function easeRotation(ease: SetEase, from: number | null, to: number | null, clip: number, overshoot: boolean): number {
+  const start = from ?? clip;
+  const end = to ?? clip;
+  const u = easeProgress(ease);
+  const w = overshoot ? (u < 1 ? 1.2 * u : 1) : smoothstep(u);
+  return start + normaliseDegrees(end - start) * w;
+}
+
+export function applyEasedLocals(
+  easing: SetEase, locals: Parameters<LocalAdjust>[0], drawn: ReadonlyMap<string, number> | null, easeLocal: EaseLocal,
+): void {
+  for (const bone of easing.bones.keys()) easing.clip.set(bone, locals.bone(bone).rotation);
+  if (drawn !== null) {
+    for (const [bone, rotation] of drawn) if (!easing.bones.has(bone)) locals.bone(bone).rotation = rotation;
+  }
+  for (const [bone, { from, to }] of easing.bones) {
+    locals.bone(bone).rotation = easeLocal(easing, from, to, easing.clip.get(bone) as number);
+  }
+}
+
+export function bonesForEase(
+  before: ReadonlyMap<string, number> | null, after: ReadonlyMap<string, number> | null, previous: SetEase | null, easeLocal: EaseLocal,
+): SetEase['bones'] {
+  const candidates = drawnChanged(before, after);
+  if (previous !== null) for (const bone of previous.bones.keys()) candidates.add(bone);
+  const bones = new Map<string, { from: number | null; to: number | null }>();
+  for (const bone of candidates) {
+    const to = after?.get(bone) ?? null;
+    let from: number | null;
+    const eased = previous?.bones.get(bone);
+    if (previous !== null && eased !== undefined) {
+      // Mid-ease: what it shows now. At u = 0 that is the previous start, the clip's value included.
+      from = previous.elapsed > 0 ? easeLocal(previous, eased.from, eased.to, previous.clip.get(bone) as number) : eased.from;
+    } else {
+      from = before?.get(bone) ?? null;
+    }
+    if (from === to) continue;
+    bones.set(bone, { from, to });
+  }
+  return bones;
 }
 
 /** `options.physics` of a set call, checked before anything changes. */
@@ -86,6 +131,17 @@ export function normaliseDegrees(deg: number): number {
   let v = ((deg % 360) + 360) % 360;
   if (v > 180) v -= 360;
   return v;
+}
+
+/** Setup pose with the active sets' already-resolved local rotations. */
+export function poseWithDrawnLocals(view: CompiledDocument, drawn: ReadonlyMap<string, number>): RawPose {
+  return poseRawSetup({
+    ...view,
+    bones: view.bones.map((bone) => {
+      const rotation = drawn.get(bone.name);
+      return rotation === undefined ? bone : { ...bone, rotation };
+    }),
+  });
 }
 
 /**

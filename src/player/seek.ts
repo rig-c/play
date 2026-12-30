@@ -26,6 +26,24 @@ export interface SeekCache {
   readonly exact: Map<number, SeekExactEntry>;
 }
 
+/** Replay a fixed grid of steps, then step the remaining distance to `time`. */
+export function replaySteps(stepper: LiveTrack | LiveTracks, time: number, seekStep: number, step: (dt: number) => void): void {
+  const steps = Math.floor(time / seekStep);
+  for (let i = 0; i < steps; i++) step(seekStep);
+  const rest = time - stepper.trackTime;
+  if (rest > 0) step(rest);
+}
+
+/** The runtime seek uses the same floating-point additions as a replay. */
+export function replayClock(time: number, seekStep: number): number {
+  const steps = Math.floor(time / seekStep);
+  let clock = 0;
+  for (let i = 0; i < steps; i++) clock += seekStep;
+  const rest = time - clock;
+  if (rest > 0) clock += rest;
+  return clock;
+}
+
 export function extendGrid(
   cache: SeekCache, steps: number, seekStep: number,
   readParameters: (live: LiveTrack | LiveTracks) => ReadonlyMap<string, PhysicsParameterRead>,
