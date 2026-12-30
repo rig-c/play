@@ -410,10 +410,13 @@ export class CanvasRenderer {
   private countClips(order: PosedSlot[]): void {
     const seen = new Set<PosedClip>();
     for (const slot of order) {
-      const clip = slot.clip;
+      const source = this.backendActive === 'canvas2d' ? composedClips.get(slot)?.source : undefined;
+      const clip = (source ?? slot).clip;
       if (!clip || seen.has(clip)) continue;
       seen.add(clip);
-      if (this.clipping && clip.polygon.length >= 6) this.clipCount++;
+      // Run the same plan (including the Float32 check for concave
+      // pieces) without cutting triangles or touching the cached raster.
+      if (this.clipping && clip.polygon.length >= 6 && clipThrough(clip, [], [], []) !== null) this.clipCount++;
       else this.clipSkipCount++;
     }
   }

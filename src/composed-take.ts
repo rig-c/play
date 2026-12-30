@@ -1,15 +1,18 @@
 import { CanvasRenderer, rememberComposedClip, type CanvasBackend, type CanvasViewport } from './CanvasRenderer.js';
-import { cameraLimits, createCameraHandoff, easeCamera, planeOffsets, planeShift, pointerTarget, type CameraMode } from './composed-camera.js';
+import { createCameraHandoff, easeCamera, planeOffsets, planeShift, pointerTarget, type CameraMode } from './composed-camera.js';
 import { loadModel, type ModelAssets, type ReadDocument } from './loadModel.js';
-import { RigPlayer, type BoneAdjust } from './player.js';
+import { RigPlayer } from './player.js';
 import { type PosedClip, type PosedFrame, type PosedRegion, type PosedSlot } from './posedFrame.js';
 import {
   bindSceneCameraReport, projectSceneCamera, sceneCameraDriftEvidence, sceneCameraModelDigest, sceneCameraTransform,
   type BoundSceneCamera, type SceneCameraFrame, type SceneCameraRefusal,
 } from './scene-camera.js';
-import { discoverTurnDials, normalizedDial, type TurnDial } from './turnDials.js';
+import { discoverTurnDials, type TurnDial } from './turnDials.js';
+import { createTurnControl } from './composed-take/turn-control.js';
+import { displacementLimits, measureLayout, type Layout } from './composed-take/layout.js';
+import { edgeTolerance, livePlates, plateEnvelope, motionInput, plateMotion, keyedMotion, type LivePlate, type NamedPlanes, type Plate } from './composed-take/motion.js';
 import { backdropAlphaAudit } from './composed-take/backdrop-audit.js';
-import { bindPlateTracks, ZERO_RANGE, type BakedTrack, type Range } from './composed-take/plate-tracks.js';
+import { bindPlateTracks, ZERO_RANGE } from './composed-take/plate-tracks.js';
 import { createScenePlayback } from './composed-take/scene-playback.js';
 import { fetchSceneReport, hashModelResponse } from './composed-take/scene-report.js';
 
@@ -131,17 +134,9 @@ export interface MountedTake<PlaneOffsets extends Offsets = Offsets> {
 
 const NEUTRAL = { x: 0, y: 0 };
 const PLANES = ['background', 'figure', 'foreground'] as const;
-const DEFAULT_TRANSITION_MS = 120;
 const BACKDROP_GAIN = -0.55;
 // Normalized distance from the stage center needed to reach each compiled endpoint.
 const TURN_FULL_RANGE_AT_STAGE_EDGE = 1;
-
-function turnCoordinate(axis: TurnDial['axis'], point: Point): number {
-  return axis === 'pitch' ? point.y : point.x;
-}
-
-type Plate = { id: string; role: 'backdrop' | 'overlay'; setup: PosedRegion; baked?: BakedTrack };
-type NamedPlanes = { plates: Plate[]; backdrop: string; figureSlots: ReadonlySet<string>; gains: ReadonlyMap<string, number> };
 
 function checkMode(mode: CameraMode): void {
   if (mode !== 'fixed' && mode !== 'pan' && mode !== 'parallax') {
@@ -373,19 +368,7 @@ export function renderSceneCameraFrame(
   drawSceneCamera(renderer, pose, frame, backing);
 }
 
-type Layout = {
-  cssWidth: number;
-  cssHeight: number;
-  width: number;
-  height: number;
-  dpr: number;
-  excursion: Point;
-  native: boolean;
-};
-
 const stageTop = (stage: CanvasViewport) => stage.y + stage.height;
-const edgeTolerance = (a: number, b: number) => Math.max(Math.abs(a), Math.abs(b), 1) * 2 ** -23;
-
 function requireStage(stage: ModelAssets['stage']): CanvasViewport {
   if (!stage || ![stage.x, stage.y, stage.width, stage.height, stage.x + stage.width, stageTop(stage)].every(Number.isFinite)
     || stage.x + stage.width <= stage.x || stageTop(stage) <= stage.y) {
@@ -463,47 +446,8 @@ function backdropGuard(audit: ReturnType<typeof backdropAlphaAudit>, stage: Canv
   };
 }
 
-type LivePlate = { plate: Plate; slot: PosedRegion; live: Point };
-
 function plateCoverageError(id: string, mode: CameraMode, detail: string): ComposedTakeError {
   return new ComposedTakeError('COMPOSED_BACKDROP_COVERAGE', `plane ${JSON.stringify(id)} in ${mode}: ${detail}`);
-}
-
-function livePlates(frame: PosedFrame, named: NamedPlanes, mode: CameraMode): LivePlate[] {
-  const slots = new Map(frame.order.map(slot => [slot.slot, slot]));
-  return named.plates.map(plate => {
-    const { id, role, setup, baked } = plate;
-    const slot = slots.get(setup.slot);
-    if (slot?.kind !== 'region') throw plateCoverageError(id, mode, 'missing live rigid quad (all edges)');
-    if (!baked && role === 'overlay') return { plate, slot, live: NEUTRAL };
-
-    const { corners } = slot;
-    const x = corners[0] - setup.corners[0];
-    const y = setup.corners[1] - corners[1];
-    const range = baked?.range ?? ZERO_RANGE;
-    const tolerance = Math.max(...corners.map((value, i) => edgeTolerance(value, setup.corners[i])));
-    if (slot.region !== setup.region || slot.page !== setup.page || corners.length !== 8
-      || !corners.every((value, i) => Math.abs(value - (setup.corners[i] + (i % 2 === 0 ? x : -y))) <= tolerance)
-      || x < range.minX - tolerance || x > range.maxX + tolerance
-      || y < range.minY - tolerance || y > range.maxY + tolerance) {
-      throw plateCoverageError(id, mode, 'live quad is outside its stable translation contract (all edges)');
-    }
-    return { plate, slot, live: { x, y } };
-  });
-}
-
-function plateEnvelope(baked: Range, pointer: Point, sweep: Point, mode: CameraMode): Range {
-  if (mode === 'fixed') return baked;
-  if (mode === 'pan') return {
-    minX: baked.minX - pointer.x, maxX: baked.maxX + pointer.x,
-    minY: baked.minY - pointer.y, maxY: baked.maxY + pointer.y,
-  };
-  // Linear key intervals, sine travel, bounded pointer easing and handoffs
-  // stay in the axis-wise hull of the automatic and pointer endpoints.
-  const x = Math.max(pointer.x, sweep.x);
-  const y = Math.max(pointer.y, sweep.y);
-  return { minX: Math.min(baked.minX, -x), maxX: Math.max(baked.maxX, x),
-    minY: Math.min(baked.minY, -y), maxY: Math.max(baked.maxY, y) };
 }
 
 function checkPlateEnvelopes(
@@ -619,24 +563,9 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
   if (loop !== true && (loop !== false || sceneReportUrl === undefined)) {
     throw new ComposedTakeError('COMPOSED_LOOP_REQUIRED', 'declare the existing take as loop: true');
   }
-  const override = options.maxDisplacement;
-  const validLimit = (limit: Point) => limit && Number.isFinite(limit.x) && limit.x >= 0
-    && Number.isFinite(limit.y) && limit.y >= 0;
-  if (override !== undefined && !validLimit(override)) {
-    throw new ComposedTakeError('COMPOSED_INVALID_DISPLACEMENT', 'x and y must both be finite nonnegative CSS pixel excursions');
-  }
-  const explicit = override && { ...override };
-  const sweep = options.autoSweep;
-  if (sweep !== undefined && (!sweep || !Number.isFinite(sweep.periodSeconds) || sweep.periodSeconds <= 0
-    || !validLimit(sweep.maxDisplacement))) {
-    throw new ComposedTakeError('COMPOSED_INVALID_DISPLACEMENT', 'autoSweep needs a positive finite periodSeconds and finite nonnegative axis caps');
-  }
-  const sweepLimit = sweep ? { ...sweep.maxDisplacement } : NEUTRAL;
-  const sweepPeriod = sweep?.periodSeconds;
-  const transitionSeconds = (options.transitionMs === undefined ? DEFAULT_TRANSITION_MS : options.transitionMs) / 1000;
-  if (!Number.isFinite(options.transitionMs ?? DEFAULT_TRANSITION_MS) || !(transitionSeconds > 0)) {
-    throw new ComposedTakeError('COMPOSED_INVALID_DISPLACEMENT', 'transitionMs must be positive and finite');
-  }
+  const { explicit, sweepLimit, sweepPeriod, transitionSeconds } = displacementLimits(
+    options, detail => new ComposedTakeError('COMPOSED_INVALID_DISPLACEMENT', detail),
+  );
   const report = sceneReportUrl === undefined ? undefined : await fetchSceneReport(sceneReportUrl, phaseEnabled, refuseSceneCamera, error => error instanceof ComposedTakeError);
   const digest = sceneReportUrl === undefined ? null : sceneCameraModelDigest(report, refuseSceneCamera);
   if (digest === null && loop !== true) throw new ComposedTakeError('COMPOSED_LOOP_REQUIRED', 'declare the existing take as loop: true');
@@ -712,51 +641,9 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       refuse(code, detail) { throw new ComposedTakeError(code, detail); },
     });
     scene.configureScene(initial, initialAnimation, loop, 0, true, true);
-    let turnInput = { weight: 0, pointer: NEUTRAL };
-    let posedTurnInput = turnInput;
-    let turnValues: readonly TurnValue[] = [];
-
-    const adjustTurn: BoneAdjust = (bones, ctx) => {
-      scene.apply(bones, ctx);
-      const { weight, pointer } = turnInput;
-      turnValues = dials.map(dial => {
-        const { axis, bone, channel, min, max } = dial;
-        const locals = bones.bone(bone);
-        // Core starts each pose from setup and applies the live timelines before this hook.
-        const baked = locals[channel];
-        const n = turnCoordinate(axis, pointer) / TURN_FULL_RANGE_AT_STAGE_EDGE;
-        const limited = normalizedDial(n, dial);
-        const value = weight === 0 ? baked : (1 - weight) * baked + weight * limited;
-        if (value !== baked) locals[channel] = value;
-        return { axis, min, max, baked, pointer: limited, value };
-      });
-      posedTurnInput = turnInput;
-    };
-
-    function syncTurn(next: CameraMode): void {
-      if (!dials.length) return;
-      const weight = mode === 'parallax' && next === mode ? handoff.weight : 0;
-      const pointer = weight === 0 ? NEUTRAL : handoff.pointer;
-      if (weight !== turnInput.weight || pointer.x !== turnInput.pointer.x || pointer.y !== turnInput.pointer.y) {
-        turnInput = { weight, pointer };
-      }
-    }
-
-    function changedExternalAdjust(player: RigPlayer): boolean {
-      const current = player.adjust !== null && player.adjust !== adjustTurn;
-      return scene.setExternalAdjust(current);
-    }
-
-    function syncAdjust(player: RigPlayer, changed: boolean): void {
-      if (!hasSceneDeclaration) {
-        if (player.adjust === adjustTurn && posedTurnInput !== turnInput) player.repose();
-        return;
-      }
-      const needsHook = dials.length > 0 || scene.clock !== null;
-      if (needsHook && player.adjust === null) player.adjust = adjustTurn;
-      else if (!needsHook && player.adjust === adjustTurn) player.adjust = null;
-      else if (changed || posedTurnInput !== turnInput) player.repose();
-    }
+    const { adjustTurn, syncTurn, changedExternalAdjust, syncAdjust, readouts } = createTurnControl(
+      dials, scene, handoff, hasSceneDeclaration, () => mode, TURN_FULL_RANGE_AT_STAGE_EDGE,
+    );
 
     Object.assign(surface.style, {
       position: 'relative', overflow: 'hidden', width: '100%', height: '100%', aspectRatio: `${stage.width} / ${stage.height}`,
@@ -809,18 +696,9 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     }
 
     function measure(): void {
-      const box = surface.getBoundingClientRect();
-      const cssWidth = box.width || stage.width;
-      const cssHeight = box.height || stage.height;
-      const dpr = window.devicePixelRatio;
-      if (layout?.cssWidth === cssWidth && layout.cssHeight === cssHeight && layout.dpr === dpr) return;
-      const width = Math.ceil(cssWidth * dpr);
-      const height = Math.ceil(cssHeight * dpr);
-      const pixelRatio = width / stage.width;
-      const native = [stage.x, stage.y, stage.width, stage.height].every(Number.isInteger)
-        && stage.width * pixelRatio === width && stage.height * pixelRatio === height;
-      const excursion = explicit ?? cameraLimits(cssWidth, cssHeight);
-      layout = { cssWidth, cssHeight, width, height, dpr, native, excursion };
+      const measured = measureLayout(surface, window.devicePixelRatio, stage, explicit, layout);
+      if (layout === measured) return;
+      layout = measured;
       legacyLayoutPending = true;
       if (!bound) applyLegacyLayout();
     }
@@ -834,6 +712,10 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
 
     const cssTarget = (point: Point, excursion: Point): Point => ({ x: point.x * excursion.x, y: point.y * excursion.y });
 
+    function inputFor(next: CameraMode, excursion: Point) {
+      return motionInput(mode, next, camera, excursion, handoff, poser.time, sweepPeriod, sweepLimit);
+    }
+
     function prepareFrame(
       frame: PosedFrame, plates: LivePlate[], next: CameraMode, excursion: Point, named: NamedPlanes | undefined,
     ): { frame: PosedFrame; offsets: Offsets } {
@@ -844,35 +726,9 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       let frameOffsets = shifts;
       let namedShifts: Map<string, Point> | undefined;
       if (named) {
-        const liveByPlane = new Map(plates.map(plate => [plate.plate.id, plate]));
-        const changingMode = mode !== next;
-        const weight = changingMode ? 0 : handoff.weight;
-        const pointer = cssTarget(changingMode ? NEUTRAL : next === 'pan' ? camera : handoff.pointer, excursion);
-        const phase = sweepPeriod === undefined ? 0 : Math.sin(2 * Math.PI * ((poser.time % sweepPeriod) / sweepPeriod));
-        const automatic = { x: sweepLimit.x * phase, y: sweepLimit.y * phase };
-        const liveOffsets = new Map<string, Point>();
-        namedShifts = new Map();
-        for (const [id, gain] of named.gains) {
-          const state = liveByPlane.get(id);
-          const live = state?.live ?? NEUTRAL;
-          const translated = planeShift(pointer, next === 'pan' ? 1 : gain);
-          const baked = state?.plate.baked;
-          let correction = NEUTRAL;
-          let displayed = { x: live.x / worldX, y: live.y / worldY };
-          if (next === 'pan') {
-            correction = translated;
-            displayed = { x: displayed.x + correction.x, y: displayed.y + correction.y };
-          } else if (next === 'parallax') {
-            const auto = baked ? displayed : planeShift(automatic, gain);
-            displayed = { x: (1 - weight) * auto.x + weight * translated.x,
-              y: (1 - weight) * auto.y + weight * translated.y };
-            correction = baked ? { x: weight * (translated.x - auto.x), y: weight * (translated.y - auto.y) } : displayed;
-            if (baked && weight === 1 && pointer.x === 0 && pointer.y === 0) centered.set(state.plate.setup.slot, state.plate.setup);
-          }
-          liveOffsets.set(id, displayed);
-          namedShifts.set(id, correction);
-        }
-        frameOffsets = Object.fromEntries(liveOffsets);
+        const motion = plateMotion(named, plates, next, worldX, worldY, inputFor(next, excursion), centered);
+        frameOffsets = motion.offsets;
+        namedShifts = motion.shifts;
       }
       const shiftFor = (slot: PosedSlot) => {
         const { x, y } = namedShifts?.get(planes.get(slot.slot)!) ?? shifts[planes.get(slot.slot)!];
@@ -963,20 +819,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
 
     function drawKeyedFrame(frame: PosedFrame, next: CameraMode, excursion: Point, view: SceneCameraFrame): Offsets {
       let displayed: Offsets = planeOffsets(cssTarget(camera, excursion), next);
-      if (keyedGains) {
-        const changingMode = mode !== next;
-        const weight = changingMode ? 0 : handoff.weight;
-        const pointer = cssTarget(changingMode ? NEUTRAL : next === 'pan' ? camera : handoff.pointer, excursion);
-        const phase = sweepPeriod === undefined ? 0 : Math.sin(2 * Math.PI * ((poser.time % sweepPeriod) / sweepPeriod));
-        const sweep = { x: sweepLimit.x * phase, y: sweepLimit.y * phase };
-        const input = next === 'pan' ? pointer : {
-          x: (1 - weight) * sweep.x + weight * pointer.x,
-          y: (1 - weight) * sweep.y + weight * pointer.y,
-        };
-        displayed = Object.fromEntries([...keyedGains].map(([id, gain]) => [
-          id, next === 'fixed' ? NEUTRAL : planeShift(input, next === 'pan' ? 1 : gain),
-        ]));
-      }
+      if (keyedGains) displayed = keyedMotion(keyedGains, next, inputFor(next, excursion));
       // Convert display CSS offsets to world units before the shared
       // projection. The reciprocal zoom cancels the projection's zoom.
       const worldX = view.output.width / layout.cssWidth / view.zoom;
@@ -1007,7 +850,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
         keyedAdmission = undefined;
         if (legacyLayoutPending) applyLegacyLayout();
         const checks = coverageChecks ??= createCoverageChecks();
-        const plates = named ? livePlates(frame, named, next) : [];
+        const plates = named ? livePlates(frame, named, next, plateCoverageError) : [];
         if (named) checkPlateEnvelopes(stage, layout, next, excursion, plates, named.gains, sweepLimit);
         else checks.requireCoverage(backdrop, layout, next);
         const prepared = prepareFrame(frame, plates, next, excursion, named);
@@ -1214,12 +1057,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       cameraExcursionFor,
       get cameraTarget() { return cssTarget(target, cameraExcursionFor(mode)); },
       get turnReadouts() {
-        return turnValues.map(reading => {
-          const n = turnCoordinate(reading.axis, target);
-          const clamped = mode === 'parallax' && hover !== undefined && (Math.abs(n) >= TURN_FULL_RANGE_AT_STAGE_EDGE
-            || (n < 0 && reading.min === 0) || (n > 0 && reading.max === 0));
-          return { ...reading, clamped };
-        });
+        return readouts(target, hover !== undefined);
       },
       get refusal() { return refusal; },
       setCamera, advance, render,
