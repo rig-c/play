@@ -5,13 +5,10 @@ import { discoverTurnDials } from '../turnDials.js';
 import { createScenePlayback } from './scene-playback.js';
 import { createTurnControl } from './turn-control.js';
 
-// Normalized distance from the stage center needed to reach each compiled endpoint.
-const TURN_FULL_RANGE_AT_STAGE_EDGE = 1;
-
 type SceneOptions = Omit<Parameters<typeof createScenePlayback>[0], 'dialBones'>;
 
 export function sceneControl(options: SceneOptions, pointerTurn: boolean, animation: string, loop: boolean,
-  currentMode: () => CameraMode,
+  currentMode: () => CameraMode, fullRange: number,
 ) {
   const { assets, initial, transitionSeconds, report, phaseEnabled } = options;
   const dials = pointerTurn
@@ -23,7 +20,7 @@ export function sceneControl(options: SceneOptions, pointerTurn: boolean, animat
   const scene = createScenePlayback({ ...options, dialBones });
   scene.configureScene(initial, animation, loop, 0, true, true);
   const { adjustTurn, syncTurn, changedExternalAdjust, syncAdjust, readouts } = createTurnControl(
-    dials, scene, handoff, hasSceneDeclaration, currentMode, TURN_FULL_RANGE_AT_STAGE_EDGE,
+    dials, scene, handoff, hasSceneDeclaration, currentMode, fullRange,
   );
 
   function attach(poser: RigPlayer) {

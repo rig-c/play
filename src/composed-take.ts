@@ -137,6 +137,9 @@ export interface MountedTake<PlaneOffsets extends Offsets = Offsets> {
 const BACKDROP_GAIN = -0.55;
 const NEUTRAL = { x: 0, y: 0 };
 
+// Normalized distance from the stage center needed to reach each compiled endpoint.
+const TURN_FULL_RANGE_AT_STAGE_EDGE = 1;
+
 const { slotLists, bindPlanes, keyedPlaneGains } = planeBindings(ComposedTakeError, BACKDROP_GAIN);
 const { checkOptions, loadTake, bindCamera, requireStage } = takeAdmission(ComposedTakeError, refuseSceneCamera);
 
@@ -333,7 +336,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       sampledBackdrop: driftEvidence?.backdrop, planes, backdropPlane, cameraFor, phaseUnavailable,
       isHovering: () => hover !== undefined, pointerPhase: () => phasePointerX,
       refuse(code, detail) { throw new ComposedTakeError(code, detail); },
-    }, namedInput && options.pointerTurn !== false, initialAnimation, loop, () => mode);
+    }, namedInput && options.pointerTurn !== false, initialAnimation, loop, () => mode, TURN_FULL_RANGE_AT_STAGE_EDGE);
 
     Object.assign(surface.style, {
       position: 'relative', overflow: 'hidden', width: '100%', height: '100%', aspectRatio: `${stage.width} / ${stage.height}`,
