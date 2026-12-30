@@ -1,69 +1,19 @@
-import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { expect, test, type Page } from '@playwright/test';
 import { build } from 'vite';
-import type { Backend, Clock, Draw, MountOptions, Move, Point, SceneCameraWindow, Source } from './scene-camera-harness.js';
-
-type Sample = {
-  frame?: number;
-  authored_time: number;
-  compiled_time: number;
-  pan: [number, number];
-  zoom: number;
-  view: number[];
-  backdrop_quad: number[][];
-  figures: { id: string; bounds: number[] | null }[];
-};
-type CameraTrack = { duration: number; compiled_duration: number; loop: boolean; frames: Sample[] };
-type Plate = { name: string; image: string; at: [number, number]; size: [number, number]; sha256: string };
-type Report = { spec: string; plates: Plate[]; camera: { model_sha256: string; tracks: Record<string, CameraTrack> } };
-type OracleSample = Sample & { requested_time: number };
-type RichOracle = {
-  tracks: Record<string, {
-    samples: Record<string, OracleSample>;
-    row_interpolation_controls: { sample: string; linear_row_pan: [number, number] }[];
-  }>;
-};
-
-const fixtures = 'tests/fixtures/scene-camera';
-const composedDirection = 'tests/fixtures/composed-direction';
-const original = join(composedDirection, 'original');
-const overscan = join(composedDirection, 'overscan');
-const figure = process.env.SCENE_CAMERA_FIGURE_DIR ?? 'public/rigs/figure';
-const origin = 'http://127.0.0.1:37143';
-const prefix = '/scene-camera';
-const linear = { modelUrl: `${prefix}/linear/skeleton.model.json`, sceneReportUrl: `${prefix}/linear/report.json` };
-const rich = { modelUrl: `${prefix}/eased/skeleton.model.json`, sceneReportUrl: `${prefix}/eased/report.json` };
-const v1 = `${prefix}/linear/legacy.json`;
-const reserialized = `${prefix}/linear/reserialized.model.json`;
-const absoluteTolerance = 0.001;
-const outputClip = { x: 0, y: 0, width: 128, height: 128 };
-const allPixels = outputClip.width * outputClip.height;
-const modelSha256 = '01cf0c46b8f028fca3f90657ddec668e9e8bff6aa7c1fcf01e65300403e15a23';
-const hash = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
-const coveragePath = `${prefix}/coverage`;
-const exact = { modelUrl: `${coveragePath}/skeleton.model.json`, sceneReportUrl: `${coveragePath}/exact.json` };
-const expandedEcho = { ...exact, sceneReportUrl: `${coveragePath}/expanded-echo.json` };
-const boundary = { ...linear, sceneReportUrl: `${coveragePath}/boundary.json` };
-const laterTight = { ...linear, sceneReportUrl: `${coveragePath}/later-tight.json` };
-const coverageCode = 'COMPOSED_BACKDROP_COVERAGE';
-const maxPan = { pointer: { x: 1, y: 0.5 } };
+import type { SceneCameraWindow } from './scene-camera-harness.js';
+import {
+  fixtures, overscan, figure, origin, prefix, linear, rich, v1, reserialized, outputClip, allPixels,
+  modelSha256, hash, exact, expandedEcho, boundary, laterTight, coverageCode, maxPan, inputs,
+  routeCoverage as installCoverage,
+} from './scene-camera/fixtures.js';
+import {
+  authored, mounted, direct, close, coordinates, slot, projectScene, checkReport, checkProjection, checkDraws,
+} from './scene-camera/projection.js';
 
 let inputFiles: ReturnType<typeof inputs> | undefined;
-function inputs() {
-  return Promise.all([
-    readFile(join(fixtures, 'linear.report.json')),
-    readFile(join(overscan, 'skeleton.model.json')),
-    readFile(join(fixtures, 'eased/expected.json'), 'utf8'),
-  ]).then(([reportFile, modelBytes, oracleText]) => {
-    const report: Report = JSON.parse(reportFile.toString());
-    const oracle: RichOracle = JSON.parse(oracleText);
-    const legacy = { ...report, spec: 'spine-parts-scene-report/1', camera: undefined };
-    const changedBytes = Buffer.from(JSON.stringify(JSON.parse(modelBytes.toString())));
-    return { report, reportFile, modelBytes, legacy, changedBytes, oracle };
-  });
-}
+const routeCoverage = (page: Page) => installCoverage(page, inputFiles ??= inputs());
 
 let harness: Promise<string> | undefined;
 function compileHarness() {
@@ -114,104 +64,6 @@ test.beforeEach(async ({ page }) => {
   await page.goto(`${origin}${prefix}/probe.html`);
   await page.waitForFunction(() => Boolean((window as SceneCameraWindow).sceneCameraTest));
 });
-
-function rectangle([left, top, right, bottom]: number[]) {
-  return [[left, bottom], [left, top], [right, top], [right, bottom]];
-}
-
-function withBackdropQuads(report: Report, quad: (row: Sample) => number[][]): Report {
-  const { camera } = report;
-  const { idle } = camera.tracks;
-  const frames = idle.frames.map(row => ({ ...row, backdrop_quad: quad(row) }));
-  return { ...report, camera: { ...camera, tracks: { ...camera.tracks, idle: { ...idle, frames } } } };
-}
-
-async function routeCoverage(page: Page) {
-  const [{ report }, originalModel, receiptText] = await Promise.all([
-    inputFiles ??= inputs(), readFile(join(original, 'skeleton.model.json')),
-    readFile(join(composedDirection, 'receipts/original.compose.json'), 'utf8'),
-  ]);
-  const originalModelHash = hash(originalModel);
-  expect(originalModelHash).toBe('b5f1bc5de634d763fe5737977b0237725a07b49cf20746cae66cae13c6668fe9');
-  const receipt: { plates: { name: string; path: string; sha256: string }[] } = JSON.parse(receiptText);
-  const sourcePlate = receipt.plates.find(plate => plate.name === 'backdrop')!;
-  const plate = report.plates.find(plate => plate.name === 'backdrop')!;
-  const [x, y] = plate.at;
-  const exactQuad = rectangle([0, 0, outputClip.width, outputClip.height]);
-  const overscanQuad = rectangle([x, y, x + plate.size[0], y + plate.size[1]]);
-  // Keep the Parts clocks, camera keys and views. Use the nominal rectangles
-  // of the two public plates so the comparison has exact pixel boundaries.
-  const exactReport = withBackdropQuads({
-    ...report,
-    plates: report.plates.map(row => row === plate ? {
-      ...row, image: sourcePlate.path, sha256: sourcePlate.sha256, at: [0, 0], size: [outputClip.width, outputClip.height],
-    } : row),
-    camera: { ...report.camera, model_sha256: originalModelHash },
-  }, () => exactQuad);
-  const reports: Record<string, Report> = {
-    [exact.sceneReportUrl]: exactReport,
-    // Same model bytes and sampled views as exact. Only the quad claims extra room.
-    [expandedEcho.sceneReportUrl]: withBackdropQuads(exactReport, () => overscanQuad),
-    [boundary.sceneReportUrl]: withBackdropQuads(report, () => overscanQuad),
-    [laterTight.sceneReportUrl]: withBackdropQuads(report, row => row.frame === 24 ? rectangle(row.view) : overscanQuad),
-  };
-  await page.route(`${origin}${coveragePath}/**`, route => {
-    const path = new URL(route.request().url()).pathname;
-    if (path === exact.modelUrl) return route.fulfill({ contentType: 'application/json', body: originalModel });
-    if (path === `${coveragePath}/skeleton.png`) return route.fulfill({ path: join(original, 'skeleton.png') });
-    const echo = reports[path];
-    return echo ? route.fulfill({ json: echo }) : route.fallback();
-  });
-  return { first: exactReport.camera.tracks.idle.frames[0], overscanQuad };
-}
-
-function authored(seconds: number): Clock {
-  return { basis: 'authored', seconds };
-}
-function mounted(page: Page, options: MountOptions, actions: Move[]) {
-  return page.evaluate(({ options, actions }) => (window as SceneCameraWindow).sceneCameraTest.mounted(options, actions), { options, actions });
-}
-function direct(page: Page, source: Source, backend: Backend, animation: string, clocks: Clock[], options?: { backdropControlIndex?: number }) {
-  return page.evaluate(args => (window as SceneCameraWindow).sceneCameraTest.direct(args), { ...source, backend, animation, clocks, ...options });
-}
-function close(actual: number[], expected: number[], label: string, tolerance = absoluteTolerance) {
-  expect(actual, label).toHaveLength(expected.length);
-  const max = Math.max(...actual.map((value, i) => Math.abs(value - expected[i])));
-  expect(max, label).toBeLessThanOrEqual(tolerance);
-}
-const coordinates = ({ x, y }: Point) => [x, y];
-function slot(draw: Draw, name: string) {
-  const found = draw.slots.find(row => row.name === name);
-  if (!found) throw new Error(`Missing drawn slot ${name}`);
-  return found;
-}
-function figureBounds(draw: Draw) {
-  const all = draw.slots.filter(({ name }) => name.startsWith('actor:')).flatMap(({ points }) => points);
-  const xs = all.filter((_, i) => i % 2 === 0), ys = all.filter((_, i) => i % 2 !== 0);
-  expect(all.length).toBeGreaterThan(0);
-  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-}
-function projectScene([x, y]: number[], sample: Pick<Sample, 'view' | 'zoom'>) {
-  return [(x - sample.view[0]) * sample.zoom, (y - sample.view[1]) * sample.zoom];
-}
-function checkReport(draw: Draw, sample: Sample, label: string) {
-  close(figureBounds(draw), sample.figures.find(row => row.id === 'actor')!.bounds!, `${label} figure bounds`);
-  close(slot(draw, 'backdrop').points, sample.backdrop_quad.flatMap(point => projectScene(point, sample)), `${label} posed backdrop`);
-}
-function checkProjection(actual: Awaited<ReturnType<typeof direct>>[number], sample: Pick<Sample, 'view' | 'zoom'>) {
-  const { point, device, outside, outsideWorld } = actual;
-  expect(actual.outputClip).toEqual(outputClip);
-  close(coordinates(device), projectScene([point.x + 64, 128 - point.y], sample), 'public world to authored output');
-  close(coordinates(actual.roundTrip), coordinates(point), 'world round trip');
-  close(coordinates(outsideWorld), [
-    outside.x / sample.zoom + sample.view[0] - 64, 128 - (outside.y / sample.zoom + sample.view[1]),
-  ], 'inverse off the output clip');
-  close(coordinates(actual.outsideRoundTrip), coordinates(outside), 'unclamped output round trip');
-}
-function checkDraws(draws: Draw[], backend: Backend) {
-  expect(draws.map(draw => draw.backend)).toEqual(draws.map(() => backend));
-  expect(draws.some(draw => draw.triangles > 0 && draw.reused === 0)).toBe(true);
-}
 
 for (const backend of ['webgl', 'canvas2d'] as const) {
   test.describe(backend, () => {
