@@ -53,10 +53,12 @@
  */
 
 import type { BlendMode } from './posedFrame.js';
+import { framePasses, meshPasses } from './mesh-gl-blitter/passes.js';
 import { ALIGN, GUTTER, type Piece, placePiece, plan, shelfPack, validExtent } from './mesh-gl-blitter/packing.js';
-import { BLEND_FACTORS, compile, FRAGMENT_SHADER, FRAME_FRAGMENT_SHADER, FRAME_VERTEX_SHADER, link, VERTEX_SHADER } from './mesh-gl-blitter/programs.js';
+import { compile, FRAGMENT_SHADER, FRAME_FRAGMENT_SHADER, FRAME_VERTEX_SHADER, link, VERTEX_SHADER } from './mesh-gl-blitter/programs.js';
 import { type PageTexture, uploadPage } from './mesh-gl-blitter/textures.js';
-import { appendMesh, frameFloats, MAX_VERTEX_BUFFER_BYTES, MAX_VERTEX_BUFFER_SLACK_BYTES, triangleReadSource as readIndices } from './mesh-gl-blitter/vertices.js';
+import { appendMesh, frameFloats, MAX_VERTEX_BUFFER_BYTES, triangleReadSource as readIndices } from './mesh-gl-blitter/vertices.js';
+import { acquireBuffer, frameAttributes, reserveBuffer, uploadVertices } from './mesh-gl-blitter/buffers.js';
 
 /** @internal Ordinary indices for raster reads, preserving mutable inputs live. */
 export function triangleReadSource(source: ArrayLike<number>): ArrayLike<number> {
@@ -139,9 +141,6 @@ let contextsCreated = 0;
 export function glContextCount(): number {
   return contextsCreated;
 }
-
-/** Drawing-buffer growth quantum (device px). */
-const GROW_STEP = 256;
 
 /**
  * What the last flush() or flushFrame() did: its jobs, the passes it drew,
@@ -343,84 +342,16 @@ class MeshGlBlitter {
     }
     if (!this.uploadVertices(data, floats)) return this.bufferFallback();
 
-    const cleared = new Uint8Array(jobs.length);
-    const bufH = this.canvas.height;
-    let start = 0;
-    while (start < pieces.length) {
-      const pass = pieces[start].pass;
-      let end = start;
-      while (end < pieces.length && pieces[end].pass === pass) end++;
-
-      let boundPage: HTMLImageElement | null = null;
-      for (let k = start; k < end; k++) {
-        const piece = pieces[k];
-        const job = jobs[piece.job];
-        if (job.page !== boundPage) {
-          const texture = this.textureFor(job.page, job.pma);
-          if (!texture) return this.bufferFallback();
-          gl.bindTexture(gl.TEXTURE_2D, texture);
-          boundPage = job.page;
-        }
-        this.placePiece(piece, job.width, job.height, bufH, this.uScale, this.uOrigin);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        gl.drawArrays(gl.TRIANGLES, firsts[piece.job], job.triangles.length);
-      }
-
-      // If the context died mid-batch the draws above were no-ops; report it
-      // before blitting stale/blank rects onto the part canvases.
-      if (gl.isContextLost()) {
-        this.markLost();
-        return 'context-lost';
-      }
-
-      // Blit each piece onto its per-part canvas: same-task read (no
-      // preserveDrawingBuffer needed), 1:1 device px (no filtering).
-      for (let k = start; k < end; k++) {
-        const piece = pieces[k];
-        const job = jobs[piece.job];
-        const ctx = job.canvas.getContext('2d');
-        if (!ctx) continue;
-        if (!cleared[piece.job]) {
-          cleared[piece.job] = 1;
-          ctx.setTransform(1, 0, 0, 1, 0, 0);
-          // Clear the full backing: the previous raster may have been larger.
-          ctx.clearRect(0, 0, job.canvas.width, job.canvas.height);
-        }
-        if (piece.tw > 0 && piece.th > 0) {
-          ctx.drawImage(this.canvas, piece.bx, piece.by, piece.tw, piece.th, piece.tx, piece.ty, piece.tw, piece.th);
-        }
-      }
-      this.stats.passes++;
-      start = end;
-    }
-    this.stats.pieces = pieces.length;
-    // A job that drew no piece (none on a context it could get) is still cleared.
-    for (let i = 0; i < jobs.length; i++) {
-      if (cleared[i]) continue;
-      const ctx = jobs[i].canvas.getContext('2d');
-      if (!ctx) continue;
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.clearRect(0, 0, jobs[i].canvas.width, jobs[i].canvas.height);
-    }
-    return null;
+    const complete = meshPasses({
+      gl, canvas: this.canvas, stats: this.stats, scale: this.uScale, origin: this.uOrigin,
+      textureFor: this.textureFor.bind(this), placePiece: this.placePiece.bind(this),
+    }, pieces, firsts, jobs);
+    return complete ? null : this.bufferFallback();
   }
 
   /** @internal Replace only the prefix that the current draws reference. */
   private uploadVertices(data: Float32Array, floats: number): boolean {
-    if (floats === 0) return true;
-    const bytes = floats * Float32Array.BYTES_PER_ELEMENT;
-    if (floats > data.length || bytes > MAX_VERTEX_BUFFER_BYTES) return false;
-    if (bytes > this.vertexCapacityBytes) {
-      const slack = Math.min(Math.floor(floats / 4) * Float32Array.BYTES_PER_ELEMENT, MAX_VERTEX_BUFFER_SLACK_BYTES);
-      const capacity = Math.min(bytes + slack, MAX_VERTEX_BUFFER_BYTES);
-      if (!this.allocateVertexBuffer(capacity)) {
-        // A driver may fit the payload even when it declines the extra room.
-        if (capacity === bytes || this.gl.isContextLost() || !this.allocateVertexBuffer(bytes)) return false;
-      }
-    }
-    const gl = this.gl;
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, data.subarray(0, floats));
-    return true;
+    return uploadVertices(this.gl, data, floats, this.vertexCapacityBytes, this.allocateVertexBuffer.bind(this));
   }
 
   /** @internal Confirm storage only on growth, before any upload or draw. */
@@ -488,34 +419,8 @@ class MeshGlBlitter {
    * and redrawn anyway.
    */
   private reserve(width: number, height: number): boolean {
-    const canvas = this.canvas;
-    const gl = this.gl;
-    const limitW = this.limitW;
-    const limitH = this.limitH;
-    if (width > limitW || height > limitH) return false;
-    if (width > canvas.width || height > canvas.height) {
-      const w = Math.min(limitW, Math.ceil(Math.max(width, canvas.width) / GROW_STEP) * GROW_STEP);
-      const h = Math.min(limitH, Math.ceil(Math.max(height, canvas.height) / GROW_STEP) * GROW_STEP);
-      if (w * h >= this.refusedArea) return false;
-      if (w * h > this.testArea) {
-        // The test cap stands for a browser that grants less than this.
-        this.refusedArea = w * h;
-        return false;
-      }
-      const previousW = canvas.width;
-      const previousH = canvas.height;
-      canvas.width = w;
-      canvas.height = h;
-      if (gl.drawingBufferWidth < w || gl.drawingBufferHeight < h) {
-        this.refusedArea = Math.min(this.refusedArea, w * h);
-        canvas.width = previousW;
-        canvas.height = previousH;
-        return false;
-      }
-    }
-    // Held on every flush, not only after a resize: a canvas whose buffer is
-    // smaller than itself is exactly the state that draws the wrong texels.
-    return gl.drawingBufferWidth === canvas.width && gl.drawingBufferHeight === canvas.height;
+    return reserveBuffer(this.canvas, this.gl, width, height, this.limitW, this.limitH,
+      this.refusedArea, this.testArea, area => { this.refusedArea = area; });
   }
 
   /**
@@ -527,23 +432,8 @@ class MeshGlBlitter {
    * false only when even that is not granted in full.
    */
   private acquire(width: number, height: number): boolean {
-    const canvas = this.canvas;
-    let w = Math.max(canvas.width, Math.min(this.limitW, Math.ceil(width / GROW_STEP) * GROW_STEP));
-    let h = Math.max(canvas.height, Math.min(this.limitH, Math.ceil(height / GROW_STEP) * GROW_STEP));
-    for (;;) {
-      const held = w <= canvas.width && h <= canvas.height;
-      if (held || w * h < this.refusedArea) {
-        if (this.reserve(w, h)) return true;
-        if (held) return false;
-      }
-      if (w >= h && w - GROW_STEP >= canvas.width) w -= GROW_STEP;
-      else if (h - GROW_STEP >= canvas.height) h -= GROW_STEP;
-      else if (w - GROW_STEP >= canvas.width) w -= GROW_STEP;
-      else {
-        w = canvas.width;
-        h = canvas.height;
-      }
-    }
+    return acquireBuffer(this.canvas, width, height, this.limitW, this.limitH,
+      () => this.refusedArea, this.reserve.bind(this));
   }
 
   /**
@@ -599,61 +489,11 @@ class MeshGlBlitter {
     const floats = frameFloats(job.data, job.stride, job.runs);
     if (floats < 0 || !this.uploadVertices(job.data, floats)) return this.bufferFallback();
 
-    const ctx = job.canvas.getContext('2d');
-    if (ctx) {
-      ctx.setTransform(1, 0, 0, 1, 0, 0);
-      ctx.globalAlpha = 1;
-      ctx.globalCompositeOperation = 'source-over';
-    }
-    let cleared = false;
-    let boundPage: HTMLImageElement | null = null;
-    let boundBlend: BlendMode | null = null;
-    let start = 0;
-    while (start < pieces.length) {
-      const pass = pieces[start].pass;
-      let end = start;
-      while (end < pieces.length && pieces[end].pass === pass) end++;
-      for (let k = start; k < end; k++) {
-        this.placePiece(pieces[k], job.width, job.height, bufH, this.frameScale, this.frameOrigin);
-        gl.clear(gl.COLOR_BUFFER_BIT);
-        for (const run of job.runs) {
-          if (run.page !== boundPage) {
-            const texture = this.textureFor(run.page, run.pma);
-            if (!texture) return this.bufferFallback();
-            gl.bindTexture(gl.TEXTURE_2D, texture);
-            boundPage = run.page;
-          }
-          if (run.blend !== boundBlend) {
-            const [src, dst] = BLEND_FACTORS[run.blend];
-            gl.blendFuncSeparate(src, dst, gl.ONE, dst);
-            boundBlend = run.blend;
-          }
-          gl.drawArrays(gl.TRIANGLES, run.first, run.count);
-        }
-      }
-      if (gl.isContextLost()) {
-        this.markLost();
-        return 'context-lost';
-      }
-      // Same-task read, 1:1 device px.
-      if (ctx) {
-        if (!cleared) {
-          cleared = true;
-          ctx.clearRect(0, 0, job.canvas.width, job.canvas.height);
-        }
-        for (let k = start; k < end; k++) {
-          const piece = pieces[k];
-          if (piece.tw > 0 && piece.th > 0) {
-            ctx.drawImage(this.canvas, piece.bx, piece.by, piece.tw, piece.th, piece.tx, piece.ty, piece.tw, piece.th);
-          }
-        }
-      }
-      this.stats.passes++;
-      start = end;
-    }
-    this.stats.pieces = pieces.length;
-    if (ctx && !cleared) ctx.clearRect(0, 0, job.canvas.width, job.canvas.height);
-    return null;
+    const complete = framePasses({
+      gl, canvas: this.canvas, stats: this.stats, scale: this.frameScale, origin: this.frameOrigin,
+      textureFor: this.textureFor.bind(this), placePiece: this.placePiece.bind(this),
+    }, pieces, bufH, job);
+    return complete ? null : this.bufferFallback();
   }
 
   /** The mesh tier's layout, [x, y, u, v], and its premultiplied source-over. */
@@ -678,21 +518,7 @@ class MeshGlBlitter {
     const gl = this.gl;
     gl.useProgram(this.frameProgram);
     this.disableAttributes();
-    const bytes = stride * 4;
-    gl.enableVertexAttribArray(this.framePos);
-    gl.enableVertexAttribArray(this.frameUV);
-    gl.enableVertexAttribArray(this.frameColor);
-    gl.vertexAttribPointer(this.framePos, 2, gl.FLOAT, false, bytes, 0);
-    gl.vertexAttribPointer(this.frameUV, 2, gl.FLOAT, false, bytes, 8);
-    gl.vertexAttribPointer(this.frameColor, 4, gl.FLOAT, false, bytes, 16);
-    if (stride === 11) {
-      gl.enableVertexAttribArray(this.frameDark);
-      gl.vertexAttribPointer(this.frameDark, 3, gl.FLOAT, false, bytes, 32);
-    } else {
-      // No slot carries a dark colour: a constant zero, which reduces the
-      // two-colour form to the plain colour multiply.
-      gl.vertexAttrib3f(this.frameDark, 0, 0, 0);
-    }
+    frameAttributes(gl, stride, this.framePos, this.frameUV, this.frameColor, this.frameDark);
     this.bound = 'frame';
   }
 
