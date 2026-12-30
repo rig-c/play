@@ -5,7 +5,7 @@ import { type AtlasRegion, drawAtlasRegion, type PageSource, type RegionImage, s
 import { getMeshGlBlitter, meshGlUnavailableReason, triangleReadSource, type MeshBlitJob, type WebGLFallbackReason } from './MeshGlBlitter.js';
 import type { PosedClip, PosedFrame, PosedMesh, PosedRegion, PosedSlot } from './posedFrame.js';
 import { defaultMeshSourceRect as canvasSourceRect, drawTexturedTriangle as rasterizeTriangle, offsetTriangle as expandTriangle } from './dom-renderer/canvas-raster.js';
-import { copyClipToCss, localClipPath, rootClipPath } from './dom-renderer/clip-path.js';
+import { hasSimpleFill, copyClipToCss, localClipPath, rootClipPath } from './dom-renderer/clip-path.js';
 import { meshRasterIsDirty, recordMeshVertices, resizeMeshBacking } from './dom-renderer/mesh-cache.js';
 import { appendTintDefs, appendTintMatrix, applySlotStyle, slotView, type SlotKind, type SlotView } from './dom-renderer/slot-view.js';
 
@@ -333,8 +333,10 @@ export class DomRenderer {
       for (let i = 1, n = order.length; i < n && whole; i++) whole = order[i].clip === first;
       if (whole) {
         this.useClip(first);
-        this.clipOnRoot = true;
-        this.writeRootClip(this.rootClipPath());
+        if (this.clipActive) {
+          this.clipOnRoot = true;
+          this.writeRootClip(this.rootClipPath());
+        }
       }
     }
 
@@ -721,7 +723,9 @@ export class DomRenderer {
     if (clip === this.clipActive) return;
     const count = clip.polygon.length;
     const counted = this.clipsSeen.has(clip);
-    if (!this.clipping || count < 6) {
+    // CSS will fill a crossing polygon and hide a collinear one. Both
+    // must leave the slot visible when the core refuses the clip.
+    if (!this.clipping || count < 6 || !hasSimpleFill(clip.polygon)) {
       if (!counted) {
         this.clipsSeen.add(clip);
         this.clipSkipCount++;

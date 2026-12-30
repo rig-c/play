@@ -93,3 +93,25 @@ export function rootClipPath(poly: Float64Array, n: number): string {
   }
   return `${s})`;
 }
+
+/**
+ * CSS accepts collapsed rings and fills the lobes of crossing rings. Skip
+ * both before writing a root or element mask. Check proper crossings even
+ * when the two lobes have unequal areas and the signed area is nonzero.
+ */
+export function hasSimpleFill(xy: readonly number[]): boolean {
+  const n = xy.length;
+  const side = (a: number, b: number, p: number) =>
+    (xy[b] - xy[a]) * (xy[p + 1] - xy[a + 1]) - (xy[b + 1] - xy[a + 1]) * (xy[p] - xy[a]);
+  let twiceArea = 0;
+  for (let a = 0; a < n; a += 2) {
+    const b = (a + 2) % n;
+    twiceArea += side(0, a, b);
+    for (let c = a + 4; c < n; c += 2) {
+      const d = (c + 2) % n;
+      if (d === a) continue;
+      if (side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0) return false;
+    }
+  }
+  return Number.isFinite(twiceArea) && twiceArea !== 0;
+}
