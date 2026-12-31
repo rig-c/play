@@ -7,6 +7,9 @@ import { fileURLToPath } from 'node:url';
 
 const compositor = 'src/composed-camera.ts';
 const mount = 'src/composed-take.ts';
+const backdrop = 'src/composed-take/backdrop.ts';
+const planesFile = 'src/composed-take/planes.ts';
+const transformFile = 'src/composed-take/transform.ts';
 const fixture = 'tests/fixtures/composed-direction';
 const model = `${fixture}/overscan/skeleton.model.json`;
 const plantPattern = (row, name) => `C2-${row} ${name}`;
@@ -91,7 +94,7 @@ ${checkedFrame}`);
   code('missing-torso', 5, order, 'exact draw order and one draw per slot', mount,
     '      const shifts = planeOffsets(', `      frame = { ...frame, order: frame.order.filter(slot => slot.slot !== 'actor:torso') };
       const shifts = planeOffsets(`),
-  code('unbound-foreground', 8, refuse('unbound existing foreground'), named('unbound existing foreground'), mount,
+  code('unbound-foreground', 8, refuse('unbound existing foreground'), named('unbound existing foreground'), planesFile,
     '  const missing = [...drawable]', `  if (drawable.has('foreground') && !planes.has('foreground')) planes.set('foreground', 'figure');
   const missing = [...drawable]`),
   mutation('zero-padding', 6, cover, 'COMPOSED_BACKDROP_COVERAGE', directory => {
@@ -115,15 +118,15 @@ ${checkedFrame}`);
         positioned = transformFrame(cropped, shiftFor, { centered, clipInStockSpace: true });`),
   code('viewport-is-clipped-bounds', 7, crop, 'viewport is original stage', mount,
     'renderer.viewport = native ? stage :', 'renderer.viewport = native ? { ...stage, width: 120 } :'),
-  code('fixed-polygon', 7, 'moves an authored attachment polygon', 'polygon and figure move together', mount,
+  code('fixed-polygon', 7, 'moves an authored attachment polygon', 'polygon and figure move together', transformFile,
     'polygon: transform(source.polygon)', 'polygon: source.polygon'),
   {
     ...mutation('clip-offset-one-css-pixel', 7, clipRaster, clipAssertions, directory => {
       const clipCache = '  const clips = new Map<PosedClip, { shift: Point; clip: PosedClip }[]>();';
-      replace(directory, mount, clipCache, `${clipCache}\n  const offsetClips = new Map<PosedClip, PosedClip>();`);
+      replace(directory, transformFile, clipCache, `${clipCache}\n  const offsetClips = new Map<PosedClip, PosedClip>();`);
       const transform = '    const transform = (xy: number[], delta = shift) => xy.map((value, i) => i % 2 === 0';
       // Shift each input clip once before it feeds both the presented and stock coordinates.
-      replace(directory, mount, transform, `    if (slot.clip) {
+      replace(directory, transformFile, transform, `    if (slot.clip) {
       const original = slot.clip;
       const offset = offsetClips.get(original) ?? {
         ...original, polygon: original.polygon.map((value, i) => i % 2 === 0 ? value + 1 : value),
@@ -160,22 +163,22 @@ ${transform}`);
   code('missing-animation-accepted', 8, refuse('named animation missing'), named('named animation missing'), mount,
     'assets.animations.find(animation => animation.name === options.animation);',
     "assets.animations.find(animation => animation.name === options.animation) ?? assets.animations.find(animation => animation.name === 'idle');"),
-  code('missing-slot-accepted', 8, refuse('missing actor slot'), named('missing actor slot'), mount,
+  code('missing-slot-accepted', 8, refuse('missing actor slot'), named('missing actor slot'), planesFile,
     '  if (missing.length) {', "  for (const slot of missing.splice(0)) planes.set(slot, 'figure');\n  if (missing.length) {"),
-  code('unknown-slot-accepted', 8, refuse('unknown slot'), named('unknown slot'), mount,
+  code('unknown-slot-accepted', 8, refuse('unknown slot'), named('unknown slot'), planesFile,
     'if (!drawable.has(slot) || planes.has(slot))', 'if (planes.has(slot))'),
-  code('duplicate-slot-accepted', 8, refuse('duplicate slot'), named('duplicate slot'), mount,
+  code('duplicate-slot-accepted', 8, refuse('duplicate slot'), named('duplicate slot'), planesFile,
     'if (!drawable.has(slot) || planes.has(slot))', 'if (!drawable.has(slot))'),
-  code('cross-plane-clip-accepted', 8, refuse('shared cross-plane clip'), named('shared cross-plane clip'), mount,
+  code('cross-plane-clip-accepted', 8, refuse('shared cross-plane clip'), named('shared cross-plane clip'), planesFile,
     'if (owner !== undefined && owner !== plane)', 'if (false)'),
-  code('transparency-accepted', 8, refuse('transparent backdrop'), named('transparent backdrop'), mount,
+  code('transparency-accepted', 8, refuse('transparent backdrop'), named('transparent backdrop'), backdrop,
     'if (lastNonOpaque) throw fail(', 'if (false) throw fail('),
   ...[['X', 'x'], ['Y', 'y']].map(([axis, suffix]) =>
-    code(`short-${suffix}-accepted`, 8, refuse(`short backdrop ${axis} axis`), named(`short backdrop ${axis} axis`), mount,
-      "].filter(Boolean);\n    if (uncovered.length) throw fail(`uncovered geometric edges ${uncovered.join(', ')}`);",
-      '].filter(Boolean);\n    if (uncovered.length) return;')),
-  code('named-tables-requires-stage-fill', 9, namedOrder, 'plane "tables"', mount,
-    "    if (role === 'overlay') continue;\n", ''),
+    code(`short-${suffix}-accepted`, 8, refuse(`short backdrop ${axis} axis`), named(`short backdrop ${axis} axis`), backdrop,
+      "].filter(Boolean);\n      if (uncovered.length) throw fail(`uncovered geometric edges ${uncovered.join(', ')}`);",
+      '].filter(Boolean);\n      if (uncovered.length) return;')),
+  code('named-tables-requires-stage-fill', 9, namedOrder, 'plane "tables"', backdrop,
+    "      if (role === 'overlay') continue;\n", ''),
   code('named-tables-ignores-authored-ratio', 9, namedOrder, 'named tables gain', mount,
     'backdropGain * (baked.amplitudeX / reference.amplitudeX)', 'backdropGain'),
   code('named-tables-ignores-backdrop-gain-override', 9, backdropGain, 'inherited tables gain with backdrop override', mount,
@@ -187,9 +190,9 @@ ${transform}`);
   code('named-backdrop-alpha-accepted', 9, 'refuses the named backdrop alpha-hole', 'named backdrop alpha-hole refusal', mount,
     '      if (nonOpaque) {\n        throw plateCoverageError(backdrop, next, `${nonOpaque}',
     '      if (false) {\n        throw plateCoverageError(backdrop, next, `${nonOpaque}'),
-  code('named-backdrop-edge-ignored', 9, 'refuses the named backdrop left-edge', 'named backdrop left-edge detail', mount,
-    "distances[i](x, y) * winding < -tolerance)));\n    if (uncovered.length) throw fail(`uncovered geometric edges ${uncovered.join(', ')}`);",
-    "distances[i](x, y) * winding < -tolerance)));\n    void uncovered;"),
+  code('named-backdrop-edge-ignored', 9, 'refuses the named backdrop left-edge', 'named backdrop left-edge detail', backdrop,
+    "distances[i](x, y) * winding < -tolerance)));\n      if (uncovered.length) throw fail(`uncovered geometric edges ${uncovered.join(', ')}`);",
+    "distances[i](x, y) * winding < -tolerance)));\n      void uncovered;"),
   code('named-skips-center', 10, handoff, ['enter blends the live backdrop toward center', 'center rendered before applying the pointer'], compositor,
     "enter() { retarget('acquiring'); }", "enter() { phase = 'tracking'; weight = 1; }"),
   code('named-never-returns-to-baked', 10, handoff, ['leave blends toward the advancing backdrop', 'leave reaches the current baked phase'], mount,
