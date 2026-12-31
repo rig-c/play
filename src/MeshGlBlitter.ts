@@ -55,9 +55,10 @@
 import type { BlendMode } from './posedFrame.js';
 import { framePasses, meshPasses } from './mesh-gl-blitter/passes.js';
 import { ALIGN, GUTTER, type Piece, placePiece, plan, shelfPack, validExtent } from './mesh-gl-blitter/packing.js';
-import { compile, FRAGMENT_SHADER, FRAME_FRAGMENT_SHADER, FRAME_VERTEX_SHADER, link, VERTEX_SHADER } from './mesh-gl-blitter/programs.js';
+import { createPipeline } from './mesh-gl-blitter/pipeline.js';
+import { compile, link } from './mesh-gl-blitter/programs.js';
 import { type PageTexture, uploadPage } from './mesh-gl-blitter/textures.js';
-import { appendMesh, frameFloats, MAX_VERTEX_BUFFER_BYTES, triangleReadSource as readIndices } from './mesh-gl-blitter/vertices.js';
+import { frameFloats, meshVertices, triangleReadSource as readIndices } from './mesh-gl-blitter/vertices.js';
 import { acquireBuffer, frameAttributes, reserveBuffer, uploadVertices } from './mesh-gl-blitter/buffers.js';
 
 /** @internal Ordinary indices for raster reads, preserving mutable inputs live. */
@@ -229,47 +230,20 @@ class MeshGlBlitter {
       this.markLost();
     });
 
-    const program = this.link(VERTEX_SHADER, FRAGMENT_SHADER);
-    this.meshProgram = program;
-    gl.useProgram(program);
-    const uScale = gl.getUniformLocation(program, 'uScale');
-    const uOrigin = gl.getUniformLocation(program, 'uOrigin');
-    if (!uScale || !uOrigin) throw new Error('mesh program uniforms not found');
-    this.uScale = uScale;
-    this.uOrigin = uOrigin;
-    gl.uniform1i(gl.getUniformLocation(program, 'uTex'), 0);
-    this.meshPos = gl.getAttribLocation(program, 'aPos');
-    this.meshUV = gl.getAttribLocation(program, 'aUV');
-
-    const frame = this.link(FRAME_VERTEX_SHADER, FRAME_FRAGMENT_SHADER);
-    this.frameProgram = frame;
-    gl.useProgram(frame);
-    const frameScale = gl.getUniformLocation(frame, 'uScale');
-    const frameOrigin = gl.getUniformLocation(frame, 'uOrigin');
-    if (!frameScale || !frameOrigin) throw new Error('frame program uniforms not found');
-    this.frameScale = frameScale;
-    this.frameOrigin = frameOrigin;
-    gl.uniform1i(gl.getUniformLocation(frame, 'uTex'), 0);
-    this.framePos = gl.getAttribLocation(frame, 'aPos');
-    this.frameUV = gl.getAttribLocation(frame, 'aUV');
-    this.frameColor = gl.getAttribLocation(frame, 'aColor');
-    this.frameDark = gl.getAttribLocation(frame, 'aDark');
-
-    // One dynamic buffer for both programs; each flush binds its own layout
-    // (bindMesh / bindFrame), so neither sees the other's attribute state.
-    const buffer = gl.createBuffer();
-    if (!buffer) throw new Error('createBuffer failed');
-    gl.bindBuffer(gl.ARRAY_BUFFER, buffer);
-    gl.enable(gl.BLEND);
-    gl.enable(gl.SCISSOR_TEST);
-    gl.clearColor(0, 0, 0, 0);
-    gl.activeTexture(gl.TEXTURE0);
-    // No larger than MAX_VIEWPORT_DIMS, so that a job's window up to maxSize
-    // is one viewport (see placePiece), and on the ALIGN grid, so that a
-    // window's corner keeps the piece phase.
-    const viewport = gl.getParameter(gl.MAX_VIEWPORT_DIMS) as Int32Array | null;
-    const side = Math.min((gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) as number) || 4096, 8192, viewport?.[0] || 4096, viewport?.[1] || 4096);
-    this.maxSize = Math.floor(side / ALIGN) * ALIGN;
+    const pipeline = createPipeline(gl, this.link.bind(this));
+    this.meshProgram = pipeline.mesh.program;
+    this.uScale = pipeline.mesh.scale;
+    this.uOrigin = pipeline.mesh.origin;
+    this.meshPos = pipeline.mesh.pos;
+    this.meshUV = pipeline.mesh.uv;
+    this.frameProgram = pipeline.frame.program;
+    this.frameScale = pipeline.frame.scale;
+    this.frameOrigin = pipeline.frame.origin;
+    this.framePos = pipeline.frame.pos;
+    this.frameUV = pipeline.frame.uv;
+    this.frameColor = pipeline.frame.color;
+    this.frameDark = pipeline.frame.dark;
+    this.maxSize = pipeline.maxSize;
   }
 
   /**
@@ -302,7 +276,8 @@ class MeshGlBlitter {
     // One pass if the buffer holds the whole batch: every job whole, shelf-packed.
     let width = Math.max(512, this.canvas.width);
     for (const job of jobs) {
-      if (!validExtent(job.width, job.height) || !Number.isFinite(job.ratio)) return this.bufferFallback();
+      if (!validExtent(job.width, job.height) || !Number.isFinite(job.ratio) || job.ratio <= 0
+        || job.triangles.length % 3 !== 0 || !job.page.complete || !job.page.naturalWidth) return this.bufferFallback();
       width = Math.max(width, job.width + GUTTER * 2);
     }
     let pieces: Piece[] = jobs.map((job, i) => ({ job: i, tx: 0, ty: 0, tw: job.width, th: job.height, bx: 0, by: 0, pass: 0 }));
@@ -322,24 +297,10 @@ class MeshGlBlitter {
     }
     this.bindMesh();
 
-    // Build one interleaved vertex array for the whole batch (unindexed —
-    // meshes are a few hundred triangles, expansion is cheaper than managing
-    // index buffers), in each job's own device px: no pack offset is folded
-    // in, so the Float32 a vertex is rounded to is the job's alone.
-    let floats = 0;
-    for (const job of jobs) floats += job.triangles.length * 4;
-    if (floats * Float32Array.BYTES_PER_ELEMENT > MAX_VERTEX_BUFFER_BYTES) return this.bufferFallback();
-    if (this.vertexData.length < floats) {
-      this.vertexData = new Float32Array(1 << Math.ceil(Math.log2(floats)));
-    }
-    const data = this.vertexData;
-    const firsts = new Array<number>(jobs.length);
-    let f = 0;
-    for (let i = 0; i < jobs.length; i++) {
-      firsts[i] = f / 4;
-      f = appendMesh(data, f, jobs[i]);
-      if (f < 0) return this.bufferFallback();
-    }
+    const batch = meshVertices(this.vertexData, jobs);
+    if (!batch) return this.bufferFallback();
+    const { data, floats, firsts } = batch;
+    this.vertexData = data;
     if (!this.uploadVertices(data, floats)) return this.bufferFallback();
 
     const complete = meshPasses({
@@ -474,6 +435,9 @@ class MeshGlBlitter {
       return 'context-lost';
     }
     if (!validExtent(job.width, job.height)) return this.bufferFallback();
+    for (const run of job.runs) {
+      if (!run.page.complete || !run.page.naturalWidth) return this.bufferFallback();
+    }
     let pieces: Piece[];
     if (this.reserve(job.width + GUTTER * 2, job.height + GUTTER * 2)) {
       pieces = [{ job: 0, tx: 0, ty: 0, tw: job.width, th: job.height, bx: GUTTER, by: GUTTER, pass: 0 }];

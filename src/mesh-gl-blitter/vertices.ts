@@ -36,6 +36,8 @@ export function appendMesh(data: Float32Array, offset: number, mesh: MeshSource)
   const { vertices, uvs, ratio } = mesh;
   const triangles = triangleReadSource(mesh.triangles);
   for (let t = 0; t < triangles.length; t++) {
+    // Half-indices otherwise read a Y and the next X as a valid pair.
+    if (!Number.isInteger(triangles[t])) return -1;
     const vi = triangles[t] * 2;
     data[offset] = vertices[vi] * ratio;
     data[offset + 1] = vertices[vi + 1] * ratio;
@@ -53,7 +55,7 @@ export function frameFloats(
 ): number {
   let floats = 0;
   for (const { first, count } of runs) {
-    if (!Number.isInteger(first) || first < 0 || !Number.isInteger(count) || count < 0) return -1;
+    if (!Number.isInteger(first) || first < 0 || !Number.isInteger(count) || count < 0 || count % 3 !== 0) return -1;
     const end = (first + count) * stride;
     if (end > data.length || end * Float32Array.BYTES_PER_ELEMENT > MAX_VERTEX_BUFFER_BYTES) return -1;
     for (let i = first * stride; i < end; i += stride) {
@@ -62,4 +64,25 @@ export function frameFloats(
     floats = Math.max(floats, end);
   }
   return floats;
+}
+
+export function meshVertices(data: Float32Array<ArrayBuffer>, jobs: readonly MeshSource[]) {
+  // Build one interleaved vertex array for the whole batch (unindexed —
+  // meshes are a few hundred triangles, expansion is cheaper than managing
+  // index buffers), in each job's own device px: no pack offset is folded
+  // in, so the Float32 a vertex is rounded to is the job's alone.
+  let floats = 0;
+  for (const job of jobs) floats += job.triangles.length * 4;
+  if (floats * Float32Array.BYTES_PER_ELEMENT > MAX_VERTEX_BUFFER_BYTES) return null;
+  if (data.length < floats) {
+    data = new Float32Array(1 << Math.ceil(Math.log2(floats)));
+  }
+  const firsts = new Array<number>(jobs.length);
+  let f = 0;
+  for (let i = 0; i < jobs.length; i++) {
+    firsts[i] = f / 4;
+    f = appendMesh(data, f, jobs[i]);
+    if (f < 0) return null;
+  }
+  return { data, floats, firsts };
 }

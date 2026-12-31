@@ -1,8 +1,9 @@
-import { CanvasRenderer, rememberComposedClip, type CanvasBackend, type CanvasViewport } from './CanvasRenderer.js';
+import { transformFrame } from './composed-take/transform.js';
+import { backdropChecks } from './composed-take/backdrop.js';
+import { CanvasRenderer, type CanvasBackend, type CanvasViewport } from './CanvasRenderer.js';
 import { easeCamera, planeOffsets, pointerTarget, type CameraMode } from './composed-camera.js';
-import { type ModelAssets } from './loadModel.js';
 import { RigPlayer } from './player.js';
-import { type PosedClip, type PosedFrame, type PosedRegion, type PosedSlot } from './posedFrame.js';
+import { type PosedFrame, type PosedRegion, type PosedSlot } from './posedFrame.js';
 import {
   bindSceneCameraReport, projectSceneCamera, sceneCameraModelDigest,
   type BoundSceneCamera, type SceneCameraFrame, type SceneCameraRefusal,
@@ -14,7 +15,7 @@ import { backdropAlphaAudit } from './composed-take/backdrop-audit.js';
 import { sceneControl } from './composed-take/scene-control.js';
 import { fetchSceneReport } from './composed-take/scene-report.js';
 import { planeBindings } from './composed-take/planes.js';
-import { backdropBounds, stageTop, sweptQuad } from './composed-take/coverage.js';
+import { stageTop } from './composed-take/coverage.js';
 import { takeAdmission } from './composed-take/admission.js';
 import { cameraDrawing, keyedDrawing } from './composed-take/projection.js';
 
@@ -140,97 +141,9 @@ const NEUTRAL = { x: 0, y: 0 };
 // Normalized distance from the stage center needed to reach each compiled endpoint.
 const TURN_FULL_RANGE_AT_STAGE_EDGE = 1;
 
-const { slotLists, bindPlanes, keyedPlaneGains } = planeBindings(ComposedTakeError, BACKDROP_GAIN);
+const { backdropGuard, plateCoverageError, checkPlateEnvelopes } = backdropChecks(ComposedTakeError);
+const { bindSlots, checkFrame, bindPlanes, keyedPlaneGains } = planeBindings(ComposedTakeError, BACKDROP_GAIN);
 const { checkOptions, loadTake, bindCamera, requireStage } = takeAdmission(ComposedTakeError, refuseSceneCamera);
-
-function bindSlots(assets: ModelAssets, options: RuntimeTakeOptions): Map<string, string> {
-  const { drawable, lists } = slotLists(assets, options);
-  const planes = new Map<string, string>();
-  for (const { plane, slots } of lists) {
-    for (const slot of slots) {
-      if (!drawable.has(slot) || planes.has(slot)) {
-        throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `${plane} has a non-drawable or duplicate slot ${JSON.stringify(slot)}`);
-      }
-      planes.set(slot, plane);
-    }
-  }
-  const missing = [...drawable].filter(slot => !planes.has(slot));
-  if (missing.length) {
-    throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `unbound drawable slots ${missing.join(', ')}`);
-  }
-  return planes;
-}
-
-function checkFrame(frame: PosedFrame, planes: ReadonlyMap<string, string>, backdropPlane = 'background', allowSharedClip = false): PosedSlot[] {
-  const seen = new Set<string>();
-  const clipPlanes = new Map<PosedClip, string>();
-  const backdrop: PosedSlot[] = [];
-  for (const slot of frame.order) {
-    const plane = planes.get(slot.slot);
-    if (plane === undefined || seen.has(slot.slot)) {
-      throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `unbound or repeated posed slot ${JSON.stringify(slot.slot)}`);
-    }
-    seen.add(slot.slot);
-    if (slot.clip && !allowSharedClip) {
-      const owner = clipPlanes.get(slot.clip);
-      if (owner !== undefined && owner !== plane) {
-        throw new ComposedTakeError('COMPOSED_CROSS_PLANE_CLIP', `one clip covers ${owner} and ${plane} at ${JSON.stringify(slot.slot)}`);
-      }
-      clipPlanes.set(slot.clip, plane);
-    }
-    if (plane === backdropPlane) backdrop.push(slot);
-  }
-  return backdrop;
-}
-
-function transformFrame(
-  frame: PosedFrame,
-  shiftFor: (slot: PosedSlot) => Point,
-  { origin = NEUTRAL, scale = { x: 1, y: 1 }, centered, clipInStockSpace = false }: {
-    origin?: Point;
-    scale?: Point;
-    centered?: ReadonlyMap<string, PosedRegion>;
-    clipInStockSpace?: boolean;
-  } = {},
-): PosedFrame {
-  const clips = new Map<PosedClip, { shift: Point; clip: PosedClip }[]>();
-  const native = origin.x === 0 && origin.y === 0 && scale.x === 1 && scale.y === 1;
-  return { order: frame.order.map(slot => {
-    const shift = shiftFor(slot);
-    const setup = centered?.get(slot.slot);
-    if (native && shift.x === 0 && shift.y === 0 && !setup) {
-      // A neutral draw still uses the composed clip path, with the original coordinates.
-      return clipInStockSpace && slot.clip ? rememberComposedClip({ ...slot }, slot, shift, origin, scale) : slot;
-    }
-    const transform = (xy: number[], delta = shift) => xy.map((value, i) => i % 2 === 0
-      ? (value + delta.x - origin.x) * scale.x
-      : (value - delta.y - origin.y) * scale.y);
-    let clip = slot.clip;
-    if (clip) {
-      // Shared authored clips move with each receiving slot. Equal plane
-      // offsets can share a transformed polygon and the renderer's clip cache.
-      const variants = clips.get(clip) ?? [];
-      const existing = variants.find(entry => entry.shift.x === shift.x && entry.shift.y === shift.y);
-      if (existing) clip = existing.clip;
-      else {
-        const source = clip;
-        clip = { ...source, polygon: transform(source.polygon) };
-        variants.push({ shift, clip });
-        clips.set(source, variants);
-      }
-    }
-    const positioned: PosedSlot = slot.kind === 'mesh'
-      ? { ...slot, clip, vertices: transform(slot.vertices) }
-      : { ...slot, clip, corners: setup ? (native ? setup.corners : transform(setup.corners, NEUTRAL)) : transform(slot.corners) };
-    if (!clipInStockSpace || !slot.clip) return positioned;
-    // Centering pins the quad to setup while the polygon still follows the plane.
-    // Undo the plane shift on those corners so both inputs share the original clip space.
-    const source: PosedSlot = slot.kind === 'region' && setup
-      ? { ...slot, corners: setup.corners.map((value, i) => i % 2 === 0 ? value - shift.x : value + shift.y) }
-      : slot;
-    return rememberComposedClip(positioned, source, shift, origin, scale);
-  }) };
-}
 
 const drawSceneCamera = cameraDrawing(transformFrame, refuseSceneCamera);
 
@@ -242,58 +155,6 @@ export function renderSceneCameraFrame(
   backing?: { width: number; height: number },
 ): void {
   drawSceneCamera(renderer, pose, frame, backing);
-}
-
-function backdropGuard(audit: ReturnType<typeof backdropAlphaAudit>, stage: CanvasViewport) {
-  return (order: PosedSlot[], layout: Layout, mode: CameraMode): void => {
-    if (mode === 'fixed') return;
-    const { bounds, fail, outside, left, right, top, bottom, x, y } = backdropBounds(order, layout, mode, stage, ComposedTakeError);
-    const uncovered = [
-      outside(left, bounds.left, 1) && 'left', outside(right, bounds.right, -1) && 'right',
-      outside(top, bounds.top, -1) && 'top', outside(bottom, bounds.bottom, 1) && 'bottom',
-    ].filter(Boolean);
-    if (uncovered.length) throw fail(`uncovered geometric edges ${uncovered.join(', ')}`);
-
-    // The union of all stage locations in backdrop space is one rectangle.
-    // Rasterize its entire area, including both edges of each axis and the
-    // interior. Fit the raster to this rectangle without adding a guard pad.
-    // The coverage probe cuts in the projected envelope's coordinates.
-    const width = Math.ceil(layout.width + 2 * x * layout.width / stage.width);
-    const height = Math.ceil(layout.height + 2 * y * layout.height / stage.height);
-    const envelope = transformFrame({ order }, () => NEUTRAL, {
-      origin: { x: bounds.left, y: bounds.top },
-      scale: { x: width / (bounds.right - bounds.left), y: height / (bounds.top - bounds.bottom) },
-    });
-    let lastNonOpaque: number;
-    try {
-      lastNonOpaque = audit(envelope, { x: 0, y: -height, width, height });
-    } catch (error) {
-      throw fail(`backdrop alpha cannot be read (${String(error)})`);
-    }
-    if (lastNonOpaque) throw fail(`${lastNonOpaque} envelope pixels have alpha below 255`);
-  };
-}
-
-function plateCoverageError(id: string, mode: CameraMode, detail: string): ComposedTakeError {
-  return new ComposedTakeError('COMPOSED_BACKDROP_COVERAGE', `plane ${JSON.stringify(id)} in ${mode}: ${detail}`);
-}
-
-function checkPlateEnvelopes(
-  stage: CanvasViewport, layout: Layout, mode: CameraMode, excursion: Point,
-  plates: LivePlate[], gains: NamedPlanes['gains'], sweep: Point,
-): void {
-  for (const plate of plates) {
-    const { role } = plate.plate;
-    const { left, right, top, bottom, distances, winding, edgeNames, tolerance, fail } =
-      sweptQuad(stage, layout, mode, excursion, plate, gains, sweep, plateCoverageError);
-    // An overlay only needs a valid drawable surface. Translations preserve
-    // its edge lengths and winding, and it may be smaller than the stage.
-    if (role === 'overlay') continue;
-
-    const uncovered = edgeNames.filter((_edge, i) => [left, right].some(x => [top, bottom].some(y =>
-      distances[i](x, y) * winding < -tolerance)));
-    if (uncovered.length) throw fail(`uncovered geometric edges ${uncovered.join(', ')}`);
-  }
 }
 
 export function mountComposedTake(root: HTMLElement, options: ComposedTakeOptions): Promise<MountedTake>;
