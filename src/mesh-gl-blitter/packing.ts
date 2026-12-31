@@ -78,7 +78,8 @@ export function shelfPack(pieces: Piece[], bufW: number, bufH: number): number {
 // An infinite side would leave the window loops below running forever.
 // Zero is a valid empty raster: the caller still clears the destination.
 export function validExtent(width: number, height: number): boolean {
-  return Number.isFinite(width) && width >= 0 && Number.isFinite(height) && height >= 0;
+  return Number.isInteger(width) && width >= 0 && width <= 0xffffffff
+    && Number.isInteger(height) && height >= 0 && height <= 0xffffffff;
 }
 
 export function plan(

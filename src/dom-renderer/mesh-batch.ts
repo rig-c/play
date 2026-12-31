@@ -22,7 +22,7 @@ type Raster<T> = (this: T, canvas: HTMLCanvasElement, page: PageSource, vertices
 
 export function drawMesh<T extends MeshState>(
   state: T, slot: PosedMesh, page: HTMLImageElement, view: SlotView, vertices: Float32Array,
-  bounds: ReturnType<typeof meshGeometry>, jobs: MeshBlitJob[], views: SlotView[],
+  bounds: NonNullable<ReturnType<typeof meshGeometry>>, jobs: MeshBlitJob[], views: SlotView[],
   raster: Raster<T>, retain: (this: T, page: HTMLImageElement) => void,
   transform: (this: T, view: SlotView, value: string) => void,
   clip: (this: T, view: SlotView, ...matrix: number[]) => void,

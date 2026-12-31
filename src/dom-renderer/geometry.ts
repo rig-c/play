@@ -1,7 +1,11 @@
 const regionVertices = new Float32Array(8);
 
 export function rigidGeometry(corners: ArrayLike<number>, regionImage: { width: number; height: number }, pixelRatio: number) {
-  for (let v = 0; v < 8; v++) regionVertices[v] = corners[v];
+  for (let v = 0; v < 8; v++) {
+    regionVertices[v] = corners[v];
+    // CSS ignores a non-finite matrix, leaving the preceding pose visible.
+    if (!Number.isFinite(regionVertices[v])) return null;
+  }
   // Corner order is BL, UL, UR, BR — the runtime's, which the poser keeps:
   // the region's UVs run (u,v2), (u,v), (u2,v), (u2,v2) in that order.
   // (The br/bl/ul/ur comments inside spine-core's computeWorldVertices are
@@ -34,6 +38,7 @@ export function meshGeometry(source: ArrayLike<number>, vertices: Float32Array) 
   for (let v = 0; v < count; v += 2) {
     const x = vertices[v];
     const y = -vertices[v + 1];
+    if (!Number.isFinite(x) || !Number.isFinite(y)) return null;
     vertices[v + 1] = y;
     if (x < minX) minX = x;
     if (x > maxX) maxX = x;

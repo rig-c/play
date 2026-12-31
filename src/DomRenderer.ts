@@ -1,3 +1,7 @@
+import { drawSlots } from './dom-renderer/draw-slots.js';
+import { retainPage, releasePages } from './dom-renderer/page-lease.js';
+import { drawablePage } from './canvas-renderer/page.js';
+import { validTopology, fitsBacking } from './dom-renderer/mesh-input.js';
 import { meshGeometry, rigidGeometry } from './dom-renderer/geometry.js';
 import { rasterizeMesh2d } from './dom-renderer/mesh-raster.js';
 import { renderFrameOf } from './liveFrameSource.js';
@@ -311,13 +315,8 @@ export class DomRenderer {
       }
     }
 
-    for (let i = 0, n = order.length; i < n; i++) {
-      const slot = order[i];
-      if (!this.clipOnRoot) this.useClip(slot.clip);
-      const drawn = slot.kind === 'region' ? this.renderRegion(slot) : this.renderMesh(slot);
-      if (drawn) drawn.drawnIn = stamp;
-    }
-    for (const view of this.views.values()) if (view.drawnIn !== stamp) this.hide(view);
+    drawSlots(this, order, stamp, this.views, this.clipOnRoot ? null : this.useClip,
+      this.renderRegion, this.renderMesh, this.hide);
     // Only a clip that covered the whole frame keeps the root's style; every
     // other frame hands the caller's inline value back.
     if (!this.clipOnRoot) this.releaseRootClip();
@@ -351,11 +350,8 @@ export class DomRenderer {
     this.views.clear();
     this.tintDefs?.remove();
     this.tintDefs = null;
-    if (this.glPages) {
-      const blitter = getMeshGlBlitter();
-      if (blitter) for (const page of this.glPages) blitter.release(page);
-      this.glPages = null;
-    }
+    releasePages(this.glPages);
+    this.glPages = null;
   }
 
   // --- rigid tier -----------------------------------------------------------
@@ -365,9 +361,11 @@ export class DomRenderer {
     const regionImage = atlas ? atlas.region : this.regionImages.get(slot.region);
     if (!regionImage) return null;
 
+    const geometry = rigidGeometry(slot.corners, regionImage, this.pixelRatio);
+    if (!geometry) return null;
     const view = this.view(slot.slot, atlas ? 'region-canvas' : 'image');
 
-    const { w, h, a, b, c, d, ulx, uly, band } = rigidGeometry(slot.corners, regionImage, this.pixelRatio);
+    const { w, h, a, b, c, d, ulx, uly, band } = geometry;
     if (view.regionName !== slot.region || (atlas && view.regionRatio !== band)) {
       view.regionName = slot.region;
       view.regionRatio = band;
@@ -395,14 +393,14 @@ export class DomRenderer {
   // --- deform tier ----------------------------------------------------------
 
   private renderMesh(slot: PosedMesh): SlotView | null {
-    const page = this.pages.get(slot.page);
-    if (!page) return null;
+    const page = drawablePage(this.pages, slot.page);
+    if (!page || !validTopology(slot)) return null;
     const source = slot.vertices;
     const count = source.length;
     if (this.scratchVertices.length < count) this.scratchVertices = new Float32Array(count);
     const vertices = this.scratchVertices;
     const bounds = meshGeometry(source, vertices);
-    if (bounds.w <= 0 || bounds.h <= 0) return null;
+    if (!bounds || !fitsBacking(bounds.w, bounds.h, this.pixelRatio)) return null;
 
     const view = this.view(slot.slot, 'canvas');
     drawMesh(this, slot, page, view, vertices, bounds, this.pendingJobs, this.pendingViews,
@@ -419,14 +417,7 @@ export class DomRenderer {
    * Set.has per queued mesh job and allocates nothing after the first page.
    */
   private retainPage(page: HTMLImageElement): void {
-    const pages = (this.glPages ??= new Set<HTMLImageElement>());
-    if (pages.has(page)) return;
-    // Null only if the context died between the backend pick and here; the
-    // flush then fails too and the batch falls back to canvas2d.
-    const blitter = getMeshGlBlitter();
-    if (!blitter) return;
-    pages.add(page);
-    blitter.retain(page);
+    retainPage(this.glPages ??= new Set<HTMLImageElement>(), page);
   }
 
   /** The canvas2d raster path: clear the backing, map each triangle. */

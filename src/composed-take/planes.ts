@@ -1,3 +1,4 @@
+import type { PosedClip, PosedFrame, PosedSlot } from '../posedFrame.js';
 import type { ModelAssets, ReadDocument } from '../loadModel.js';
 import { bindPlateTracks } from './plate-tracks.js';
 import type { NamedPlanes, Plate } from './motion.js';
@@ -14,7 +15,7 @@ interface ComposedPlane {
 
 type Planes = Readonly<Record<string, ComposedPlane>>;
 type PlaneOptions = { planes?: Planes; slots?: Bindings; autoSweep?: object };
-type PlaneError = new (code: 'COMPOSED_SLOT_PARTITION' | 'COMPOSED_INVALID_DISPLACEMENT'
+type PlaneError = new (code: 'COMPOSED_SLOT_PARTITION' | 'COMPOSED_CROSS_PLANE_CLIP' | 'COMPOSED_INVALID_DISPLACEMENT'
   | 'COMPOSED_BACKDROP_COVERAGE' | 'COMPOSED_PLATE_TRACK', detail: string) => Error;
 const PLANES = ['background', 'figure', 'foreground'] as const;
 
@@ -159,5 +160,45 @@ export function planeBindings(ComposedTakeError: PlaneError, backdropDefault: nu
     return { namedInput, backdropPlane, planesFor };
   }
 
-  return { slotLists, bindPlanes, keyedPlaneGains };
+  function bindSlots(assets: ModelAssets, options: PlaneOptions): Map<string, string> {
+    const { drawable, lists } = slotLists(assets, options);
+    const planes = new Map<string, string>();
+    for (const { plane, slots } of lists) {
+      for (const slot of slots) {
+        if (!drawable.has(slot) || planes.has(slot)) {
+          throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `${plane} has a non-drawable or duplicate slot ${JSON.stringify(slot)}`);
+        }
+        planes.set(slot, plane);
+      }
+    }
+    const missing = [...drawable].filter(slot => !planes.has(slot));
+    if (missing.length) {
+      throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `unbound drawable slots ${missing.join(', ')}`);
+    }
+    return planes;
+  }
+
+  function checkFrame(frame: PosedFrame, planes: ReadonlyMap<string, string>, backdropPlane = 'background', allowSharedClip = false): PosedSlot[] {
+    const seen = new Set<string>();
+    const clipPlanes = new Map<PosedClip, string>();
+    const backdrop: PosedSlot[] = [];
+    for (const slot of frame.order) {
+      const plane = planes.get(slot.slot);
+      if (plane === undefined || seen.has(slot.slot)) {
+        throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `unbound or repeated posed slot ${JSON.stringify(slot.slot)}`);
+      }
+      seen.add(slot.slot);
+      if (slot.clip && !allowSharedClip) {
+        const owner = clipPlanes.get(slot.clip);
+        if (owner !== undefined && owner !== plane) {
+          throw new ComposedTakeError('COMPOSED_CROSS_PLANE_CLIP', `one clip covers ${owner} and ${plane} at ${JSON.stringify(slot.slot)}`);
+        }
+        clipPlanes.set(slot.clip, plane);
+      }
+      if (plane === backdropPlane) backdrop.push(slot);
+    }
+    return backdrop;
+  }
+
+  return { bindSlots, checkFrame, bindPlanes, keyedPlaneGains };
 }
