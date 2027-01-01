@@ -19,19 +19,24 @@ export function uploadPage(gl: WebGLRenderingContext, page: HTMLImageElement, pm
     if (gl.isContextLost()) return null;
     throw new Error('createTexture failed');
   }
-  gl.bindTexture(gl.TEXTURE_2D, texture);
-  // Premultiply at upload so blending and the premultiplied canvas agree —
-  // unless the page is already premultiplied (`pma: true`), where doing it
-  // again is the second multiply that darkens every semi-transparent texel
-  // (#37). The blend below is premultiplied source-over either way, so a pma
-  // page is simply uploaded as it is: no conversion, nothing lost.
-  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, pma ? 0 : 1);
-  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, page);
-  // Linear, no mips, clamped — NPOT-safe in WebGL1.
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  return texture;
+  let uploaded = false;
+  try {
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    // Premultiply exactly once, either in the exporter or here (#37).
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, pma ? 0 : 1);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, page);
+    // Linear, no mips, clamped — NPOT-safe in WebGL1.
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    // Some failures (including out-of-memory) set GL error state and return.
+    // Check once before accepting the texture into the cache.
+    uploaded = gl.getError() === gl.NO_ERROR && !gl.isContextLost();
+  } catch (error) {
+    if (!gl.isContextLost()) throw error;
+  } finally {
+    if (!uploaded && !gl.isContextLost()) gl.deleteTexture(texture);
+  }
+  return uploaded ? texture : null;
 }

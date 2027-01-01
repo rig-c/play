@@ -1,10 +1,10 @@
-import { type CompiledDocument, type LiveTrack, type LiveTracks, type LocalAdjust as CoreLocalAdjust, physicsClockStep, type RawPose, type TrackEntryView, underNoSkin, underSkin } from '@rig-c/core/core';
+import { type CompiledDocument, type LiveTrack, type LiveTracks, type LocalAdjust as CoreLocalAdjust, physicsClockStep, type RawPose, type TrackEntryView } from '@rig-c/core/core';
 import type { RuntimeModel } from '@rig-c/core/runtime';
 import { RuntimeFrames, type LiveFrame } from './liveFrame.js';
 import { CanvasRenderer } from './CanvasRenderer.js';
 import { DomRenderer, type MeshBackend } from './DomRenderer.js';
 import type { ModelAssets, ReadDocument, RigSet } from './loadModel.js';
-import { type FrameSource, frameSource, type PosedFrame } from './posedFrame.js';
+import { type FrameSource, type PosedFrame } from './posedFrame.js';
 import { boneWorld } from './player/geometry.js';
 import { createRenderer, replaceRenderer } from './player/renderer.js';
 import { replaySteps, type SeekCache } from './player/seek.js';
@@ -18,6 +18,9 @@ import * as posing from './player/posing.js';
 import * as activation from './player/activation.js';
 import * as adjustment from './player/adjustment.js';
 import * as settings from './player/track-settings.js';
+import { drawEverySlot, preparePlayer } from './player/setup.js';
+import { snapshot } from './player/snapshot.js';
+import { createListeners, subscribe } from './player/subscriptions.js';
 import type { PlayerState } from './player/state.js';
 
 // A live view, never a copy: callbacks can re-enter the player mid-step.
@@ -488,35 +491,20 @@ export class RigPlayer {
   private heldParameters: ReadonlyMap<string, PhysicsParameterRead> | null = null;
   private slotFilter: SlotFilter | null = null;
   /** `slotFilter` as a predicate; every slot when null. */
-  private draws: (slot: string) => boolean = () => true;
+  private draws: (slot: string) => boolean = drawEverySlot;
   /** Reads the current `adjust` and set ease during live evaluation. */
   private readonly adjustHook: CoreLocalAdjust = (locals, ctx) => this.adjustLocals(locals, ctx, this.easing);
   private adjustLocals(locals: Parameters<CoreLocalAdjust>[0], ctx: Parameters<CoreLocalAdjust>[1], easing: SetEase | null): void {
     adjustment.adjustLocals(state(this), locals, ctx, easing);
   }
-  private readonly listeners = {
-    event: new Set<Listener<RigEvent>>(),
-    complete: new Set<Listener<RigComplete>>(),
-  };
+  private readonly listeners = createListeners();
 
   constructor(root: HTMLElement, assets: ModelAssets, options: RigPlayerOptions = {}) {
-    const read = assets.document as ReadDocument;
-    this.read = read;
-    if (options.poser !== undefined && options.poser !== 'auto' && options.poser !== 'oracle') throw new Error(`poser must be auto or oracle, got ${String(options.poser)}`);
-    this.oracleOnly = options.poser === 'oracle';
-    this.liveChecks = options.liveFrameChecks ?? (import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV === true;
-    this.skinName = options.skin;
-    this.view = options.skin === undefined ? underNoSkin(read.doc) : underSkin(read.doc, options.skin);
-    this.source = frameSource(this.view, read.parsed);
-    this.seekStep = options.seekStep ?? 1 / 60;
-    this.trackMode = options.tracks === true;
-    if (!(this.seekStep > 0)) throw new Error(`seekStep must be a positive number of seconds, got ${String(options.seekStep)}`);
+    ({ read: this.read, oracleOnly: this.oracleOnly, liveChecks: this.liveChecks, skinName: this.skinName,
+      view: this.view, source: this.source, seekStep: this.seekStep, trackMode: this.trackMode,
+      setList: this.setList, setsByName: this.setsByName, meshBackend: this.meshBackend, adjustFn: this.adjustFn } = preparePlayer(assets, options));
     this.root = root;
     this.assets = assets;
-    this.setList = assets.sets ?? [];
-    this.setsByName = new Map(this.setList.map((s) => [s.name, s]));
-    this.meshBackend = options.meshBackend;
-    this.adjustFn = options.adjust ?? null;
     if (options.slots !== undefined && options.slots !== null) this.slots = options.slots;
     this.poseGeneration = 0;
     this.cachedIdentity = null;
@@ -720,9 +708,7 @@ export class RigPlayer {
   on(type: 'event', listener: Listener<RigEvent>): () => void;
   on(type: 'complete', listener: Listener<RigComplete>): () => void;
   on(type: 'event' | 'complete', listener: Listener<never>): () => void {
-    const set = this.listeners[type] as Set<Listener<never>>;
-    set.add(listener);
-    return () => set.delete(listener);
+    return subscribe(this.listeners, type, listener);
   }
 
   /**
@@ -1003,7 +989,7 @@ export class RigPlayer {
    * another root: `other.render(player.posedFrame(['hand_f']))`, the one rig
    * posed once).
    */
-  posedFrame(slots?: SlotFilter | null): PosedFrame { return frames.posedFrame(state(this), slots); }
+  posedFrame(slots?: SlotFilter | null): PosedFrame { return snapshot(state(this), slots); }
 
   /**
    * A read-only slot identity snapshot coherent with `posedFrame()` (#144):

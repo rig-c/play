@@ -71,6 +71,10 @@ export type WebGLFallbackReason = 'creation-failed' | 'context-lost' | 'over-gra
 
 type FlushFallback = 'context-lost' | 'over-grant';
 
+function pageReady(page: HTMLImageElement | null | undefined): boolean {
+  return !!page?.complete && page.naturalWidth > 0 && page.naturalHeight > 0;
+}
+
 export interface MeshBlitJob {
   /** Destination per-part canvas; the blit clears its full backing first. */
   canvas: HTMLCanvasElement;
@@ -305,19 +309,19 @@ class MeshGlBlitter {
    * its job was packed, which pass drew it, or how it was tiled.
    */
   flush(jobs: MeshBlitJob[]): FlushFallback | null {
-    const gl = this.gl;
     this.stats.jobs = jobs.length;
     this.stats.passes = this.stats.pieces = this.stats.tiledJobs = 0;
-    if (this.lost || gl.isContextLost()) {
-      this.markLost();
-      return 'context-lost';
+    if (this.hasLostContext()) return 'context-lost';
+    if (jobs.length === 0) {
+      this.packX.length = this.packY.length = 0;
+      return null;
     }
 
     // One pass if the buffer holds the whole batch: every job whole, shelf-packed.
     let width = Math.max(512, this.canvas.width);
     for (const job of jobs) {
       if (!validExtent(job.width, job.height) || !Number.isFinite(job.ratio) || job.ratio <= 0
-        || job.triangles.length % 3 !== 0 || !job.page.complete || !job.page.naturalWidth) return this.bufferFallback();
+        || job.triangles.length % 3 !== 0 || !pageReady(job.page)) return this.bufferFallback();
       width = Math.max(width, job.width + GUTTER * 2);
     }
     // shelfPack sorts a copy and writes only bx, by and pass. Keep the
@@ -374,9 +378,7 @@ class MeshGlBlitter {
   }
 
   private bufferFallback(): FlushFallback {
-    if (!this.lost && !this.gl.isContextLost()) return 'over-grant';
-    this.markLost();
-    return 'context-lost';
+    return this.hasLostContext() ? 'context-lost' : 'over-grant';
   }
 
   /**
@@ -478,16 +480,12 @@ class MeshGlBlitter {
    * Every tile re-issues the frame's runs under its own scissor.
    */
   flushFrame(job: FrameJob): FlushFallback | null {
-    const gl = this.gl;
     this.stats.jobs = 1;
     this.stats.passes = this.stats.pieces = this.stats.tiledJobs = 0;
-    if (this.lost || gl.isContextLost()) {
-      this.markLost();
-      return 'context-lost';
-    }
-    if (!validExtent(job.width, job.height)) return this.bufferFallback();
+    if (this.hasLostContext()) return 'context-lost';
+    if (!validExtent(job.width, job.height) || (job.stride !== 8 && job.stride !== 11)) return this.bufferFallback();
     for (const run of job.runs) {
-      if (!run.page.complete || !run.page.naturalWidth) return this.bufferFallback();
+      if (!pageReady(run.page)) return this.bufferFallback();
     }
     let pieces: Piece[];
     if (this.reserve(job.width + GUTTER * 2, job.height + GUTTER * 2)) {
@@ -535,8 +533,9 @@ class MeshGlBlitter {
   private bindFrame(stride: 8 | 11): void {
     if (this.bound === stride) return;
     const gl = this.gl;
+    const switchingProgram = this.bound === null || this.bound === 'mesh';
     this.bound = null;
-    gl.useProgram(this.frameProgram);
+    if (switchingProgram) gl.useProgram(this.frameProgram);
     this.disableAttributes();
     frameAttributes(gl, stride, this.framePos, this.frameUV, this.frameColor, this.frameDark);
     this.bound = stride;
@@ -559,6 +558,7 @@ class MeshGlBlitter {
    * DomRenderer and CanvasRenderer each keep that ledger and settle it in dispose().
    */
   retain(page: HTMLImageElement): void {
+    if (this.lost) return;
     const entry = this.textures.get(page);
     if (entry) entry.users++;
     else this.textures.set(page, { texture: null, users: 1, pma: false });
@@ -573,15 +573,18 @@ class MeshGlBlitter {
    */
   release(page: HTMLImageElement): void {
     const entry = this.textures.get(page);
-    if (!entry) return;
+    if (!entry || this.hasLostContext()) return;
     if (--entry.users > 0) return;
     this.textures.delete(page);
     if (!entry.texture) return;
-    // deleteTexture is a documented no-op on a lost context rather than a
-    // throw, but a lost context has already dropped the cache and zeroed the
-    // count — reaching here with `lost` set would mean decrementing twice.
-    if (!this.lost && !this.gl.isContextLost()) this.gl.deleteTexture(entry.texture);
+    this.gl.deleteTexture(entry.texture);
     this.liveTextureCount--;
+  }
+
+  /** @internal Check before choosing a backend, even when the raster may be reused. */
+  hasLostContext(): boolean {
+    if (!this.lost && this.gl.isContextLost()) this.markLost();
+    return this.lost;
   }
 
   /**
@@ -591,6 +594,7 @@ class MeshGlBlitter {
    * caller keeps drawing; the renderer meanwhile falls back to canvas2d.
    */
   private markLost(): void {
+    if (this.lost) return;
     this.lost = true;
     this.bound = null;
     this.blend.current = null;
@@ -663,7 +667,7 @@ export function getMeshGlBlitter(): MeshGlBlitter | null {
       shared = null;
     }
   }
-  return shared && !shared.lost ? shared : null;
+  return shared && !shared.hasLostContext() ? shared : null;
 }
 
 /** The reason for a null result from getMeshGlBlitter(). */

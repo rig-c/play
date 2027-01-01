@@ -1,16 +1,16 @@
 import { frameBounds } from './geometry.js';
 import { openTrack, physicsClockStep, poseRawSetup, type RawPose } from '@rig-c/core/core';
 import { checkedLiveFrame, oracleLiveFrame, type LiveFrame, type RuntimeFrames } from '../liveFrame.js';
-import { frameOf, type PosedFrame } from '../posedFrame.js';
+import { frameOf } from '../posedFrame.js';
 import { applySetToPose } from './sets.js';
-import { collectSlotIdentities, predicateOf, selectSlots, timelineClearsSlot } from './slots.js';
+import { collectSlotIdentities, selectSlots, timelineClearsSlot } from './slots.js';
 
 import type { PlayerState, SlotFilter, SlotIdentity, SlotIdentitySnapshot } from './state.js';
 
 // Advance already populated the renderer's rows. Reuse them only while the
 // generation, draw function and all four colour channels still match. A
 // predicate can change its answer without a setter, so always run it again.
-function refresh(player: PlayerState, frames: RuntimeFrames): void {
+export function refresh(player: PlayerState, frames: RuntimeFrames): void {
   frames.update(player.poseGeneration, player.color, player.draws, false, typeof player.slotFilter !== 'function');
 }
 
@@ -49,20 +49,6 @@ export function liveFrame(player: PlayerState): LiveFrame {
     frame = oracleLiveFrame(player.posedFrame(), identities, player.source.slotIndex);
   }
   return player.liveChecks ? player.checkedFrame(frame) : frame;
-}
-
-const drawAll = () => true;
-
-export function posedFrame(player: PlayerState, slots?: SlotFilter | null): PosedFrame {
-  const draws = slots === undefined ? player.draws : slots === null ? drawAll : typeof slots === 'function' ? slots : predicateOf(slots);
-  if (player.runtimeFrames !== null) refresh(player, player.runtimeFrames);
-  const frame: PosedFrame = player.runtimeFrames !== null ? player.runtimeFrames.snapshot(draws) : player.pose === null ? { order: [] } : frameOf(player.source, player.pose, player.color, draws);
-  Object.defineProperty(frame, 'generation', {
-    value: player.poseGeneration,
-    enumerable: false,
-    configurable: true,
-  });
-  return frame;
 }
 
 export function slotIdentity(player: PlayerState): SlotIdentitySnapshot {

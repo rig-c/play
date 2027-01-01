@@ -18,6 +18,10 @@ export interface SlotView {
   regionH: number;
   /** Native (1) or the minification band last drawn for an atlas region. */
   regionRatio: number;
+  /** Decoded backing of an atlas cut or mesh. A new decode can keep the same image. */
+  rasterUrl: string | null;
+  rasterWidth: number;
+  rasterHeight: number;
   visible: boolean;
   zIndex: number;
   opacity: number;
@@ -73,6 +77,18 @@ export interface SlotView {
   meshOriginY: number;
   /** The render() call that last drew this view — a view not drawn by the current one is hidden. */
   drawnIn: number;
+}
+
+/** @internal Refreshes the decoded backing signature without allocating on a steady frame. */
+export function pagePixelsChanged(view: SlotView, page: HTMLImageElement): boolean {
+  const url = page.currentSrc || page.src;
+  const width = page.naturalWidth;
+  const height = page.naturalHeight;
+  if (view.rasterUrl === url && view.rasterWidth === width && view.rasterHeight === height) return false;
+  view.rasterUrl = url;
+  view.rasterWidth = width;
+  view.rasterHeight = height;
+  return true;
 }
 
 const BLEND_CSS: Record<BlendMode, string> = {
@@ -182,6 +198,9 @@ export function slotView(root: HTMLElement, views: Map<string, SlotView>, slot: 
       regionW: NaN,
       regionH: NaN,
       regionRatio: -1,
+      rasterUrl: null,
+      rasterWidth: 0,
+      rasterHeight: 0,
       visible: false,
       zIndex: -1,
       opacity: 1,

@@ -14,7 +14,7 @@ import { defaultMeshSourceRect as canvasSourceRect, drawTexturedTriangle as rast
 import { copyClipToCss, localClipPath, rootClipPath } from './dom-renderer/clip-path.js';
 import { acceptClip, resetCounts, wholeClip } from './dom-renderer/frame.js';
 import { drawMesh, flushBatch } from './dom-renderer/mesh-batch.js';
-import { appendTintDefs, appendTintMatrix, applySlotStyle, slotView, type SlotKind, type SlotView } from './dom-renderer/slot-view.js';
+import { appendTintDefs, appendTintMatrix, applySlotStyle, pagePixelsChanged, slotView, type SlotKind, type SlotView } from './dom-renderer/slot-view.js';
 
 /** Rasterizer used for the mesh (deform) tier. */
 export type MeshBackend = 'canvas2d' | 'webgl';
@@ -195,7 +195,7 @@ export class DomRenderer {
   /** The clip whose polygon is loaded in `clipPolygon`, if any. */
   private clipActive: PosedClip | null = null;
   /** The clips counted so far this frame, applied or skipped — one count each. */
-  private readonly clipsSeen = new Set<PosedClip>();
+  private readonly clipsSeen = new Map<PosedClip, boolean>();
   private clipInverse = false;
   /** True while the active clip is served by one clip-path on the root. */
   private clipOnRoot = false;
@@ -212,6 +212,8 @@ export class DomRenderer {
    * exactly the string it found.
    */
   private rootClipSaved: string | null = null;
+  /** @internal Inline priority belongs to the caller along with the value. */
+  private rootClipSavedPriority = '';
   /** Last clip-path string written to the root, to skip no-op style writes. */
   private rootClipWritten = '';
 
@@ -313,19 +315,19 @@ export class DomRenderer {
       : this.meshBackend === 'webgl' ? meshGlUnavailableReason() : 'not-requested';
     const order = frame.order;
 
-    const first = wholeClip(order, this.clipping);
-    if (first) {
-      this.useClip(first);
-      if (this.clipActive) {
-        this.clipOnRoot = true;
-        if (this.rootClipSaved === null || this.rootClipRevision !== this.clipRevision) {
-          this.writeRootClip(this.rootClipPath());
-          this.rootClipRevision = this.clipRevision;
+    try {
+      const first = wholeClip(order, this.clipping);
+      if (first) {
+        this.useClip(first);
+        if (this.clipActive) {
+          this.clipOnRoot = true;
+          if (this.rootClipSaved === null || this.rootClipRevision !== this.clipRevision) {
+            this.writeRootClip(this.rootClipPath());
+            this.rootClipRevision = this.clipRevision;
+          }
         }
       }
-    }
 
-    try {
       drawSlots(this, order, stamp, this.views, this.clipOnRoot ? null : this.useClip,
         this.renderRegion, this.renderMesh, this.hide);
       // Only a clip that covered the whole frame keeps the root's style.
@@ -338,6 +340,7 @@ export class DomRenderer {
       for (const view of this.views.values()) {
         if (view.kind === 'canvas') view.meshBackendDrawn = '';
       }
+      this.releaseRootClip();
       throw error;
     }
   }
@@ -380,28 +383,37 @@ export class DomRenderer {
   private renderRegion(slot: PosedRegion): SlotView | null {
     const atlas = this.atlasRegions.get(slot.region);
     const image = atlas ? undefined : this.regionImages.get(slot.region);
-    const regionImage = atlas ? atlas.region : image;
-    if (!regionImage) return null;
+    const regionImage = atlas?.region ?? image;
+    const source = atlas ?? image?.url;
+    if (!source || !regionImage ||
+        !(regionImage.width > 0 && Number.isFinite(regionImage.width)) ||
+        !(regionImage.height > 0 && Number.isFinite(regionImage.height))) return null;
+    const page = atlas?.image;
+    if (atlas && (!page?.complete || !(page.naturalWidth > 0 && page.naturalHeight > 0))) {
+      const view = this.views.get(slot.slot);
+      if (view?.kind === 'region-canvas') view.rasterUrl = null;
+      return null;
+    }
 
     const geometry = rigidGeometry(slot.corners, regionImage, this.pixelRatio, this.scratchVertices, this.rigidScratch);
     if (!geometry) return null;
-    const view = this.view(slot.slot, atlas ? 'region-canvas' : 'image');
-
     const { w, h, a, b, c, d, ulx, uly, band } = geometry;
-    const source = atlas ?? image!.url;
+    if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c) || !Number.isFinite(d)) return null;
+    const view = this.view(slot.slot, atlas ? 'region-canvas' : 'image');
+    const pageChanged = page && pagePixelsChanged(view, page);
     if (view.regionName !== slot.region || view.regionSource !== source || view.regionW !== w || view.regionH !== h ||
-        (atlas && view.regionRatio !== band)) {
+        pageChanged || (atlas && view.regionRatio !== band)) {
       // A failed cut or size write may already have changed the element.
       const previous = view.regionSource;
       view.regionSource = null;
-      if (atlas) {
-        drawAtlasRegion(view.el as HTMLCanvasElement, atlas, band < 1 ? band : undefined);
+      if (typeof source !== 'string') {
+        drawAtlasRegion(view.el as HTMLCanvasElement, source, band < 1 ? band : undefined);
         if (previous === null || view.regionW !== w) view.el.style.width = `${w}px`;
         if (previous === null || view.regionH !== h) view.el.style.height = `${h}px`;
         this.rigidRasterCount++;
       } else {
         const img = view.el as HTMLImageElement;
-        if (previous !== source) img.src = image!.url;
+        if (previous !== source) img.src = source;
         if (previous === null || view.regionW !== w) img.width = w;
         if (previous === null || view.regionH !== h) img.height = h;
       }
@@ -428,7 +440,12 @@ export class DomRenderer {
 
   private renderMesh(slot: PosedMesh): SlotView | null {
     const page = drawablePage(this.pages, slot.page);
-    if (!page || !validTopology(slot)) return null;
+    if (!page) {
+      const view = this.views.get(slot.slot);
+      if (view?.kind === 'canvas') view.rasterUrl = null;
+      return null;
+    }
+    if (!validTopology(slot)) return null;
     const source = slot.vertices;
     const count = source.length;
     if (this.scratchVertices.length < count) this.scratchVertices = new Float32Array(count);
@@ -437,6 +454,7 @@ export class DomRenderer {
     if (!bounds || !fitsBacking(bounds.w, bounds.h, this.pixelRatio)) return null;
 
     const view = this.view(slot.slot, 'canvas');
+    if (pagePixelsChanged(view, page)) view.meshBackendDrawn = '';
     drawMesh(this, slot, page, view, vertices, bounds, this.pendingJobs, this.pendingViews,
       this.rasterizeMesh2d, this.retainPage, this.setTransform, this.applyClip);
     this.applyCommon(view, slot);
@@ -557,7 +575,17 @@ export class DomRenderer {
     const polygon = clip.polygon;
     if (this.scratchVertices.length < count) this.scratchVertices = new Float32Array(count);
     const world = this.scratchVertices;
-    for (let v = 0; v < count; v++) world[v] = polygon[v];
+    for (let v = 0; v < count; v++) {
+      world[v] = polygon[v];
+      // Finite doubles can still overflow while rounding to the CSS-space input.
+      if (!Number.isFinite(world[v])) {
+        this.clipsSeen.set(clip, false);
+        this.clipActive = null;
+        this.clipCount--;
+        this.clipSkipCount++;
+        return;
+      }
+    }
     if (this.clipPolygon.length < count) this.clipPolygon = new Float64Array(count);
     const changed = copyClipToCss(world, this.clipPolygon, count);
     if (changed || count !== this.clipPolygonLength || this.clipInverse !== clip.inverse) this.clipRevision++;
@@ -610,19 +638,23 @@ export class DomRenderer {
   }
 
   private writeRootClip(clipPath: string): void {
-    // Borrow the caller's inline value once, so releaseRootClip gives back
-    // exactly what was there. Reading `.style` is CSSOM, not a layout read.
-    if (this.rootClipSaved === null) this.rootClipSaved = this.root.style.clipPath;
+    // Borrow the caller's inline declaration once, including its priority.
+    const style = this.root.style;
+    if (this.rootClipSaved === null) {
+      this.rootClipSaved = style.clipPath;
+      this.rootClipSavedPriority = style.getPropertyPriority('clip-path');
+    }
     if (this.rootClipWritten === clipPath) return;
-    this.root.style.clipPath = clipPath;
+    style.setProperty('clip-path', clipPath, this.rootClipSavedPriority);
     this.rootClipWritten = clipPath;
     this.clipWriteCount++;
   }
 
   private releaseRootClip(): void {
     if (this.rootClipSaved === null) return;
-    this.root.style.clipPath = this.rootClipSaved;
+    this.root.style.setProperty('clip-path', this.rootClipSaved, this.rootClipSavedPriority);
     this.rootClipSaved = null;
+    this.rootClipSavedPriority = '';
     this.rootClipWritten = '';
     this.rootClipRevision = -1;
     this.clipWriteCount++;
