@@ -617,8 +617,12 @@ class MeshGlBlitter {
    */
   private textureFor(page: HTMLImageElement, pma: boolean): WebGLTexture | null {
     let entry = this.textures.get(page);
+    const source = page.currentSrc || page.src;
+    const width = page.naturalWidth;
+    const height = page.naturalHeight;
     if (entry?.texture) {
-      if (entry.pma === pma) return entry.texture;
+      if (entry.pma === pma && entry.source === source
+        && entry.width === width && entry.height === height) return entry.texture;
       this.gl.deleteTexture(entry.texture);
       entry.texture = null;
       this.liveTextureCount--;
@@ -635,6 +639,9 @@ class MeshGlBlitter {
       this.textures.set(page, entry);
     }
     entry.pma = pma;
+    entry.source = source;
+    entry.width = width;
+    entry.height = height;
     entry.texture = texture;
     this.liveTextureCount++;
     return texture;

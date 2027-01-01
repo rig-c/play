@@ -19,6 +19,47 @@ type PlaneError = new (code: 'COMPOSED_SLOT_PARTITION' | 'COMPOSED_CROSS_PLANE_C
   | 'COMPOSED_BACKDROP_COVERAGE' | 'COMPOSED_PLATE_TRACK', detail: string) => Error;
 const PLANES = ['background', 'figure', 'foreground'] as const;
 
+function finiteList(values: number[], length: number): boolean {
+  if (!Array.isArray(values) || values.length !== length) return false;
+  for (let i = 0; i < length; i++) {
+    if (!Object.hasOwn(values, i) || !Number.isFinite(values[i])) return false;
+  }
+  return true;
+}
+
+function validLayer(slot: PosedSlot): boolean {
+  if (!slot || typeof slot !== 'object' || Array.isArray(slot)
+    || !Object.hasOwn(slot, 'slot') || typeof slot.slot !== 'string'
+    || !Object.hasOwn(slot, 'z') || !Number.isSafeInteger(slot.z) || slot.z < 0
+    || !Object.hasOwn(slot, 'kind') || !Object.hasOwn(slot, 'blend')
+    || !Object.hasOwn(slot, 'page') || typeof slot.page !== 'string'
+    || !Object.hasOwn(slot, 'pma') || typeof slot.pma !== 'boolean'
+    || !Object.hasOwn(slot, 'uvs') || !Array.isArray(slot.uvs)
+    || !Object.hasOwn(slot, 'tint') || !finiteList(slot.tint, 4)
+    || ('dark' in slot && (!Object.hasOwn(slot, 'dark') || (slot.dark !== undefined && !finiteList(slot.dark, 3))))
+    || ('clip' in slot && !Object.hasOwn(slot, 'clip'))) return false;
+  const { blend } = slot;
+  if (blend !== 'Normal' && blend !== 'Additive' && blend !== 'Multiply' && blend !== 'Screen') return false;
+  if (slot.kind === 'region') return Object.hasOwn(slot, 'corners') && finiteList(slot.corners, 8) && finiteList(slot.uvs, 8);
+  if (slot.kind !== 'mesh' || !Object.hasOwn(slot, 'vertices') || !Array.isArray(slot.vertices)
+    || slot.vertices.length % 2 || !finiteList(slot.vertices, slot.vertices.length) || !finiteList(slot.uvs, slot.vertices.length)
+    || !Object.hasOwn(slot, 'triangles') || !Array.isArray(slot.triangles) || slot.triangles.length % 3) return false;
+  for (let i = 0; i < slot.triangles.length; i++) {
+    const index = slot.triangles[i];
+    if (!Object.hasOwn(slot.triangles, i) || !Number.isInteger(index) || index < 0 || index * 2 >= slot.vertices.length) return false;
+  }
+  return true;
+}
+
+function validClip(clip: PosedClip): boolean {
+  // Short or degenerate polygons still go through the renderer's skip rules.
+  return !!clip && typeof clip === 'object' && !Array.isArray(clip)
+    && Object.hasOwn(clip, 'inverse') && typeof clip.inverse === 'boolean'
+    && Object.hasOwn(clip, 'convex') && typeof clip.convex === 'boolean'
+    && Object.hasOwn(clip, 'polygon') && Array.isArray(clip.polygon)
+    && clip.polygon.length % 2 === 0 && finiteList(clip.polygon, clip.polygon.length);
+}
+
 export function planeBindings(ComposedTakeError: PlaneError, backdropDefault: number) {
   function slotLists(assets: ModelAssets, options: PlaneOptions) {
     // A player with no explicit skin resolves attachments from the default skin.
@@ -26,24 +67,46 @@ export function planeBindings(ComposedTakeError: PlaneError, backdropDefault: nu
     const { doc } = assets.document as ReadDocument;
     const skin = doc.skins.find(skin => skin.name === 'default');
     const drawable = new Set(doc.slots.filter(({ name }) => {
-      const entries = Object.values(skin?.attachments[name] ?? {});
+      if (!skin || !Object.hasOwn(skin.attachments, name)) return false;
+      const entries = Object.values(skin.attachments[name] ?? {});
       return entries.some(({ kind }) => kind === 'region' || kind === 'mesh' || kind === 'linkedmesh');
     }).map(slot => slot.name));
     const named = options.planes;
-    if ((named === undefined) === (options.slots === undefined)) {
+    if ((named === undefined) === (options.slots === undefined)
+      || !Object.hasOwn(options, named === undefined ? 'slots' : 'planes')) {
       throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', 'declare either slots or named planes');
     }
     if (named !== undefined && (!named || typeof named !== 'object' || Array.isArray(named))) {
       throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', 'named planes must be a record keyed by plane ID');
     }
-    const entries = named === undefined
-      ? PLANES.map(id => [id, options.slots?.[id]] as const).filter(([id, slots]) => id !== 'foreground' || slots !== undefined)
-      : Object.entries(named).map(([id, plane]) => [id, plane?.slots] as const);
+    const entries: [string, readonly string[]][] = [];
     if (named !== undefined) {
-      const records = Object.values(named);
-      if (records.filter(record => record?.role === 'backdrop').length !== 1
-        || records.filter(record => record?.role === 'figure').length !== 1) {
+      let backdrops = 0, figures = 0;
+      for (const [id, plane] of Object.entries(named)) {
+        if (!plane || typeof plane !== 'object' || Array.isArray(plane)
+          || !Object.hasOwn(plane, 'role') || !Object.hasOwn(plane, 'slots')
+          || ('gain' in plane && !Object.hasOwn(plane, 'gain')) || ('baked' in plane && !Object.hasOwn(plane, 'baked'))) {
+          throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `${JSON.stringify(id)} needs an explicit plane record`);
+        }
+        if (plane.baked !== undefined && (!plane.baked || !Object.hasOwn(plane.baked, 'bone') || typeof plane.baked.bone !== 'string')) {
+          throw trackError(id, 'needs an explicit baked bone');
+        }
+        if (plane.role === 'backdrop') backdrops++;
+        if (plane.role === 'figure') figures++;
+        entries.push([id, plane.slots]);
+      }
+      if (backdrops !== 1 || figures !== 1) {
         throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', 'named planes need one backdrop and one figure');
+      }
+    } else {
+      const bindings = options.slots;
+      if (!bindings || typeof bindings !== 'object' || Array.isArray(bindings)) {
+        throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', 'slots must be a record of slot lists');
+      }
+      for (const id of PLANES) {
+        if (id === 'foreground' && bindings[id] === undefined) continue;
+        if (!Object.hasOwn(bindings, id)) throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `${id} needs an explicit slot list`);
+        entries.push([id, bindings[id]!]);
       }
     }
     // Validate each list just before binding it so the first bad slot wins.
@@ -124,7 +187,8 @@ export function planeBindings(ComposedTakeError: PlaneError, backdropDefault: nu
       }
       gains.set(id, gain);
     }
-    return { plates, backdrop: backdrop.id, figureSlots, gains };
+    const plateIndex = new Map(plates.map((plate, i) => [plate.id, i]));
+    return { plates, plateIndex, backdrop: backdrop.id, figureSlots, gains };
   }
 
   function keyedPlaneGains(planes: Planes | undefined): ReadonlyMap<string, number> | undefined {
@@ -164,7 +228,11 @@ export function planeBindings(ComposedTakeError: PlaneError, backdropDefault: nu
     const { drawable, lists } = slotLists(assets, options);
     const planes = new Map<string, string>();
     for (const { plane, slots } of lists) {
-      for (const slot of slots) {
+      for (let i = 0; i < slots.length; i++) {
+        if (!Object.hasOwn(slots, i) || typeof slots[i] !== 'string') {
+          throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `${plane} needs an explicit slot name at index ${i}`);
+        }
+        const slot = slots[i];
         if (!drawable.has(slot) || planes.has(slot)) {
           throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `${plane} has a non-drawable or duplicate slot ${JSON.stringify(slot)}`);
         }
@@ -178,22 +246,37 @@ export function planeBindings(ComposedTakeError: PlaneError, backdropDefault: nu
     return planes;
   }
 
-  function checkFrame(frame: PosedFrame, planes: ReadonlyMap<string, string>, backdropPlane = 'background', allowSharedClip = false): PosedSlot[] {
-    const seen = new Set<string>();
-    const clipPlanes = new Map<PosedClip, string>();
+  function checkFrame(frame: PosedFrame, planes?: ReadonlyMap<string, string>, backdropPlane = 'background', allowSharedClip = false): PosedSlot[] {
+    if (!frame || typeof frame !== 'object' || Array.isArray(frame) || !Object.hasOwn(frame, 'order') || !Array.isArray(frame.order)) {
+      throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', 'expected a posed frame with a draw order');
+    }
+    const seen = frame.order.length > 1 ? new Set<string>() : undefined;
+    let clipPlanes: Map<PosedClip, string> | undefined;
     const backdrop: PosedSlot[] = [];
-    for (const slot of frame.order) {
-      const plane = planes.get(slot.slot);
-      if (plane === undefined || seen.has(slot.slot)) {
+    for (let i = 0; i < frame.order.length; i++) {
+      if (!Object.hasOwn(frame.order, i) || !validLayer(frame.order[i])) {
+        throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `invalid posed layer at draw index ${i}`);
+      }
+      const slot = frame.order[i];
+      const plane = planes ? planes.get(slot.slot) : '';
+      if (plane === undefined || seen?.has(slot.slot)) {
         throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `unbound or repeated posed slot ${JSON.stringify(slot.slot)}`);
       }
-      seen.add(slot.slot);
-      if (slot.clip && !allowSharedClip) {
+      seen?.add(slot.slot);
+      if (slot.clip !== undefined) {
+        clipPlanes ??= new Map();
         const owner = clipPlanes.get(slot.clip);
-        if (owner !== undefined && owner !== plane) {
-          throw new ComposedTakeError('COMPOSED_CROSS_PLANE_CLIP', `one clip covers ${owner} and ${plane} at ${JSON.stringify(slot.slot)}`);
+        if (owner === undefined) {
+          if (!validClip(slot.clip)) {
+            throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `invalid clip at ${JSON.stringify(slot.slot)}`);
+          }
+          clipPlanes.set(slot.clip, plane);
         }
-        clipPlanes.set(slot.clip, plane);
+        if (!allowSharedClip) {
+          if (owner !== undefined && owner !== plane) {
+            throw new ComposedTakeError('COMPOSED_CROSS_PLANE_CLIP', `one clip covers ${owner} and ${plane} at ${JSON.stringify(slot.slot)}`);
+          }
+        }
       }
       if (plane === backdropPlane) backdrop.push(slot);
     }

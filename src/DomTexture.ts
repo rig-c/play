@@ -1,5 +1,6 @@
-import { type CutPlan, cutBackingPixels, planCut } from './dom-texture/cut-plan.js';
+import { type CutPlan, planCut, prepareCut } from './dom-texture/cut-plan.js';
 import { cutAll } from './dom-texture/cut-queue.js';
+import { derivations, derivePage } from './dom-texture/straight-alpha.js';
 
 /**
  * Where one region sits on its page — the fields of a model document's
@@ -85,20 +86,13 @@ export function drawAtlasRegion(canvas: HTMLCanvasElement, entry: AtlasRegion, r
   paintRegion(canvas, entry, entry.image, plan, ratio);
 }
 
-/**
- * Blob URLs minted by unpackRegions, i.e. the ones this module owns.
- *
- * Ownership has to be tracked because a RegionImage map is not necessarily
- * ours: callers may hand the renderer a map built from their own URLs (loose
- * part PNGs need no unpacking at all). revokeRegions() therefore frees only
- * what is listed here and leaves caller-owned URLs untouched.
- */
-const ownedUrls = new Set<string>();
+// A pass-through can itself be a blob borrowed from an earlier unpack. Only
+// the map that minted it may free it, even if its entries are later replaced.
+const ownedUrls = new WeakMap<Map<string, RegionImage>, Set<string>>();
 
-/** Revokes `url` if unpackRegions minted it. Idempotent, caller-safe. */
-function revokeOwned(url: string): void {
-  if (!ownedUrls.delete(url)) return;
-  URL.revokeObjectURL(url);
+function revokeAll(urls: Set<string>): void {
+  for (const url of urls) URL.revokeObjectURL(url);
+  urls.clear();
 }
 
 /**
@@ -106,41 +100,6 @@ function revokeOwned(url: string): void {
  * image itself, or the derived canvas below when the page is premultiplied.
  */
 export type PageSource = HTMLImageElement | HTMLCanvasElement;
-
-/**
- * Straight-alpha derivations of `pma: true` page images, one per image.
- *
- * Spine's texture packer premultiplies by default, and an atlas says so with a
- * `pma: true` page line: the file's RGB is already multiplied by its alpha. The
- * DOM and canvas 2D have no such mode — an <img> and `drawImage` composite
- * straight alpha by definition, so they multiply by alpha again and every
- * semi-transparent texel comes out darker than it was authored (#37). Both
- * consumers of that convention here — the region cuts below and the canvas2d
- * mesh raster in DomRenderer — therefore read this derivation instead of
- * the page, and it is *shared*: deriving per consumer would pay for the same
- * page once per renderer and once again for the load.
- *
- * (The GL mesh backend needs no derivation. It consumes premultiplied texels by
- * construction, so it just skips `UNPACK_PREMULTIPLY_ALPHA_WEBGL` at upload —
- * lossless, and the reason the two backends differ at all on such a page.)
- *
- * Weak by the page image, exactly like the GL texture cache: this package never
- * pins the caller's image, and a page the caller drops takes its derivation
- * with it. So nothing has to be freed by hand and `dispose()` stays out of it —
- * the ownership boundary is the same one `revokeRegions` respects.
- *
- * **What it costs while alive:** one page-sized canvas per `pma` page image
- * (4 bytes/px — 1 MiB for a 1024×256 page, 16 MiB for a 2048×2048 one), held
- * for as long as the caller holds the page. It is deliberately *not* charged to
- * the cut-backing budget below: that budget bounds the canvases in flight
- * during a load, a peak that appears and drains, while this sits alongside the
- * decoded page itself for the page's whole life — the same category as the
- * decoded pages the budget already documents as resident throughout.
- */
-const straightAlphaPages = new WeakMap<HTMLImageElement, PageSource>();
-
-/** Derivations performed since load — see straightAlphaDerivations(). */
-let derivationCount = 0;
 
 /**
  * How many straight-alpha page derivations have been built in this document.
@@ -152,7 +111,7 @@ let derivationCount = 0;
  * blitter, and for the same reason: a cache that works is invisible.)
  */
 export function straightAlphaDerivations(): number {
-  return derivationCount;
+  return derivations();
 }
 
 /**
@@ -184,58 +143,7 @@ export function straightAlphaDerivations(): number {
  * happens once it has.
  */
 export function straightAlphaSource(page: HTMLImageElement, pma: boolean): PageSource {
-  if (!pma) return page;
-  const cached = straightAlphaPages.get(page);
-  if (cached) return cached;
-
-  const width = page.naturalWidth;
-  const height = page.naturalHeight;
-  // Nothing to read yet: decide later rather than caching an empty canvas.
-  if (!(width > 0) || !(height > 0)) return page;
-
-  const derived = unpremultiply(page, width, height);
-  straightAlphaPages.set(page, derived);
-  if (derived !== page) derivationCount++;
-  return derived;
-}
-
-/** The pixel pass behind straightAlphaSource; `page` back on any read failure. */
-function unpremultiply(page: HTMLImageElement, width: number, height: number): PageSource {
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  // No willReadFrequently: this reads once and is then a drawImage *source*
-  // for the rest of its life, which wants the accelerated surface.
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return page;
-  ctx.drawImage(page, 0, 0);
-  let pixels: ImageData;
-  try {
-    pixels = ctx.getImageData(0, 0, width, height);
-  } catch {
-    // Tainted canvas (cross-origin page image, no CORS).
-    return page;
-  }
-  const data = pixels.data;
-  for (let i = 0; i < data.length; i += 4) {
-    const a = data[i + 3];
-    if (a === 255) continue;
-    if (a === 0) {
-      // Nothing to divide by, and nothing there to see.
-      data[i] = 0;
-      data[i + 1] = 0;
-      data[i + 2] = 0;
-      continue;
-    }
-    const scale = 255 / a;
-    // Rounded explicitly: assigning a fraction to a Uint8ClampedArray rounds
-    // half-to-even, which is not the rule stated above.
-    data[i] = Math.min(255, Math.round(data[i] * scale));
-    data[i + 1] = Math.min(255, Math.round(data[i + 1] * scale));
-    data[i + 2] = Math.min(255, Math.round(data[i + 2] * scale));
-  }
-  ctx.putImageData(pixels, 0, 0);
-  return canvas;
+  return pma ? derivePage(page) : page;
 }
 
 /**
@@ -249,48 +157,54 @@ function unpremultiply(page: HTMLImageElement, width: number, height: number): P
  * still poses identically; upscaling the cut back to declared size would only
  * quadruple the pixels and add a resample.
  *
- * Everything before the `toBlob` await runs synchronously, so calling this is
+ * Everything up to the `toBlob` call runs synchronously, so calling this is
  * what "starts" a cut: the canvas is painted and the encode is handed to the
  * browser before control comes back.
  */
-async function cutRegion(
+function cutRegion(
   placed: PlacedRegion,
-  pageImages: ReadonlyMap<string, HTMLImageElement>,
+  { image, plan }: ReturnType<typeof prepareCut>,
   encoding: RegionEncoding,
-): Promise<RegionImage> {
-  const { region, page } = placed;
-  const image = pageImages.get(page.name);
-  if (!image) throw new Error(`Missing page image: ${page.name}`);
-
-  const w = region.width;
-  const h = region.height;
-  const plan = planCut(placed, image);
-  if (plan.passThrough) return { url: image.src, width: w, height: h };
+  owned: Set<string>,
+): RegionImage | Promise<RegionImage> {
+  const { width, height } = placed.region;
+  if (plan.passThrough) return { url: image.currentSrc || image.src, width, height };
 
   const canvas = document.createElement('canvas');
   paintRegion(canvas, placed, image, plan);
+  if (encoding === 'data') {
+    const url = canvas.toDataURL('image/png');
+    if (url === 'data:,') throw new Error('toDataURL failed');
+    return { url, width, height };
+  }
 
-  // A `data:` URL is the same PNG inline: nothing is minted, so nothing is
-  // owned and `revokeRegions` has nothing to free. It is for a consumer whose
-  // content policy or snapshotting does not carry `blob:`; it costs the
-  // base64 string per region for as long as the map lives.
-  if (encoding === 'data') return { url: canvas.toDataURL('image/png'), width: w, height: h };
-
-  const blob = await new Promise<Blob>((resolve, reject) => {
+  return new Promise<Blob>((resolve, reject) => {
     canvas.toBlob((b) => (b ? resolve(b) : reject(new Error('toBlob failed'))), 'image/png');
+  }).then(blob => {
+    const url = URL.createObjectURL(blob);
+    owned.add(url);
+    return { url, width, height };
   });
-  const url = URL.createObjectURL(blob);
-  ownedUrls.add(url);
-  return { url, width: w, height: h };
 }
 
 /** The identical native-pixel producer for encoded regions and atlas canvases. */
 function paintRegion(canvas: HTMLCanvasElement, placed: PlacedRegion, image: HTMLImageElement, plan: CutPlan, ratio?: number): void {
-  canvas.width = ratio === undefined ? plan.cw : Math.min(plan.cw, Math.max(1, Math.ceil(placed.region.width * ratio)));
-  canvas.height = ratio === undefined ? plan.ch : Math.min(plan.ch, Math.max(1, Math.ceil(placed.region.height * ratio)));
+  const width = ratio === undefined ? plan.cw : Math.min(plan.cw, Math.max(1, Math.ceil(placed.region.width * ratio)));
+  const height = ratio === undefined ? plan.ch : Math.min(plan.ch, Math.max(1, Math.ceil(placed.region.height * ratio)));
+  // A size write clears the pixels and resets the transform. Avoid redundant
+  // backing allocations, but never composite a second cut over the first.
+  const resizeX = canvas.width !== width;
+  const resizeY = canvas.height !== height;
+  if (resizeX) canvas.width = width;
+  if (resizeY) canvas.height = height;
+  if (canvas.width !== width || canvas.height !== height) throw new Error('Invalid region backing size');
   const ctx = canvas.getContext('2d');
   if (!ctx) throw new Error('2d context unavailable');
 
+  if (!resizeX && !resizeY) {
+    if (ctx.reset) ctx.reset();
+    else canvas.width = width;
+  }
   if (ratio !== undefined) {
     ctx.imageSmoothingQuality = 'high';
     ctx.scale(canvas.width / plan.cw, canvas.height / plan.ch);
@@ -337,7 +251,6 @@ function paintRegion(canvas: HTMLCanvasElement, placed: PlacedRegion, image: HTM
   // unchanged — including on a page that ships at another resolution.
   const source = straightAlphaSource(image, placed.page.pma === true);
   ctx.drawImage(source, plan.sx, plan.sy, plan.sw, plan.sh, 0, 0, plan.sw, plan.sh);
-
 }
 
 /**
@@ -421,11 +334,21 @@ export async function unpackRegions(
   const encoding = options.encoding ?? 'blob';
   if (encoding !== 'blob' && encoding !== 'data') throw new Error(`encoding must be 'blob' or 'data', got ${String(options.encoding)}`);
   const regions: PlacedRegion[] = pages.flatMap((page) => page.regions.map((region) => ({ region, page })));
-  return cutAll(regions,
-    region => cutBackingPixels(region, pageImages),
-    region => cutRegion(region, pageImages, encoding),
-    revokeOwned,
-  );
+  const owned = new Set<string>();
+  try {
+    const result = await cutAll(
+      regions,
+      placed => prepareCut(placed, pageImages),
+      (placed, prepared) => cutRegion(placed, prepared, encoding, owned),
+      url => { if (owned.delete(url)) URL.revokeObjectURL(url); },
+    );
+    if (owned.size) ownedUrls.set(result, owned);
+    return result;
+  } catch (error) {
+    // cutAll waits for all started encodes, including those that minted late.
+    revokeAll(owned);
+    throw error;
+  }
 }
 
 /**
@@ -443,5 +366,8 @@ export async function unpackRegions(
  * the URLs no longer resolve.
  */
 export function revokeRegions(images: Map<string, RegionImage>): void {
-  for (const image of images.values()) revokeOwned(image.url);
+  const owned = ownedUrls.get(images);
+  if (!owned) return;
+  ownedUrls.delete(images);
+  revokeAll(owned);
 }

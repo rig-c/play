@@ -1,5 +1,5 @@
 import { planeShift, type CameraMode, type createCameraHandoff } from '../composed-camera.js';
-import type { PosedFrame, PosedRegion } from '../posedFrame.js';
+import type { PosedFrame, PosedRegion, PosedSlot } from '../posedFrame.js';
 import { ZERO_RANGE, type BakedTrack, type Range } from './plate-tracks.js';
 
 type Point = { readonly x: number; readonly y: number };
@@ -7,12 +7,19 @@ const NEUTRAL = { x: 0, y: 0 };
 export const edgeTolerance = (a: number, b: number) => Math.max(Math.abs(a), Math.abs(b), 1) * 2 ** -23;
 
 export type Plate = { id: string; role: 'backdrop' | 'overlay'; setup: PosedRegion; baked?: BakedTrack };
-export type NamedPlanes = { plates: Plate[]; backdrop: string; figureSlots: ReadonlySet<string>; gains: ReadonlyMap<string, number> };
+export type NamedPlanes = {
+  plates: Plate[];
+  plateIndex: ReadonlyMap<string, number>;
+  backdrop: string;
+  figureSlots: ReadonlySet<string>;
+  gains: ReadonlyMap<string, number>;
+};
 
 export type LivePlate = { plate: Plate; slot: PosedRegion; live: Point };
 
 export function livePlates(frame: PosedFrame, named: NamedPlanes, mode: CameraMode, plateCoverageError: (id: string, mode: CameraMode, detail: string) => Error): LivePlate[] {
-  const slots = new Map(frame.order.map(slot => [slot.slot, slot]));
+  const slots = new Map<string, PosedSlot>();
+  for (const slot of frame.order) slots.set(slot.slot, slot);
   return named.plates.map(plate => {
     const { id, role, setup, baked } = plate;
     const slot = slots.get(setup.slot);
@@ -23,7 +30,8 @@ export function livePlates(frame: PosedFrame, named: NamedPlanes, mode: CameraMo
     const x = corners[0] - setup.corners[0];
     const y = setup.corners[1] - corners[1];
     const range = baked?.range ?? ZERO_RANGE;
-    const tolerance = Math.max(...corners.map((value, i) => edgeTolerance(value, setup.corners[i])));
+    let tolerance = 0;
+    for (let i = 0; i < corners.length; i++) tolerance = Math.max(tolerance, edgeTolerance(corners[i], setup.corners[i]));
     if (slot.region !== setup.region || slot.page !== setup.page || corners.length !== 8
       || !corners.every((value, i) => Math.abs(value - (setup.corners[i] + (i % 2 === 0 ? x : -y))) <= tolerance)
       || x < range.minX - tolerance || x > range.maxX + tolerance
@@ -68,32 +76,39 @@ export function motionInput(
 // the frame, while the public readout includes the full displayed motion.
 export function plateMotion(
   named: NamedPlanes, plates: LivePlate[], next: CameraMode, worldX: number, worldY: number,
-  { weight, pointer, sweep }: ReturnType<typeof motionInput>, centered: Map<string, PosedRegion>,
+  { weight, pointer, sweep }: ReturnType<typeof motionInput>,
 ) {
-  const liveByPlane = new Map(plates.map(plate => [plate.plate.id, plate]));
-  const liveOffsets = new Map<string, Point>();
+  let centered: Map<string, PosedRegion> | undefined;
+  let neutral = true;
+  const liveOffsets: [string, Point][] = [];
   const namedShifts = new Map<string, Point>();
   for (const [id, gain] of named.gains) {
-    const state = liveByPlane.get(id);
+    // livePlates follows the bound plate order even when draw order changes.
+    const index = named.plateIndex.get(id);
+    const state = index === undefined ? undefined : plates[index];
     const live = state?.live ?? NEUTRAL;
-    const translated = planeShift(pointer, next === 'pan' ? 1 : gain);
     const baked = state?.plate.baked;
     let correction = NEUTRAL;
     let displayed = { x: live.x / worldX, y: live.y / worldY };
     if (next === 'pan') {
-      correction = translated;
+      correction = planeShift(pointer, 1);
       displayed = { x: displayed.x + correction.x, y: displayed.y + correction.y };
     } else if (next === 'parallax') {
+      const translated = planeShift(pointer, gain);
       const auto = baked ? displayed : planeShift(sweep, gain);
       displayed = { x: (1 - weight) * auto.x + weight * translated.x,
         y: (1 - weight) * auto.y + weight * translated.y };
       correction = baked ? { x: weight * (translated.x - auto.x), y: weight * (translated.y - auto.y) } : displayed;
-      if (baked && weight === 1 && pointer.x === 0 && pointer.y === 0) centered.set(state.plate.setup.slot, state.plate.setup);
+      if (baked && weight === 1 && pointer.x === 0 && pointer.y === 0) {
+        centered ??= new Map();
+        centered.set(state.plate.setup.slot, state.plate.setup);
+      }
     }
-    liveOffsets.set(id, displayed);
+    if (correction.x !== 0 || correction.y !== 0) neutral = false;
+    liveOffsets.push([id, displayed]);
     namedShifts.set(id, correction);
   }
-  return { offsets: Object.fromEntries(liveOffsets), shifts: namedShifts };
+  return { offsets: Object.fromEntries(liveOffsets), shifts: namedShifts, centered, neutral };
 }
 
 export function keyedMotion(
@@ -104,7 +119,7 @@ export function keyedMotion(
     x: (1 - weight) * sweep.x + weight * pointer.x,
     y: (1 - weight) * sweep.y + weight * pointer.y,
   };
-  return Object.fromEntries([...keyedGains].map(([id, gain]) => [
+  return Object.fromEntries(Array.from(keyedGains, ([id, gain]) => [
     id, next === 'fixed' ? NEUTRAL : planeShift(input, next === 'pan' ? 1 : gain),
   ]));
 }

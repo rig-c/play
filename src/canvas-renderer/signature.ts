@@ -4,6 +4,16 @@ import { drawablePage } from './page.js';
 
 const BLEND_CODE: Record<BlendMode, number> = { Normal: 0, Additive: 1, Multiply: 2, Screen: 3 };
 
+// Only frozen mappings can safely skip value comparison. Keep the expensive
+// frozen-array check off the steady path without retaining caller arrays.
+const frozen = new WeakSet<number[]>();
+function mutable(values: number[]): boolean {
+  if (frozen.has(values)) return false;
+  if (!Object.isFrozen(values)) return true;
+  frozen.add(values);
+  return false;
+}
+
 /** Append the variable-length slot records after the renderer's fixed header. */
 export function appendSlots(
   order: PosedSlot[], pages: ReadonlyMap<string, HTMLImageElement>, stockClipping: boolean,
@@ -18,13 +28,16 @@ export function appendSlots(
       sig = grown;
     }
   };
+  // The same HTML image may finish a different decode between frames.
+  let lastPage: HTMLImageElement | undefined;
   let lastClip: PosedClip | undefined;
   for (let i = 0; i < order.length; i++) {
     const slot = order[i];
     const v = slot.kind === 'region' ? slot.corners : slot.vertices;
     const clip = slot.clip;
-    need(10 + v.length + (clip && clip !== lastClip ? clip.polygon.length + 3 : 1));
+    need(11 + v.length + (clip && clip !== lastClip ? clip.polygon.length + 3 : 1));
     sig[n++] = slot.kind === 'region' ? 0 : 1;
+    sig[n++] = slot.pma ? 1 : 0;
     sig[n++] = BLEND_CODE[slot.blend];
     const t = slot.tint;
     sig[n++] = t[0];
@@ -70,8 +83,30 @@ export function appendSlots(
         for (let k = 0; k < polygon.length; k++) sig[n++] = polygon[k];
       }
     }
-    refs.push(drawablePage(pages, slot.page), slot.uvs);
-    if (slot.kind === 'mesh') refs.push(slot.triangles);
+    const page = drawablePage(pages, slot.page);
+    refs.push(page);
+    if (page && page !== lastPage) {
+      refs.push(page.currentSrc || page.src, page.naturalWidth, page.naturalHeight);
+      lastPage = page;
+    }
+    // Keep identity changes observable too, including equal replacement arrays.
+    refs.push(slot.uvs);
+    if (mutable(slot.uvs)) {
+      need(1 + slot.uvs.length);
+      sig[n++] = slot.uvs.length;
+      sig.set(slot.uvs, n);
+      n += slot.uvs.length;
+    }
+    if (slot.kind === 'mesh') {
+      const indices = slot.triangles;
+      refs.push(indices);
+      if (mutable(indices)) {
+        need(1 + indices.length);
+        sig[n++] = indices.length;
+        sig.set(indices, n);
+        n += indices.length;
+      }
+    }
   }
   return { sig, n };
 }

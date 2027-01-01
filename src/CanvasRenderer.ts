@@ -27,9 +27,24 @@ export interface CanvasViewport {
 /** Root units added round the drawn bounds when the automatic viewport grows. */
 const GROW_PAD = 16;
 
+// Scratch belongs to one renderer; dispose clears it and a later render recreates it.
+const scratch = new WeakMap<CanvasRenderer, {
+  clips: Map<PosedClip, boolean>;
+  transform: Float64Array;
+}>();
+
+function ensureScratch(renderer: CanvasRenderer) {
+  let work = scratch.get(renderer);
+  if (!work) {
+    work = { clips: new Map(), transform: new Float64Array(6) };
+    scratch.set(renderer, work);
+  }
+  return work;
+}
+
 function backingSize(span: number, ratio: number): number {
   const pixels = Math.ceil(span * ratio);
-  return Number.isFinite(pixels) && pixels > 0 ? pixels : 0;
+  return pixels > 0 && pixels <= 0xffffffff ? pixels : 0;
 }
 
 /**
@@ -160,6 +175,7 @@ export class CanvasRenderer {
     canvas.height = 0;
     this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
+    scratch.set(this, { clips: new Map(), transform: new Float64Array(6) });
     root.appendChild(canvas);
   }
 
@@ -179,12 +195,12 @@ export class CanvasRenderer {
   }
 
   reserve(box: CanvasViewport): void {
+    if (!(box.width > 0 && box.height > 0)) return;
     this.growTo(box.x, -(box.y + box.height), box.x + box.width, -box.y);
   }
 
   /** Draws one frame. */
   render(input: PosedFrame | LiveFrame): void {
-    const frame = renderFrameOf(input);
     this.drawCalls = 0;
     this.blendFlushes = 0;
     this.trianglesDrawn = 0;
@@ -193,6 +209,8 @@ export class CanvasRenderer {
     this.canvasReallocCount = 0;
     this.clipCount = 0;
     this.clipSkipCount = 0;
+    const work = ensureScratch(this);
+    const frame = renderFrameOf(input);
     const blitter = this.backend === 'webgl' ? getMeshGlBlitter() : null;
     this.backendActive = blitter ? 'webgl' : 'canvas2d';
     this.backendFallbackReason = blitter ? null
@@ -202,7 +220,10 @@ export class CanvasRenderer {
     // The rect: the caller's, or the grow-only cover of what this frame draws.
     const view = this.viewport;
     if (view) {
-      this.setRect(Math.floor(view.x), Math.floor(-(view.y + view.height)), Math.ceil(view.x + view.width), Math.ceil(-view.y));
+      const left = Math.floor(view.x);
+      const bottom = Math.ceil(-view.y);
+      this.setRect(left, view.height > 0 ? Math.floor(-(view.y + view.height)) : bottom,
+        view.width > 0 ? Math.ceil(view.x + view.width) : left, bottom);
     } else {
       let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
       for (let i = 0; i < order.length; i++) {
@@ -211,6 +232,7 @@ export class CanvasRenderer {
         for (let k = 0; k + 1 < v.length; k += 2) {
           const x = v[k];
           const y = -v[k + 1];
+          if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
           if (x < minX) minX = x;
           if (x > maxX) maxX = x;
           if (y < minY) minY = y;
@@ -221,35 +243,48 @@ export class CanvasRenderer {
     }
     this.sizeBacking();
 
+    if (this.backingW === 0 || this.backingH === 0) return;
     if (!this.signatureChanged(order)) {
       this.framesReused = 1;
       this.countClips(order);
       return;
     }
-    if (this.backingW === 0 || this.backingH === 0) return;
 
-    if (blitter) {
-      this.buildVertices(order);
-      const reason = blitter.flushFrame({ canvas: this.canvas, width: this.backingW, height: this.backingH, data: this.data, stride: this.stride, runs: this.runs });
-      if (reason === null) {
-        this.blits = 1;
-        return;
-      }
-      // Draw this frame on the fallback; the next render() re-selects.
-      this.backendActive = 'canvas2d';
-      this.backendFallbackReason = reason;
-      this.sigLength = -1;
-      if (order.some(slot => composedClips.has(slot))) {
-        // The fallback cuts the stock geometry and counts the pieces it draws.
+    // Both the GL blit and the fallback change the visible context.
+    this.ctx?.save();
+    try {
+      if (blitter) {
+        this.buildVertices(order);
+        const reason = blitter.flushFrame({
+          canvas: this.canvas, width: this.backingW, height: this.backingH,
+          data: this.data, stride: this.stride, runs: this.runs,
+        });
+        if (reason === null) {
+          this.blits = 1;
+          return;
+        }
+        // The fallback cuts the stock geometry and counts only what it draws.
+        this.backendActive = 'canvas2d';
+        this.backendFallbackReason = reason;
+        this.sigLength = -1;
         this.drawCalls = this.blendFlushes = this.trianglesDrawn = 0;
         this.clipCount = this.clipSkipCount = 0;
+        work.clips.clear();
       }
+      this.draw2d(order);
+    } catch (error) {
+      // A partial raster must never satisfy a retry of the same input.
+      this.sigLength = -1;
+      throw error;
+    } finally {
+      work.clips.clear();
+      this.ctx?.restore();
     }
-    this.draw2d(order);
   }
 
   /** Removes the canvas from the root and hands the pages it uploaded back to the shared blitter. Idempotent. */
   dispose(): void {
+    scratch.delete(this);
     this.canvas.remove();
     if (this.glPages.size) {
       const blitter = getMeshGlBlitter();
@@ -257,11 +292,13 @@ export class CanvasRenderer {
       this.glPages.clear();
     }
     this.sigLength = -1;
+    this.runs.length = this.sigRefs.length = this.nextRefs.length = 0;
   }
 
   // --- the rect -------------------------------------------------------------
 
   private growTo(minX: number, minY: number, maxX: number, maxY: number): void {
+    if (!Number.isFinite(minX) || !Number.isFinite(minY) || !Number.isFinite(maxX) || !Number.isFinite(maxY)) return;
     if (this.hasRect && minX >= this.left && minY >= this.top && maxX <= this.right && maxY <= this.bottom) return;
     if (!this.hasRect) {
       this.setRect(Math.floor(minX) - GROW_PAD, Math.floor(minY) - GROW_PAD, Math.ceil(maxX) + GROW_PAD, Math.ceil(maxY) + GROW_PAD);
@@ -280,13 +317,18 @@ export class CanvasRenderer {
   }
 
   private setRect(left: number, top: number, right: number, bottom: number): void {
+    if (!Number.isFinite(left) || !Number.isFinite(top) || !Number.isFinite(right) || !Number.isFinite(bottom)) {
+      this.hasRect = false;
+      return;
+    }
     if (this.hasRect && left === this.left && top === this.top && right === this.right && bottom === this.bottom) return;
+    const moved = !this.hasRect || left !== this.left || top !== this.top;
     this.left = left;
     this.top = top;
     this.right = Math.max(left, right);
     this.bottom = Math.max(top, bottom);
     this.hasRect = true;
-    this.canvas.style.transform = `translate(${left}px,${top}px)`;
+    if (moved) this.canvas.style.transform = `translate(${left}px,${top}px)`;
   }
 
   /** The backing store at `rect × pixelRatio`; reallocated only when that changes. */
@@ -294,14 +336,17 @@ export class CanvasRenderer {
     const ratio = Number.isFinite(this.pixelRatio) && this.pixelRatio > 0 ? this.pixelRatio : 0;
     const w = this.hasRect ? backingSize(this.right - this.left, ratio) : 0;
     const h = this.hasRect ? backingSize(this.bottom - this.top, ratio) : 0;
-    if (w === this.backingW && h === this.backingH && ratio === this.backingRatio) return;
+    const resizeX = w !== this.canvas.width;
+    const resizeY = h !== this.canvas.height;
+    if (!resizeX && !resizeY && w === this.backingW && h === this.backingH && ratio === this.backingRatio) return;
+    // Either dimension write resets the whole backing and context.
+    if (resizeX) this.canvas.width = w;
+    if (resizeY) this.canvas.height = h;
+    if (w !== this.backingW || ratio !== this.backingRatio) this.canvas.style.width = `${ratio ? w / ratio : 0}px`;
+    if (h !== this.backingH || ratio !== this.backingRatio) this.canvas.style.height = `${ratio ? h / ratio : 0}px`;
     this.backingW = w;
     this.backingH = h;
     this.backingRatio = ratio;
-    this.canvas.width = w;
-    this.canvas.height = h;
-    this.canvas.style.width = `${ratio ? w / ratio : 0}px`;
-    this.canvas.style.height = `${ratio ? h / ratio : 0}px`;
     this.canvasReallocCount++;
     this.sigLength = -1;
   }
@@ -341,16 +386,20 @@ export class CanvasRenderer {
 
   /** The clip counters for a reused frame — what drawing it would have counted. */
   private countClips(order: PosedSlot[]): void {
-    const seen = new Set<PosedClip>();
-    for (const slot of order) {
-      const source = this.backendActive === 'canvas2d' ? composedClips.get(slot)?.source : undefined;
-      const clip = (source ?? slot).clip;
-      if (!clip || seen.has(clip)) continue;
-      seen.add(clip);
-      // Run the same plan (including the Float32 check for concave
-      // pieces) without cutting triangles or touching the cached raster.
-      if (this.clipping && clip.polygon.length >= 6 && clipThrough(clip, [], [], []) !== null) this.clipCount++;
-      else this.clipSkipCount++;
+    const seen = scratch.get(this)!.clips;
+    try {
+      for (const slot of order) {
+        const source = this.backendActive === 'canvas2d' ? composedClips.get(slot)?.source : undefined;
+        const clip = (source ?? slot).clip;
+        if (!clip || seen.has(clip) || !drawablePage(this.pages, slot.page)) continue;
+        seen.set(clip, true);
+        // Include the core's Float32 check for concave pieces without cutting triangles.
+        if (this.clipping && clip.polygon.length >= 6 && clip.polygon.length % 2 === 0 &&
+          clip.polygon.every(Number.isFinite) && clipThrough(clip, [], [], []) !== null) this.clipCount++;
+        else this.clipSkipCount++;
+      }
+    } finally {
+      seen.clear();
     }
   }
 
@@ -377,7 +426,7 @@ export class CanvasRenderer {
     this.stride = stride;
     const runs = this.runs;
     runs.length = 0;
-    const clips = new Map<PosedClip, boolean>();
+    const clips = scratch.get(this)!.clips;
     const ratio = this.backingRatio;
     const left = this.left;
     const top = this.top;
@@ -398,7 +447,7 @@ export class CanvasRenderer {
         this.glPages.add(page);
         blitter.retain(page);
       }
-      if (!run || run.page !== page || run.blend !== slot.blend) {
+      if (!run || run.page !== page || run.pma !== slot.pma || run.blend !== slot.blend) {
         if (run && run.blend !== slot.blend) this.blendFlushes++;
         run = { page, pma: slot.pma, blend: slot.blend, first: vertex, count: 0 };
         runs.push(run);
@@ -441,6 +490,7 @@ export class CanvasRenderer {
   private draw2d(order: PosedSlot[]): void {
     const ctx = this.ctx;
     if (!ctx) return;
-    drawFallback(this, ctx, order, this.pages, this.backingRatio, this.left, this.top);
+    const { clips, transform } = scratch.get(this)!;
+    drawFallback(this, ctx, order, this.pages, this.backingRatio, this.left, this.top, clips, transform);
   }
 }

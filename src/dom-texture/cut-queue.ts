@@ -23,71 +23,73 @@
  */
 const CUT_BACKING_BUDGET_PX = 4 * 1024 * 1024;
 
-
-export async function cutAll<T extends { region: { name: string } }, R extends { url: string }>(
+export async function cutAll<
+  T extends { region: { name: string } },
+  P extends { pixels: number },
+  R extends { url: string },
+>(
   regions: readonly T[],
-  charge: (region: T) => number,
-  cutRegion: (region: T) => Promise<R>,
+  prepare: (region: T) => P,
+  cutRegion: (region: T, prepared: P) => R | Promise<R>,
   revokeOwned: (url: string) => void,
 ): Promise<Map<string, R>> {
-  const cuts = new Array<R | undefined>(regions.length);
-
-  // The earliest-in-atlas-order failure is the one that propagates, so that a
-  // broken atlas reports the same region whichever encode happens to land
-  // first.
+  const cuts = new Array<R>(regions.length);
   let failedIndex = -1;
   let failure: unknown;
-
-  /** One in-flight cut: `done` is set before its promise resolves. */
-  interface Job {
-    promise: Promise<void>;
-    done: boolean;
-  }
-  let inFlight: Job[] = [];
   let inFlightPixels = 0;
+  let active = 0;
+
+  // Only one producer waits for space. A single notification avoids racing
+  // every outstanding encode again each time a canvas becomes available.
+  let wake: (() => void) | undefined;
+  function waitForCut(): Promise<void> {
+    return new Promise(resolve => { wake = resolve; });
+  }
+
+  function fail(index: number, error: unknown): void {
+    if (failedIndex === -1 || index < failedIndex) {
+      failedIndex = index;
+      failure = error;
+    }
+  }
+
+  async function settle(index: number, pixels: number, cut: Promise<R>): Promise<void> {
+    active++;
+    inFlightPixels += pixels;
+    try {
+      cuts[index] = await cut;
+    } catch (error) {
+      fail(index, error);
+    } finally {
+      active--;
+      inFlightPixels -= pixels;
+      wake?.();
+      wake = undefined;
+    }
+  }
 
   for (let index = 0; index < regions.length && failedIndex === -1; index++) {
     const region = regions[index];
-    if (!region) continue;
-    // A pass-through allocates no canvas, but it also resolves without waiting
-    // for anything, so charging it the page's area costs at most one drain.
-    const pixels = charge(region);
-
-    while (inFlight.length > 0 && inFlightPixels + pixels > CUT_BACKING_BUDGET_PX) {
-      await Promise.race(inFlight.map((job) => job.promise));
-      inFlight = inFlight.filter((job) => !job.done);
-      if (failedIndex !== -1) break;
-    }
-    if (failedIndex !== -1) break;
-
-    inFlightPixels += pixels;
-    const job: Job = { done: false, promise: Promise.resolve() };
-    // Jobs settle, they never reject: the failure is recorded here so that
-    // nothing is left for an unhandled-rejection handler to find.
-    job.promise = (async () => {
-      try {
-        cuts[index] = await cutRegion(region);
-      } catch (error) {
-        if (failedIndex === -1 || index < failedIndex) {
-          failedIndex = index;
-          failure = error;
-        }
-      } finally {
-        inFlightPixels -= pixels;
-        job.done = true;
+    try {
+      let prepared = prepare(region);
+      while (active && inFlightPixels + prepared.pixels > CUT_BACKING_BUDGET_PX) {
+        await waitForCut();
+        if (failedIndex !== -1) break;
+        // The caller's image or its natural size may have changed during the wait.
+        prepared = prepare(region);
       }
-    })();
-    inFlight.push(job);
+      if (failedIndex !== -1) break;
+      const cut = cutRegion(region, prepared);
+      if (cut instanceof Promise) void settle(index, prepared.pixels, cut);
+      else cuts[index] = cut;
+    } catch (error) {
+      // Synchronous lookup, paint and encoding failures also need a full drain.
+      fail(index, error);
+    }
   }
 
-  // Every cut this call started is settled after this, so the cleanup below
-  // reaches the blobs that arrived after the first failure too.
-  await Promise.all(inFlight.map((job) => job.promise));
-
-  if (failedIndex !== -1) {
-    for (const cut of cuts) if (cut) revokeOwned(cut.url);
-    throw failure;
-  }
+  while (active) await waitForCut();
+  if (failedIndex !== -1) throw failure;
 
   const result = new Map<string, R>();
   for (let index = 0; index < regions.length; index++) {

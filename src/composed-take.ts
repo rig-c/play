@@ -154,6 +154,7 @@ export function renderSceneCameraFrame(
   frame: SceneCameraFrame,
   backing?: { width: number; height: number },
 ): void {
+  checkFrame(pose);
   drawSceneCamera(renderer, pose, frame, backing);
 }
 
@@ -266,20 +267,38 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     function prepareFrame(
       frame: PosedFrame, plates: LivePlate[], next: CameraMode, excursion: Point, named: NamedPlanes | undefined,
     ): { frame: PosedFrame; offsets: Offsets } {
-      const worldX = stage.width / layout.cssWidth;
-      const worldY = stage.height / layout.cssHeight;
-      const centered = new Map<string, PosedRegion>();
-      const shifts = planeOffsets(cssTarget(camera, excursion), next) as Offsets;
-      let frameOffsets = shifts;
+      let centered: Map<string, PosedRegion> | undefined;
+      let frameOffsets: Offsets;
       let namedShifts: Map<string, Point> | undefined;
+      let neutral: boolean;
       if (named) {
-        const motion = plateMotion(named, plates, next, worldX, worldY, inputFor(next, excursion), centered);
+        const motion = plateMotion(named, plates, next, stage.width / layout.cssWidth, stage.height / layout.cssHeight,
+          inputFor(next, excursion));
         frameOffsets = motion.offsets;
         namedShifts = motion.shifts;
+        centered = motion.centered;
+        neutral = motion.neutral;
+      } else {
+        const shifts = planeOffsets(cssTarget(camera, excursion), next);
+        frameOffsets = shifts;
+        neutral = shifts.background.x === 0 && shifts.background.y === 0
+          && shifts.figure.x === 0 && shifts.figure.y === 0 && shifts.foreground.x === 0 && shifts.foreground.y === 0;
       }
-      const shiftFor = (slot: PosedSlot) => {
-        const { x, y } = namedShifts?.get(planes.get(slot.slot)!) ?? shifts[planes.get(slot.slot)!];
+      const shifts = frameOffsets;
+      const worldShift = (slot: PosedSlot, plane: string) => {
+        const { x, y } = namedShifts ? namedShifts.get(plane)! : shifts[planes.get(slot.slot)!];
         return { x: x * stage.width / layout.cssWidth, y: y * stage.height / layout.cssHeight };
+      };
+      // Adjacent figure slots share one immutable translation for this draw.
+      let previous: string | undefined;
+      let shift = NEUTRAL;
+      const shiftFor = (slot: PosedSlot) => {
+        const plane = planes.get(slot.slot)!;
+        if (plane !== previous) {
+          previous = plane;
+          shift = worldShift(slot, plane);
+        }
+        return shift;
       };
       let positioned: PosedFrame;
       if (!layout.native) {
@@ -288,8 +307,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
         positioned = transformFrame(frame, shiftFor, {
           origin, scale: { x: layout.width / stage.width, y: layout.height / stage.height }, centered, clipInStockSpace: true,
         });
-      } else if (!centered.size && (namedShifts ? [...namedShifts.values()] : Object.values(shifts))
-        .every(shift => shift.x === 0 && shift.y === 0)) {
+      } else if (!centered && neutral) {
         positioned = frame;
         if (frame.order.some(slot => slot.clip)) {
           positioned = transformFrame(frame, () => NEUTRAL, { clipInStockSpace: true });
@@ -307,11 +325,18 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       coverage: CanvasRenderer, auditBackdrop: ReturnType<typeof backdropAlphaAudit>,
     ): void {
       // Hidden figure slots still mark the boundary between foreground and backdrop.
-      const isFigure = (slot: { slot: string }) => figureSlots.has(slot.slot);
-      const figures = frame.order.filter(isFigure);
-      const firstFigure = figures.length === figureSlots.size ? figures[0] : poser.slotIdentity().slots.find(isFigure);
+      let visible = 0;
+      let boundary = Infinity;
+      for (const slot of frame.order) {
+        if (!figureSlots.has(slot.slot)) continue;
+        if (visible === 0) boundary = slot.z;
+        visible++;
+      }
+      if (visible !== figureSlots.size) {
+        boundary = poser.slotIdentity().slots.find(slot => figureSlots.has(slot.slot))?.z ?? Infinity;
+      }
       // Keep the prepared slots so the audit samples the same clip geometry as the display.
-      const order = frame.order.filter(slot => slot.z < (firstFigure?.z ?? Infinity));
+      const order = frame.order.filter(slot => slot.z < boundary);
       coverage.backend = renderer.backend;
       coverage.clipping = renderer.clipping;
       coverage.meshSourceRect = renderer.meshSourceRect;
