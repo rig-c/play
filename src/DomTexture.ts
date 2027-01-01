@@ -66,23 +66,34 @@ export interface AtlasRegion {
   readonly image: HTMLImageElement;
 }
 
+function forEachOwn<T>(items: readonly T[], visit: (item: T) => void): void {
+  for (let i = 0; i < items.length; i++) {
+    if (Object.hasOwn(items, i)) visit(items[i]);
+  }
+}
+
 /** Maps atlas entries in layout order; duplicate names keep the last entry. */
 export function createAtlasRegions(
   pages: readonly PageLayout[],
   images: ReadonlyMap<string, HTMLImageElement>,
 ): Map<string, AtlasRegion> {
   const result = new Map<string, AtlasRegion>();
-  for (const page of pages) {
+  forEachOwn(pages, page => {
     const image = images.get(page.name);
     if (!image) throw new Error(`Missing page image: ${page.name}`);
-    for (const region of page.regions) result.set(region.name, { page, region, image });
-  }
+    forEachOwn(page.regions, region => { result.set(region.name, { page, region, image }); });
+  });
   return result;
 }
 
 /** @internal Paints native region pixels without encoding them. */
 export function drawAtlasRegion(canvas: HTMLCanvasElement, entry: AtlasRegion, ratio?: number): void {
+  if (ratio !== undefined && !(ratio > 0 && Number.isFinite(ratio))) throw new Error('Invalid region pixel ratio');
   const plan = planCut(entry, entry.image);
+  // The atlas renderer uses the declared dimensions as matrix denominators.
+  if (!(entry.region.width > 0 && entry.region.height > 0)) {
+    throw new Error(`Invalid region geometry: ${entry.page.name}/${entry.region.name}`);
+  }
   paintRegion(canvas, entry, entry.image, plan, ratio);
 }
 
@@ -191,6 +202,8 @@ function cutRegion(
 function paintRegion(canvas: HTMLCanvasElement, placed: PlacedRegion, image: HTMLImageElement, plan: CutPlan, ratio?: number): void {
   const width = ratio === undefined ? plan.cw : Math.min(plan.cw, Math.max(1, Math.ceil(placed.region.width * ratio)));
   const height = ratio === undefined ? plan.ch : Math.min(plan.ch, Math.max(1, Math.ceil(placed.region.height * ratio)));
+  // Canvas dimensions are unsigned long. Reject both axes before a write can wrap or clear the backing.
+  if (width > 0xffffffff || height > 0xffffffff) throw new Error('Invalid region backing size');
   // A size write clears the pixels and resets the transform. Avoid redundant
   // backing allocations, but never composite a second cut over the first.
   const resizeX = canvas.width !== width;
@@ -251,6 +264,8 @@ function paintRegion(canvas: HTMLCanvasElement, placed: PlacedRegion, image: HTM
   // unchanged — including on a page that ships at another resolution.
   const source = straightAlphaSource(image, placed.page.pma === true);
   ctx.drawImage(source, plan.sx, plan.sy, plan.sw, plan.sh, 0, 0, plan.sw, plan.sh);
+  // A lost 2D context can silently ignore the paint, including during drawImage.
+  if (ctx.isContextLost?.()) throw new Error('2d context lost');
 }
 
 /**
@@ -333,7 +348,10 @@ export async function unpackRegions(
 ): Promise<Map<string, RegionImage>> {
   const encoding = options.encoding ?? 'blob';
   if (encoding !== 'blob' && encoding !== 'data') throw new Error(`encoding must be 'blob' or 'data', got ${String(options.encoding)}`);
-  const regions: PlacedRegion[] = pages.flatMap((page) => page.regions.map((region) => ({ region, page })));
+  const regions: PlacedRegion[] = [];
+  forEachOwn(pages, page => {
+    forEachOwn(page.regions, region => { regions.push({ region, page }); });
+  });
   const owned = new Set<string>();
   try {
     const result = await cutAll(

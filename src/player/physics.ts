@@ -1,4 +1,4 @@
-import type { CompiledDocument, LiveTrack, LiveTracks, PhysicsEnvironment, RawPose } from '@rig-c/core/core';
+import type { CompiledDocument, LiveTrack, LiveTracks, PhysicsEnvironment, PhysicsParameters, RawPose } from '@rig-c/core/core';
 
 interface PhysicsStateInternal {
   pending: boolean;
@@ -35,6 +35,7 @@ interface PhysicsContextInternal {
 
 interface TrackInternal {
   readonly first: RawPose;
+  readonly parameters: PhysicsParametersInternal;
   readonly track: {
     trackTime: number;
     last: number;
@@ -46,6 +47,10 @@ interface TrackInternal {
 }
 
 interface MixerEntryInternal {
+  previous: MixerEntryInternal | null;
+  next: MixerEntryInternal | null;
+  mixingFrom: MixerEntryInternal | null;
+  mixingTo: MixerEntryInternal | null;
   delay: number;
   trackTime: number;
   trackLast: number;
@@ -65,6 +70,7 @@ interface MixerEntryInternal {
 }
 
 interface TracksInternal {
+  readonly parameters: PhysicsParametersInternal;
   started: boolean;
   steps: number;
   time: number;
@@ -77,6 +83,10 @@ interface TracksInternal {
     animationsChanged: boolean;
     readonly propertyIds: Map<string, number>;
   };
+}
+
+interface PhysicsParametersInternal {
+  readonly evaluated: Map<string, PhysicsParameters>;
 }
 
 interface PhysicsContextSnapshot {
@@ -134,16 +144,20 @@ function physicsContextOf(stepper: LiveTrack | LiveTracks): PhysicsContextIntern
   return 'first' in stepper ? (stepper as unknown as TrackInternal).track.ctx : (stepper as unknown as TracksInternal).path.ctx;
 }
 
-function capturePhysicsContext(ctx: PhysicsContextInternal): PhysicsContextSnapshot {
+function copyPhysicsStates(source: ReadonlyMap<string, PhysicsStateInternal>): Map<string, PhysicsStateInternal> {
   const states = new Map<string, PhysicsStateInternal>();
-  for (const [name, s] of ctx.states) states.set(name, { ...s });
+  for (const [name, state] of source) states.set(name, { ...state });
+  return states;
+}
+
+function capturePhysicsContext(ctx: PhysicsContextInternal): PhysicsContextSnapshot {
   return {
     phase: ctx.phase,
     time: ctx.time,
     last: ctx.last,
     loop: ctx.loop,
     env: ctx.env,
-    states,
+    states: copyPhysicsStates(ctx.states),
   };
 }
 
@@ -248,6 +262,50 @@ export function restoreStepperState(stepper: LiveTrack | LiveTracks, snap: Stepp
   restorePhysicsContext(internal.path.ctx, snap.ctx);
 }
 
+/** Core's live wrappers and mixer use prototype methods and own mutable fields. */
+function copyCoreObject<T extends object>(source: T, fields: Partial<T>): T {
+  return Object.assign(Object.create(Object.getPrototypeOf(source)) as T, source, fields);
+}
+
+function copyMixer(mixer: TracksInternal['mixer']): TracksInternal['mixer'] {
+  const entries = new Map<MixerEntryInternal, MixerEntryInternal>();
+  const copyEntry = (entry: MixerEntryInternal | null): MixerEntryInternal | null => {
+    if (entry === null) return null;
+    let copy = entries.get(entry);
+    if (copy === undefined) {
+      copy = { ...entry, timelineMode: entry.timelineMode.slice(), timelinesRotation: entry.timelinesRotation.slice() };
+      entries.set(entry, copy);
+    }
+    return copy;
+  };
+  const tracks = mixer.tracks.map(copyEntry);
+  // The map iterator also visits entries discovered through queues and mixes.
+  for (const [entry, copy] of entries) {
+    copy.previous = copyEntry(entry.previous);
+    copy.next = copyEntry(entry.next);
+    copy.mixingFrom = copyEntry(entry.mixingFrom);
+    copy.mixingTo = copyEntry(entry.mixingTo);
+    copy.timelineHoldMix = entry.timelineHoldMix.map(held => held === null || held === undefined ? held : copyEntry(held as MixerEntryInternal));
+  }
+  return copyCoreObject(mixer, { tracks, propertyIds: new Map(mixer.propertyIds) });
+}
+
+/** Isolate the speculative pose from the live track, including during user adjustment. */
+function carryTrial(stepper: LiveTrack | LiveTracks): RawPose {
+  const live = stepper as unknown as TrackInternal | TracksInternal;
+  const source = physicsContextOf(stepper);
+  const parameters = copyCoreObject(live.parameters, { evaluated: new Map(live.parameters.evaluated) });
+  const ctx = { ...source, parameters, states: copyPhysicsStates(source.states) };
+  if ('first' in live) {
+    const track = copyCoreObject(live, { parameters, track: { ...live.track, ctx } });
+    return (track as unknown as LiveTrack).step(0);
+  }
+  // Core's started Tracks.step always calls path.step with first=false. Its
+  // world evaluation uses path.ctx, and the path's reset closure is unused.
+  const tracks = copyCoreObject(live, { parameters, path: { ...live.path, ctx }, mixer: copyMixer(live.mixer) });
+  return (tracks as unknown as LiveTracks).step(0);
+}
+
 export function resolveMotion(view: CompiledDocument, scope: unknown, motion: unknown) {
   const object = (value: unknown, fields: readonly string[], where: string): Record<string, unknown> => {
     if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error(`physicsMoved: ${where} must be an object`);
@@ -258,15 +316,18 @@ export function resolveMotion(view: CompiledDocument, scope: unknown, motion: un
     if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`physicsMoved: ${field} must be a finite number, got ${String(value)}`);
     return value;
   };
+  const own = (value: object, key: PropertyKey): unknown => Object.hasOwn(value, key) ? Reflect.get(value, key) : undefined;
   const selection = object(scope, ['bone', 'subtree', 'constraints'], 'scope');
-  const keys = Object.keys(selection);
+  const keys = Object.getOwnPropertyNames(selection);
   if (keys.length !== 1) throw new Error('physicsMoved: scope must name exactly one of bone, subtree, constraints');
   const kind = keys[0];
   let names: string[];
   if (kind === 'constraints') {
-    if (!Array.isArray(selection.constraints)) throw new Error('physicsMoved: constraints must be an array of exact physics names');
+    const constraints = selection.constraints;
+    if (!Array.isArray(constraints)) throw new Error('physicsMoved: constraints must be an array of exact physics names');
     names = [];
-    for (const name of selection.constraints) {
+    for (let index = 0, length = constraints.length; index < length; index++) {
+      const name = own(constraints, index);
       if (typeof name !== 'string') throw new Error(`physicsMoved: constraint name ${String(name)} must be a string`);
       const c = view.constraints.find((c) => c.kind === 'physics' && c.name === name)
         ?? view.constraints.find((c) => c.name === name);
@@ -286,16 +347,20 @@ export function resolveMotion(view: CompiledDocument, scope: unknown, motion: un
     names = view.constraints.filter((c) => c.kind === 'physics' && includes((c.record as { bone?: string } | undefined)?.bone)).map((c) => c.name);
   }
   const input = object(motion, ['translation', 'rotation'], 'motion');
-  if (Object.keys(input).length !== 1) throw new Error('physicsMoved: motion must name exactly one of translation, rotation');
+  const motionKeys = Object.getOwnPropertyNames(input);
+  if (motionKeys.length !== 1) throw new Error('physicsMoved: motion must name exactly one of translation, rotation');
   let x: number, y: number, degrees: number | undefined;
-  if ('translation' in input) {
+  if (motionKeys[0] === 'translation') {
     const t = object(input.translation, ['x', 'y'], 'translation');
-    x = finite(t.x, 'translation.x'); y = finite(t.y, 'translation.y');
+    x = finite(own(t, 'x'), 'translation.x');
+    y = finite(own(t, 'y'), 'translation.y');
   } else {
     const r = object(input.rotation, ['degrees', 'pivot'], 'rotation');
-    degrees = finite(r.degrees, 'rotation.degrees');
-    if (!Array.isArray(r.pivot) || r.pivot.length !== 2) throw new Error('physicsMoved: rotation.pivot must be two finite world coordinates');
-    x = finite(r.pivot[0], 'rotation.pivot[0]'); y = finite(r.pivot[1], 'rotation.pivot[1]');
+    degrees = finite(own(r, 'degrees'), 'rotation.degrees');
+    const pivot = own(r, 'pivot');
+    if (!Array.isArray(pivot) || pivot.length !== 2) throw new Error('physicsMoved: rotation.pivot must be two finite world coordinates');
+    x = finite(own(pivot, 0), 'rotation.pivot[0]');
+    y = finite(own(pivot, 1), 'rotation.pivot[1]');
   }
   // Validate even zero/before-play calls, then preserve the exact no-op path.
   if (names.length === 0 || (degrees === undefined ? x === 0 && y === 0 : degrees === 0)) return null;
@@ -314,7 +379,7 @@ export function transferPhysics(
     return undefined;
   };
   const ctx = physicsContextOf(stepper);
-  const affected: Array<{ name: string; anchor: string }> = [];
+  const affected: Array<{ name: string; anchor: string; state: PhysicsStateInternal }> = [];
   for (const c of view.constraints) {
     if (c.kind !== 'physics') continue;
     const bone = (c.record as { bone?: string } | undefined)?.bone;
@@ -323,12 +388,11 @@ export function transferPhysics(
     const state = ctx.states.get(c.name);
     // A constraint not updated yet, or pending, takes its bone as it finds it on its next update.
     if (state === undefined || state.pending) continue;
-    affected.push({ name: c.name, anchor });
+    affected.push({ name: c.name, anchor, state });
   }
   if (affected.length === 0) return;
   if (mode === 'reset') {
-    for (const { name } of affected) {
-      const s = ctx.states.get(name) as PhysicsStateInternal;
+    for (const { state: s } of affected) {
       s.remaining = 0;
       s.lastTime = ctx.time;
       s.pending = true;
@@ -339,7 +403,7 @@ export function transferPhysics(
     }
     return;
   }
-  // carry: W_old from the held pose, W_new from a trial step(0) under the new drawn rotations, undone.
+  // Carry compares the held pose with a trial step(0) under the new drawn rotations.
   const anchors = new Set(affected.map((a) => a.anchor));
   const worlds = (pose: RawPose): Map<string, RawPose['bones'][number]> => {
     const out = new Map<string, RawPose['bones'][number]>();
@@ -347,10 +411,12 @@ export function transferPhysics(
     return out;
   };
   const old = worlds(rawPose);
-  const snapshot = captureStepperState(stepper);
-  const now = worlds(stepper.step(0));
-  // The restore puts copies back: the states are read again by name below.
-  restoreStepperState(stepper, snapshot);
+  const live = stepper as unknown as TrackInternal | TracksInternal;
+  const { steps, refused } = live;
+  const now = worlds(carryTrial(stepper));
+  // An adjustment callback may itself step the live track. Its new state
+  // belongs to the new pose, so the held pose is no longer a carry source.
+  if (live.steps !== steps || live.refused !== refused) return;
   const maps = new Map<string, readonly [number, number, number, number, number, number]>();
   for (const anchor of anchors) {
     const o = old.get(anchor);
@@ -362,7 +428,7 @@ export function transferPhysics(
     }
     // M = W_new ∘ W_old⁻¹, as [a, b, c, d, x, y].
     const det = o.a * o.d - o.b * o.c;
-    // A zero-scale anchor has no inverse: its chains are left as they are, as without the option, rather than written NaN.
+    // A singular anchor has no inverse. Leave its chains as they are.
     if (!Number.isFinite(det) || det === 0) continue;
     const ia = o.d / det;
     const ib = -o.b / det;
@@ -372,22 +438,22 @@ export function transferPhysics(
     const b = n.a * ib + n.b * id;
     const c = n.c * ia + n.d * ic;
     const d = n.c * ib + n.d * id;
-    maps.set(anchor, [a, b, c, d, n.worldX - (a * o.worldX + b * o.worldY), n.worldY - (c * o.worldX + d * o.worldY)]);
+    const map = [a, b, c, d, n.worldX - (a * o.worldX + b * o.worldY), n.worldY - (c * o.worldX + d * o.worldY)] as const;
+    if (map.every(Number.isFinite)) maps.set(anchor, map);
   }
-  const states = physicsContextOf(stepper).states;
-  for (const { name, anchor } of affected) {
+  for (const { name, anchor, state: s } of affected) {
     const m = maps.get(anchor);
-    const s = states.get(name);
-    if (m === undefined || s === undefined) continue;
+    if (m === undefined || ctx.states.get(name) !== s || s.pending) continue;
     const [a, b, c, d, x, y] = m;
-    const ux = s.ux;
-    s.ux = a * ux + b * s.uy + x;
-    s.uy = c * ux + d * s.uy + y;
-    const cx = s.cx;
-    s.cx = a * cx + b * s.cy + x;
-    s.cy = c * cx + d * s.cy + y;
-    const tx = s.tx;
-    s.tx = a * tx + b * s.ty;
-    s.ty = c * tx + d * s.ty;
+    const carried = {
+      ux: a * s.ux + b * s.uy + x,
+      uy: c * s.ux + d * s.uy + y,
+      cx: a * s.cx + b * s.cy + x,
+      cy: c * s.cx + d * s.cy + y,
+      tx: a * s.tx + b * s.ty,
+      ty: c * s.tx + d * s.ty,
+    };
+    // Publish the three transformed vectors together after checking their coordinates.
+    if (Object.values(carried).every(Number.isFinite)) Object.assign(s, carried);
   }
 }
