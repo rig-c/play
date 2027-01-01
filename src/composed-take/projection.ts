@@ -8,6 +8,8 @@ import { keyedMotion, type motionInput } from './motion.js';
 type Point = { readonly x: number; readonly y: number };
 type Offsets = Readonly<Record<string, Point>>;
 const NEUTRAL = { x: 0, y: 0 };
+const neutralShift = () => NEUTRAL;
+const backingDimension = (value: number) => Number.isInteger(value) && value > 0 && value <= 0xffffffff;
 
 export function cameraDrawing(
   transformFrame: (pose: PosedFrame, shiftFor: (slot: PosedSlot) => Point,
@@ -19,16 +21,15 @@ export function cameraDrawing(
     pose: PosedFrame,
     frame: SceneCameraFrame,
     backing?: { width: number; height: number },
-    shiftFor: (slot: PosedSlot) => Point = () => NEUTRAL,
+    shiftFor: (slot: PosedSlot) => Point = neutralShift,
   ): void {
     const { origin, zoom, width, height } = sceneCameraTransform(frame, refuseSceneCamera);
     const pixels = backing === undefined ? { width: Math.ceil(width), height: Math.ceil(height) } : backing;
-    const backingDimension = (value: number) => Number.isInteger(value) && value > 0 && value <= 0xffffffff;
     if (!pixels || !backingDimension(pixels.width) || !backingDimension(pixels.height)) {
       refuseSceneCamera('SCENE_CAMERA_VIEW_INVALID', 'the backing needs positive integer canvas dimensions');
     }
     const scale = { x: zoom * (pixels.width / width), y: zoom * (pixels.height / height) };
-    if (!Object.values(scale).every(value => Number.isFinite(value) && value > 0)) {
+    if (!Number.isFinite(scale.x) || scale.x <= 0 || !Number.isFinite(scale.y) || scale.y <= 0) {
       refuseSceneCamera('SCENE_CAMERA_VIEW_INVALID', 'the view cannot be projected into this backing');
     }
     // Use an integer target rect and project the pose first, so CanvasRenderer
@@ -89,15 +90,26 @@ export function keyedDrawing(
       requireKeyedCoverage(view, next, excursion, layout, keyedGains);
       keyedAdmission = { animation: view.animation, layout, mode: next };
     }
-    let displayed: Offsets = planeOffsets(target, next);
-    if (keyedGains) displayed = keyedMotion(keyedGains, next, inputFor(next, excursion));
+    const displayed: Offsets = keyedGains
+      ? keyedMotion(keyedGains, next, inputFor(next, excursion)) : planeOffsets(target, next);
+    if (next === 'fixed') {
+      drawSceneCamera(renderer, frame, view, layout);
+      return displayed;
+    }
     // Convert display CSS offsets to world units before the shared
     // projection. The reciprocal zoom cancels the projection's zoom.
     const worldX = view.output.width / layout.cssWidth / view.zoom;
     const worldY = view.output.height / layout.cssHeight / view.zoom;
+    let previous: Point | undefined;
+    let shift = NEUTRAL;
     drawSceneCamera(renderer, frame, view, layout, slot => {
-      const { x, y } = displayed[planes.get(slot.slot)!];
-      return { x: x === 0 ? 0 : x * worldX, y: y === 0 ? 0 : y * worldY };
+      const point = displayed[planes.get(slot.slot)!];
+      if (point !== previous) {
+        previous = point;
+        const { x, y } = point;
+        shift = { x: x === 0 ? 0 : x * worldX, y: y === 0 ? 0 : y * worldY };
+      }
+      return shift;
     });
     return displayed;
   }

@@ -6,6 +6,10 @@ export interface PageTexture {
   users: number;
   /** The alpha convention `texture` was uploaded under; meaningless without it. */
   pma: boolean;
+  /** Decoded source at upload. An image can be reused for another page. */
+  source?: string;
+  width?: number;
+  height?: number;
 }
 
 /** A lost context may return null before the asynchronous loss event. */

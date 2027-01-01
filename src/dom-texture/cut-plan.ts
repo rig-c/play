@@ -70,6 +70,7 @@ export interface CutPlan {
 export function planCut({ region, page }: Placement, image: HTMLImageElement): CutPlan {
   const iw = image.naturalWidth;
   const ih = image.naturalHeight;
+  if (!(iw > 0 && ih > 0)) throw new Error(`Missing page pixels: ${page.name}`);
   // A page with no `size:` line (or a malformed one) declares nothing, so the
   // image is taken to be its own declared size — which is what this did for
   // every page before the frame above existed.
@@ -127,15 +128,10 @@ export function planCut({ region, page }: Placement, image: HTMLImageElement): C
   };
 }
 
-/** Backing pixels one cut allocates — the charge against the scheduler budget. */
-export function cutBackingPixels(
-  placed: Placement,
-  pageImages: ReadonlyMap<string, HTMLImageElement>,
-): number {
+/** Charge exactly the backing the cut will paint, with no second lookup. */
+export function prepareCut(placed: Placement, pageImages: ReadonlyMap<string, HTMLImageElement>) {
   const image = pageImages.get(placed.page.name);
-  // No image: this region is about to fail in the cut. Charging its atlas
-  // units keeps the walk moving until it does.
-  if (!image) return placed.region.width * placed.region.height;
+  if (!image) throw new Error(`Missing page image: ${placed.page.name}`);
   const plan = planCut(placed, image);
-  return plan.cw * plan.ch;
+  return { image, plan, pixels: plan.passThrough ? 0 : plan.cw * plan.ch };
 }

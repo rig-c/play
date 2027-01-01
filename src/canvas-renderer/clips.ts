@@ -23,7 +23,8 @@ export function cutSlot(state: ClipState, slot: PosedSlot, clips: Map<PosedClip,
   if (!clip) return { vertices, uvs: slot.uvs, triangles };
   let applies = clips.get(clip);
   if (applies === undefined) {
-    applies = state.clipping && clip.polygon.length >= 6;
+    applies = state.clipping && clip.polygon.length >= 6 &&
+      clip.polygon.length % 2 === 0 && clip.polygon.every(Number.isFinite);
     clips.set(clip, applies);
     if (applies) state.clipCount++;
     else state.clipSkipCount++;
