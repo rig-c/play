@@ -36,13 +36,13 @@ export function wholeClip(order: PosedSlot[], enabled: boolean): PosedClip | und
   return first;
 }
 
-export function acceptClip(clip: PosedClip, seen: Set<PosedClip>, counts: Counts & { clipping: boolean }): boolean {
+export function acceptClip(clip: PosedClip, seen: Map<PosedClip, boolean>, counts: Counts & { clipping: boolean }): boolean {
+  const known = seen.get(clip);
+  if (known !== undefined) return known;
   // CSS fills crossing polygons and hides collinear ones. Both must stay unclipped.
-  const valid = counts.clipping && clip.polygon.length >= 6 && hasSimpleFill(clip.polygon);
-  if (!seen.has(clip)) {
-    seen.add(clip);
-    if (valid) counts.clipCount++;
-    else counts.clipSkipCount++;
-  }
+  const valid = counts.clipping && clip.polygon.length >= 6 && clip.polygon.length % 2 === 0 && hasSimpleFill(clip.polygon);
+  seen.set(clip, valid);
+  if (valid) counts.clipCount++;
+  else counts.clipSkipCount++;
   return valid;
 }

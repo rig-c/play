@@ -243,7 +243,12 @@ export class CanvasRenderer {
     }
     this.sizeBacking();
 
-    if (this.backingW === 0 || this.backingH === 0) return;
+    if (this.backingW === 0 || this.backingH === 0) {
+      // A span beyond the canvas dimension range cannot seed a grow-only
+      // viewport. Let the next pose establish a fresh automatic rect.
+      if (!view && this.backingRatio > 0 && this.right > this.left && this.bottom > this.top) this.hasRect = false;
+      return;
+    }
     if (!this.signatureChanged(order)) {
       this.framesReused = 1;
       this.countClips(order);
@@ -254,7 +259,7 @@ export class CanvasRenderer {
     this.ctx?.save();
     try {
       if (blitter) {
-        this.buildVertices(order);
+        this.buildVertices(order, blitter);
         const reason = blitter.flushFrame({
           canvas: this.canvas, width: this.backingW, height: this.backingH,
           data: this.data, stride: this.stride, runs: this.runs,
@@ -415,22 +420,22 @@ export class CanvasRenderer {
     slot: PosedSlot,
     clips: Map<PosedClip, boolean>,
   ): { vertices: ArrayLike<number>; uvs: ArrayLike<number>; triangles: ArrayLike<number> } | null {
+    if (slot.kind === 'mesh' && !slot.clip) return slot;
     return cutSlot(this, slot, clips);
   }
 
   /** Fills `data` and `runs` for the GL path. */
-  private buildVertices(order: PosedSlot[]): void {
+  private buildVertices(order: PosedSlot[], blitter: { retain(page: HTMLImageElement): void }): void {
     let dark = false;
     for (let i = 0; i < order.length && !dark; i++) dark = order[i].dark !== undefined;
     const stride: 8 | 11 = dark ? 11 : 8;
     this.stride = stride;
     const runs = this.runs;
-    runs.length = 0;
+    let runCount = 0;
     const clips = scratch.get(this)!.clips;
     const ratio = this.backingRatio;
     const left = this.left;
     const top = this.top;
-    const blitter = getMeshGlBlitter();
     let vertex = 0;
     let run: FrameRun | null = null;
     for (let i = 0; i < order.length; i++) {
@@ -443,14 +448,26 @@ export class CanvasRenderer {
       const triangles = triangleReadSource(piece.triangles);
       const count = triangles.length;
       if (count === 0) continue;
-      if (!this.glPages.has(page) && blitter) {
-        this.glPages.add(page);
+      if (!this.glPages.has(page)) {
         blitter.retain(page);
+        this.glPages.add(page);
       }
       if (!run || run.page !== page || run.pma !== slot.pma || run.blend !== slot.blend) {
         if (run && run.blend !== slot.blend) this.blendFlushes++;
-        run = { page, pma: slot.pma, blend: slot.blend, first: vertex, count: 0 };
-        runs.push(run);
+        // Flush consumes these records synchronously. Keep only the active
+        // prefix, so a shorter frame doesn't hang on to obsolete runs.
+        run = runs[runCount];
+        if (run) {
+          run.page = page;
+          run.pma = slot.pma;
+          run.blend = slot.blend;
+          run.first = vertex;
+          run.count = 0;
+        } else {
+          run = { page, pma: slot.pma, blend: slot.blend, first: vertex, count: 0 };
+          runs.push(run);
+        }
+        runCount++;
       }
       const need = (vertex + count) * stride;
       if (this.data.length < need) {
@@ -459,8 +476,11 @@ export class CanvasRenderer {
         this.data = grown;
       }
       const data = this.data;
-      const [r, g, b, a] = slot.tint;
+      const tint = slot.tint;
+      const a = tint[3];
+      const r = tint[0] * a, g = tint[1] * a, b = tint[2] * a;
       const d = slot.dark;
+      const dr = d ? d[0] * a : 0, dg = d ? d[1] * a : 0, db = d ? d[2] * a : 0;
       let f = vertex * stride;
       for (let t = 0; t < count; t++) {
         const vi = triangles[t] * 2;
@@ -468,21 +488,22 @@ export class CanvasRenderer {
         data[f++] = (-vertices[vi + 1] - top) * ratio;
         data[f++] = uvs[vi];
         data[f++] = uvs[vi + 1];
-        data[f++] = r * a;
-        data[f++] = g * a;
-        data[f++] = b * a;
+        data[f++] = r;
+        data[f++] = g;
+        data[f++] = b;
         data[f++] = a;
         if (stride === 11) {
-          data[f++] = d ? d[0] * a : 0;
-          data[f++] = d ? d[1] * a : 0;
-          data[f++] = d ? d[2] * a : 0;
+          data[f++] = dr;
+          data[f++] = dg;
+          data[f++] = db;
         }
       }
       vertex += count;
       run.count += count;
       this.trianglesDrawn += count / 3;
     }
-    this.drawCalls = runs.length;
+    runs.length = runCount;
+    this.drawCalls = runCount;
   }
 
   // --- the canvas2d fallback -----------------------------------------------

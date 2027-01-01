@@ -140,6 +140,18 @@ function withLiveClip(metadata: Omit<LiveAttachment, 'clip'>, template: PosedSlo
   return attachment;
 }
 
+/** @internal Copy the live buffers but keep the frozen UV and topology identities. */
+export function detachRow(slot: PosedSlot, z: number, clip?: PosedClip): PosedSlot {
+  const copy = { ...slot, z, tint: slot.tint.slice() as typeof slot.tint };
+  if (slot.dark) copy.dark = slot.dark.slice() as typeof slot.dark;
+  // Snapshot filters can differ from the live draw filter.
+  if (clip) copy.clip = clip;
+  else if (copy.clip) delete copy.clip;
+  if (copy.kind === 'region') copy.corners = copy.corners.slice();
+  else copy.vertices = copy.vertices.slice();
+  return copy;
+}
+
 /** @internal Runtime draw state. Constructed once per document view. */
 export class RuntimeFrames {
   readonly model: RuntimeModel;
@@ -275,7 +287,9 @@ export class RuntimeFrames {
 
   snapshot(draws?: (slot: string) => boolean): PosedFrame {
     const order: PosedSlot[] = [];
-    const copies = new Map<PosedClip, PosedClip>();
+    // Clips never nest or resume. Only the current span needs a detached
+    // polygon, shared by all of its visible rows.
+    let detached: PosedClip | undefined;
     let clip: PosedClip | null = null;
     let end: string | null = null;
     for (let z = 0; z < this.pose.drawOrder.length; z++) {
@@ -287,22 +301,14 @@ export class RuntimeFrames {
         if (clip !== null && end === name) clip = null;
         if (clip === null && this.model.active[attachment.bone] && (draws === undefined || draws(name))) {
           clip = this.clips[ai]; end = attachment.clip.end;
+          detached = undefined;
         }
         continue;
       }
       const slot = ai < 0 ? null : this.templates[ai];
       if (slot && this.model.active[this.model.slots[si].bone] && (draws === undefined || draws(name))) {
-        const common = { ...slot, z, tint: slot.tint.slice() as [number, number, number, number] };
-        if (slot.dark) common.dark = slot.dark.slice() as [number, number, number];
-        delete common.clip;
-        if (clip !== null) {
-          let copy = copies.get(clip);
-          if (!copy) { copy = { ...clip, polygon: clip.polygon.slice() }; copies.set(clip, copy); }
-          common.clip = copy;
-        }
-        order.push(slot.kind === 'region'
-          ? { ...common, kind: 'region' as const, region: slot.region, corners: slot.corners.slice(), page: slot.page, pma: slot.pma, uvs: slot.uvs }
-          : { ...common, kind: 'mesh' as const, vertices: slot.vertices.slice(), page: slot.page, pma: slot.pma, uvs: slot.uvs, triangles: slot.triangles, sequence: slot.sequence });
+        if (clip !== null) detached ??= { ...clip, polygon: clip.polygon.slice() };
+        order.push(detachRow(slot, z, clip === null ? undefined : detached));
       }
       if (clip !== null && end === name) clip = null;
     }
