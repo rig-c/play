@@ -30,6 +30,7 @@ export function uploadPage(gl: WebGLRenderingContext, page: HTMLImageElement, pm
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     // Some failures (including out-of-memory) set GL error state and return.
     // Check once before accepting the texture into the cache.
     uploaded = gl.getError() === gl.NO_ERROR && !gl.isContextLost();

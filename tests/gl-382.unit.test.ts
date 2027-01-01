@@ -22,9 +22,13 @@ async function setup() {
   const index: Record<string, number> = { aPos: 0, aUV: 1, aColor: 2, aDark: 3 };
   let capacity = 0;
   const driver = { lost: false, texError: 0, texException: undefined as Error | undefined, canAllocate: true };
+  const texParams = new Map<number, number>();
   const gl = {
     MAX_VIEWPORT_DIMS: 0x0d3a,
     MAX_RENDERBUFFER_SIZE: 0x84e8,
+    TEXTURE_WRAP_S: 0x2802,
+    TEXTURE_WRAP_T: 0x2803,
+    CLAMP_TO_EDGE: 0x812f,
     NO_ERROR: 0,
     get drawingBufferWidth() { return driver.lost ? 0 : offscreen.width; },
     get drawingBufferHeight() { return driver.lost ? 0 : offscreen.height; },
@@ -52,7 +56,8 @@ async function setup() {
       return texture;
     },
     deleteTexture: (texture: object) => { textures.delete(texture); calls.push('delete texture'); },
-    bindTexture: noop, pixelStorei: noop, texParameteri: noop,
+    bindTexture: noop, pixelStorei: noop,
+    texParameteri: (_target: number, pname: number, param: number) => { texParams.set(pname, param); },
     texImage2D: () => {
       calls.push('upload texture');
       if (driver.texException) throw driver.texException;
@@ -86,7 +91,7 @@ async function setup() {
     vertices: new Float64Array(6), uvs: new Float32Array(6), triangles: [0, 1, 2] };
   const frame: FrameJob = { canvas, width: 8, height: 8, stride: 8, data: new Float32Array(33),
     runs: [{ page: atlas, pma: false, blend: 'Normal', first: 0, count: 3 }] };
-  return { lib, gpu, gl, driver, calls, textures, offscreen, programs, usedPrograms, enabled, pointers, page, mesh, frame };
+  return { lib, gpu, gl, driver, calls, textures, texParams, offscreen, programs, usedPrograms, enabled, pointers, page, mesh, frame };
 }
 
 test('backend selection retires a lost context before the event, and ignores restoration', async () => {
@@ -127,7 +132,7 @@ test('releasing a lease before the loss event clears all dead textures', async (
 });
 
 test('a silent texture upload error is freed without drawing, and both leases survive retry', async () => {
-  const { gpu, driver, calls, textures, mesh, frame } = await setup();
+  const { gpu, driver, calls, textures, texParams, mesh, frame } = await setup();
   gpu.retain(mesh.page);
   gpu.retain(mesh.page);
   driver.texError = 0x0505; // OUT_OF_MEMORY from texImage2D.
@@ -138,6 +143,8 @@ test('a silent texture upload error is freed without drawing, and both leases su
   assert.ok(!calls.includes('draw') && !calls.includes('clear destination'));
 
   assert.equal(gpu.flushFrame(frame), null);
+  assert.equal(texParams.get(0x2802), 0x812f, 'TEXTURE_WRAP_S must be CLAMP_TO_EDGE for NPOT pages');
+  assert.equal(texParams.get(0x2803), 0x812f, 'TEXTURE_WRAP_T must be CLAMP_TO_EDGE for NPOT pages');
   assert.equal(gpu.flush([mesh]), null);
   assert.equal(calls.filter(call => call === 'upload texture').length, 2);
   assert.equal(calls.filter(call => call === 'check upload').length, 2);
