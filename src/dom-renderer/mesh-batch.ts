@@ -1,7 +1,7 @@
 import { straightAlphaSource, type PageSource } from '../DomTexture.js';
 import type { MeshBlitJob, WebGLFallbackReason, getMeshGlBlitter } from '../MeshGlBlitter.js';
 import type { PosedMesh } from '../posedFrame.js';
-import type { meshGeometry } from './geometry.js';
+import type { MeshBounds } from './geometry.js';
 import type { SlotView } from './slot-view.js';
 import { meshRasterIsDirty, recordMeshVertices, resizeMeshBacking } from './mesh-cache.js';
 
@@ -22,7 +22,7 @@ type Raster<T> = (this: T, canvas: HTMLCanvasElement, page: PageSource, vertices
 
 export function drawMesh<T extends MeshState>(
   state: T, slot: PosedMesh, page: HTMLImageElement, view: SlotView, vertices: Float32Array,
-  bounds: NonNullable<ReturnType<typeof meshGeometry>>, jobs: MeshBlitJob[], views: SlotView[],
+  bounds: MeshBounds, jobs: MeshBlitJob[], views: SlotView[],
   raster: Raster<T>, retain: (this: T, page: HTMLImageElement) => void,
   transform: (this: T, view: SlotView, value: string) => void,
   clip: (this: T, view: SlotView, ...matrix: number[]) => void,
@@ -43,6 +43,7 @@ export function drawMesh<T extends MeshState>(
     view.meshUvs !== uvs ||
     view.meshTriangles !== triangles ||
     view.meshPage !== page ||
+    view.meshPma !== pma ||
     view.meshSequenceIndex !== sequenceIndex ||
     view.meshExpand !== state.triangleExpand ||
     view.meshSourceRect !== state.meshSourceRect ||
@@ -56,7 +57,11 @@ export function drawMesh<T extends MeshState>(
   dirty = meshRasterIsDirty(view, vertices, count, minX, minY, dirty);
   const rel = view.meshVertices;
 
-  transform.call(state, view, `translate(${minX}px,${minY}px)`);
+  if (view.e !== minX || view.f !== minY) {
+    transform.call(state, view, `translate(${minX}px,${minY}px)`);
+    view.e = minX;
+    view.f = minY;
+  }
   // A mesh canvas is posed by a translate only, so its local frame is the
   // CSS-space polygon minus that translate. The clip never reaches the
   // raster: it is not part of the dirty signature, and a mesh whose vertices
@@ -70,6 +75,7 @@ export function drawMesh<T extends MeshState>(
     view.meshUvs = uvs;
     view.meshTriangles = triangles;
     view.meshPage = page;
+    view.meshPma = pma;
     view.meshSequenceIndex = sequenceIndex;
     view.meshExpand = state.triangleExpand;
     view.meshSourceRect = state.meshSourceRect;
@@ -80,20 +86,29 @@ export function drawMesh<T extends MeshState>(
       // Queued, not drawn: render() flushes the whole batch through the
       // shared GL context once the slot loop is done. `rel` is this view's
       // own signature array — nothing mutates it before the flush.
-      jobs.push({
-        canvas,
-        page,
-        pma,
-        vertices: rel,
-        uvs,
-        triangles,
-        ratio,
-        width: Math.min(view.canvasW, Math.ceil(w * ratio)),
-        height: Math.min(view.canvasH, Math.ceil(h * ratio)),
-      });
+      const width = Math.min(view.canvasW, Math.ceil(w * ratio));
+      const height = Math.min(view.canvasH, Math.ceil(h * ratio));
+      // Lend the descriptor to the batch until flush completes. Refresh
+      // every input, including a grown signature buffer and the packed rect.
+      let job = view.meshJob;
+      if (job) {
+        view.meshJob = null;
+        job.page = page;
+        job.pma = pma;
+        job.vertices = rel;
+        job.uvs = uvs;
+        job.triangles = triangles;
+        job.ratio = ratio;
+        job.width = width;
+        job.height = height;
+      } else {
+        job = { canvas, page, pma, vertices: rel, uvs, triangles, ratio, width, height };
+      }
+      jobs.push(job);
       views.push(view);
       retain.call(state, page);
     } else {
+      view.meshJob = null;
       raster.call(state, canvas, straightAlphaSource(page, pma), rel, uvs, triangles, ratio);
     }
     state.meshCount++;
@@ -126,6 +141,7 @@ export function flushBatch<T extends MeshState>(
         );
       }
     }
+    for (let i = 0; i < jobs.length; i++) views[i].meshJob = jobs[i];
     jobs.length = 0;
     views.length = 0;
   }

@@ -1,6 +1,17 @@
-const regionVertices = new Float32Array(8);
+export interface RigidGeometry {
+  w: number; h: number;
+  a: number; b: number; c: number; d: number;
+  ulx: number; uly: number; band: number;
+}
 
-export function rigidGeometry(corners: ArrayLike<number>, regionImage: { width: number; height: number }, pixelRatio: number) {
+export interface MeshBounds {
+  minX: number; minY: number; w: number; h: number;
+}
+
+export function rigidGeometry(
+  corners: ArrayLike<number>, regionImage: { width: number; height: number }, pixelRatio: number,
+  regionVertices: Float32Array, out: RigidGeometry,
+) {
   for (let v = 0; v < 8; v++) {
     regionVertices[v] = corners[v];
     // CSS ignores a non-finite matrix, leaving the preceding pose visible.
@@ -26,10 +37,13 @@ export function rigidGeometry(corners: ArrayLike<number>, regionImage: { width: 
   // and ordinary motion within a band reuses the same native cut raster.
   const effective = pixelRatio * Math.max(Math.hypot(a, b), Math.hypot(c, d));
   const band = effective > 0 && effective < 1 ? 1.25 ** Math.ceil(Math.log(effective) / Math.log(1.25)) : 1;
-  return { w, h, a, b, c, d, ulx, uly, band };
+  out.w = w; out.h = h;
+  out.a = a; out.b = b; out.c = c; out.d = d;
+  out.ulx = ulx; out.uly = uly; out.band = band;
+  return out;
 }
 
-export function meshGeometry(source: ArrayLike<number>, vertices: Float32Array) {
+export function meshGeometry(source: ArrayLike<number>, vertices: Float32Array, out: MeshBounds) {
   const count = source.length;
   for (let v = 0; v < count; v++) vertices[v] = source[v];
 
@@ -50,5 +64,7 @@ export function meshGeometry(source: ArrayLike<number>, vertices: Float32Array) 
   minY = Math.floor(minY) - pad;
   const w = Math.ceil(maxX) + pad - minX;
   const h = Math.ceil(maxY) + pad - minY;
-  return { minX, minY, w, h };
+  out.minX = minX; out.minY = minY;
+  out.w = w; out.h = h;
+  return out;
 }

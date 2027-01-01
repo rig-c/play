@@ -112,6 +112,7 @@ export interface PlayerState {
   draws: (slot: string) => boolean;
   readonly adjustHook: CoreLocalAdjust;
   adjustLocals(locals: Parameters<CoreLocalAdjust>[0], ctx: Parameters<CoreLocalAdjust>[1], easing: SetEase | null): void;
+  applyEase(easing: SetEase, locals: Parameters<CoreLocalAdjust>[0]): void;
   readonly listeners: { event: Set<(event: RigEvent) => void>; complete: Set<(event: RigComplete) => void> };
   readonly set: string | null;
   readonly time: number;

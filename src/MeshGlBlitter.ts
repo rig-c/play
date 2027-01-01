@@ -53,8 +53,8 @@
  */
 
 import type { BlendMode } from './posedFrame.js';
-import { framePasses, meshPasses } from './mesh-gl-blitter/passes.js';
-import { ALIGN, GUTTER, type Piece, placePiece, plan, shelfPack, validExtent } from './mesh-gl-blitter/packing.js';
+import { framePasses, meshPasses, type PassContext } from './mesh-gl-blitter/passes.js';
+import { ALIGN, GUTTER, type Piece, placePiece, plan, shelfPack, validExtent, WindowUniforms } from './mesh-gl-blitter/packing.js';
 import { createPipeline } from './mesh-gl-blitter/pipeline.js';
 import { compile, link } from './mesh-gl-blitter/programs.js';
 import { type PageTexture, uploadPage } from './mesh-gl-blitter/textures.js';
@@ -180,7 +180,27 @@ class MeshGlBlitter {
   private readonly frameColor: number;
   private readonly frameDark: number;
   /** Which program's attribute layout is bound — each flush binds its own. */
-  private bound: 'mesh' | 'frame' | null = null;
+  private bound: 'mesh' | 8 | 11 | null = null;
+  /** @internal Attribute locations can overlap between the two programs. */
+  private readonly attributes: number[];
+  /** @internal Uniforms belong to each linked program. Blend belongs to the context. */
+  private readonly meshUniforms = new WindowUniforms();
+  /** @internal */
+  private readonly frameUniforms = new WindowUniforms();
+  /** @internal */
+  private readonly blend: { current: BlendMode | null } = { current: null };
+  /** @internal Keep only numeric scratch here, never jobs or their pages. */
+  private readonly meshPieces: Piece[] = [];
+  /** @internal */
+  private readonly packOrder: Piece[] = [];
+  /** @internal */
+  private readonly framePieces: Piece[] = [
+    { job: 0, tx: 0, ty: 0, tw: 0, th: 0, bx: GUTTER, by: GUTTER, pass: 0 },
+  ];
+  /** @internal */
+  private readonly meshPass: PassContext & { cleared: Uint8Array };
+  /** @internal */
+  private readonly framePass: PassContext;
   /**
    * Weak by the page image on purpose: a consumer that forgets dispose()
    * leaks its texture until context loss, but dropping the image still lets
@@ -205,9 +225,19 @@ class MeshGlBlitter {
    * @internal Read by the test harness; not part of the package API.
    */
   stats: FlushStats = { jobs: 0, passes: 0, pieces: 0, tiledJobs: 0 };
-  private vertexData = new Float32Array(8192);
+  private vertexData = { data: new Float32Array(8192), firsts: [] as number[], floats: 0 };
   /** @internal Capacity in bytes of the shared ARRAY_BUFFER. */
   private vertexCapacityBytes = 0;
+  /** @internal A view of the blitter's own scratch, never a caller's frame. */
+  private readonly meshPrefix: { view?: Float32Array } = {};
+  /** @internal */
+  private readonly allocate = this.allocateVertexBuffer.bind(this);
+  /** @internal */
+  private readonly refuse = (area: number) => { this.refusedArea = area; };
+  /** @internal */
+  private readonly refused = () => this.refusedArea;
+  /** @internal */
+  private readonly tryReserve = this.reserve.bind(this);
   /** Per-job packed rect origins (a tiled job's first tile), filled by flush(). */
   private packX: number[] = [];
   private packY: number[] = [];
@@ -243,7 +273,16 @@ class MeshGlBlitter {
     this.frameUV = pipeline.frame.uv;
     this.frameColor = pipeline.frame.color;
     this.frameDark = pipeline.frame.dark;
+    this.attributes = [...new Set([
+      this.meshPos, this.meshUV, this.framePos, this.frameUV, this.frameColor, this.frameDark,
+    ])].filter(location => location >= 0);
     this.maxSize = pipeline.maxSize;
+    const common = {
+      gl, canvas: this.canvas, stats: this.stats, blend: this.blend,
+      textureFor: this.textureFor.bind(this), placePiece: this.placePiece.bind(this),
+    };
+    this.meshPass = { ...common, scale: this.uScale, origin: this.uOrigin, cleared: new Uint8Array(0) };
+    this.framePass = { ...common, scale: this.frameScale, origin: this.frameOrigin };
   }
 
   /**
@@ -267,7 +306,8 @@ class MeshGlBlitter {
    */
   flush(jobs: MeshBlitJob[]): FlushFallback | null {
     const gl = this.gl;
-    this.stats = { jobs: jobs.length, passes: 0, pieces: 0, tiledJobs: 0 };
+    this.stats.jobs = jobs.length;
+    this.stats.passes = this.stats.pieces = this.stats.tiledJobs = 0;
     if (this.lost || gl.isContextLost()) {
       this.markLost();
       return 'context-lost';
@@ -280,8 +320,16 @@ class MeshGlBlitter {
         || job.triangles.length % 3 !== 0 || !job.page.complete || !job.page.naturalWidth) return this.bufferFallback();
       width = Math.max(width, job.width + GUTTER * 2);
     }
-    let pieces: Piece[] = jobs.map((job, i) => ({ job: i, tx: 0, ty: 0, tw: job.width, th: job.height, bx: 0, by: 0, pass: 0 }));
-    const height = shelfPack(pieces, width, Number.POSITIVE_INFINITY);
+    // shelfPack sorts a copy and writes only bx, by and pass. Keep the
+    // whole-job records in job order, separate from the tiled plan.
+    let pieces = this.meshPieces;
+    for (let i = 0; i < jobs.length; i++) {
+      const piece = pieces[i] ??= { job: i, tx: 0, ty: 0, tw: 0, th: 0, bx: 0, by: 0, pass: 0 };
+      piece.tw = jobs[i].width;
+      piece.th = jobs[i].height;
+    }
+    pieces.length = jobs.length;
+    const height = shelfPack(pieces, width, Number.POSITIVE_INFINITY, this.packOrder);
     if (!this.reserve(width, height)) {
       if (!this.acquire(width, height)) return this.bufferFallback();
       const planned = this.plan(jobs, this.canvas.width, this.canvas.height);
@@ -289,39 +337,40 @@ class MeshGlBlitter {
       pieces = planned;
     }
     // Where each job's first piece went, for whoever reads the packing.
-    const packX = (this.packX = new Array<number>(jobs.length));
-    const packY = (this.packY = new Array<number>(jobs.length));
+    const { packX, packY } = this;
+    // A tiled plan can omit an empty job. Leave a hole in that case.
+    if (pieces !== this.meshPieces) packX.length = packY.length = 0;
+    packX.length = packY.length = jobs.length;
     for (let k = pieces.length - 1; k >= 0; k--) {
       packX[pieces[k].job] = pieces[k].bx;
       packY[pieces[k].job] = pieces[k].by;
     }
     this.bindMesh();
 
-    const batch = meshVertices(this.vertexData, jobs);
-    if (!batch) return this.bufferFallback();
-    const { data, floats, firsts } = batch;
-    this.vertexData = data;
+    if (!meshVertices(this.vertexData, jobs)) return this.bufferFallback();
+    const { data, floats, firsts } = this.vertexData;
     if (!this.uploadVertices(data, floats)) return this.bufferFallback();
 
-    const complete = meshPasses({
-      gl, canvas: this.canvas, stats: this.stats, scale: this.uScale, origin: this.uOrigin,
-      textureFor: this.textureFor.bind(this), placePiece: this.placePiece.bind(this),
-    }, pieces, firsts, jobs);
+    this.meshPass.stats = this.stats;
+    const complete = meshPasses(this.meshPass, pieces, firsts, jobs);
     return complete ? null : this.bufferFallback();
   }
 
   /** @internal Replace only the prefix that the current draws reference. */
   private uploadVertices(data: Float32Array, floats: number): boolean {
-    return uploadVertices(this.gl, data, floats, this.vertexCapacityBytes, this.allocateVertexBuffer.bind(this));
+    return uploadVertices(this.gl, data, floats, this.vertexCapacityBytes, this.allocate,
+      data === this.vertexData.data ? this.meshPrefix : undefined);
   }
 
   /** @internal Confirm storage only on growth, before any upload or draw. */
   private allocateVertexBuffer(bytes: number): boolean {
     const gl = this.gl;
-    gl.bufferData(gl.ARRAY_BUFFER, bytes, gl.DYNAMIC_DRAW);
     // A failed allocation may drop the old store. Only trust a confirmed size.
-    this.vertexCapacityBytes = gl.getBufferParameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE) === bytes ? bytes : 0;
-    return this.vertexCapacityBytes !== 0;
+    this.vertexCapacityBytes = 0;
+    gl.bufferData(gl.ARRAY_BUFFER, bytes, gl.DYNAMIC_DRAW);
+    if (gl.getBufferParameter(gl.ARRAY_BUFFER, gl.BUFFER_SIZE) !== bytes) return false;
+    this.vertexCapacityBytes = bytes;
+    return true;
   }
 
   private bufferFallback(): FlushFallback {
@@ -345,7 +394,8 @@ class MeshGlBlitter {
    * them identically, and the mesh tier identically either way.
    */
   private placePiece(piece: Piece, width: number, height: number, bufH: number, scale: WebGLUniformLocation, origin: WebGLUniformLocation): void {
-    placePiece(this.gl, this.maxSize, piece, width, height, bufH, scale, origin);
+    const uniforms = scale === this.uScale ? this.meshUniforms : this.frameUniforms;
+    placePiece(this.gl, this.maxSize, piece, width, height, bufH, scale, origin, uniforms);
   }
 
   /**
@@ -381,7 +431,7 @@ class MeshGlBlitter {
    */
   private reserve(width: number, height: number): boolean {
     return reserveBuffer(this.canvas, this.gl, width, height, this.limitW, this.limitH,
-      this.refusedArea, this.testArea, area => { this.refusedArea = area; });
+      this.refusedArea, this.testArea, this.refuse);
   }
 
   /**
@@ -394,7 +444,7 @@ class MeshGlBlitter {
    */
   private acquire(width: number, height: number): boolean {
     return acquireBuffer(this.canvas, width, height, this.limitW, this.limitH,
-      () => this.refusedArea, this.reserve.bind(this));
+      this.refused, this.tryReserve);
   }
 
   /**
@@ -429,7 +479,8 @@ class MeshGlBlitter {
    */
   flushFrame(job: FrameJob): FlushFallback | null {
     const gl = this.gl;
-    this.stats = { jobs: 1, passes: 0, pieces: 0, tiledJobs: 0 };
+    this.stats.jobs = 1;
+    this.stats.passes = this.stats.pieces = this.stats.tiledJobs = 0;
     if (this.lost || gl.isContextLost()) {
       this.markLost();
       return 'context-lost';
@@ -440,7 +491,9 @@ class MeshGlBlitter {
     }
     let pieces: Piece[];
     if (this.reserve(job.width + GUTTER * 2, job.height + GUTTER * 2)) {
-      pieces = [{ job: 0, tx: 0, ty: 0, tw: job.width, th: job.height, bx: GUTTER, by: GUTTER, pass: 0 }];
+      pieces = this.framePieces;
+      pieces[0].tw = job.width;
+      pieces[0].th = job.height;
     } else {
       if (!this.acquire(job.width + GUTTER * 2, job.height + GUTTER * 2)) return this.bufferFallback();
       const planned = this.plan([job], this.canvas.width, this.canvas.height);
@@ -453,44 +506,45 @@ class MeshGlBlitter {
     const floats = frameFloats(job.data, job.stride, job.runs);
     if (floats < 0 || !this.uploadVertices(job.data, floats)) return this.bufferFallback();
 
-    const complete = framePasses({
-      gl, canvas: this.canvas, stats: this.stats, scale: this.frameScale, origin: this.frameOrigin,
-      textureFor: this.textureFor.bind(this), placePiece: this.placePiece.bind(this),
-    }, pieces, bufH, job);
+    this.framePass.stats = this.stats;
+    const complete = framePasses(this.framePass, pieces, bufH, job);
     return complete ? null : this.bufferFallback();
   }
 
   /** The mesh tier's layout, [x, y, u, v], and its premultiplied source-over. */
   private bindMesh(): void {
+    if (this.bound === 'mesh') return;
     const gl = this.gl;
-    if (this.bound !== 'mesh') {
-      gl.useProgram(this.meshProgram);
-      this.disableAttributes();
-      gl.enableVertexAttribArray(this.meshPos);
-      gl.enableVertexAttribArray(this.meshUV);
-      gl.vertexAttribPointer(this.meshPos, 2, gl.FLOAT, false, 16, 0);
-      gl.vertexAttribPointer(this.meshUV, 2, gl.FLOAT, false, 16, 8);
-      this.bound = 'mesh';
+    this.bound = null;
+    gl.useProgram(this.meshProgram);
+    this.disableAttributes();
+    gl.enableVertexAttribArray(this.meshPos);
+    gl.enableVertexAttribArray(this.meshUV);
+    gl.vertexAttribPointer(this.meshPos, 2, gl.FLOAT, false, 16, 0);
+    gl.vertexAttribPointer(this.meshUV, 2, gl.FLOAT, false, 16, 8);
+    // Frame runs can leave a different blend on the shared context.
+    if (this.blend.current !== 'Normal') {
+      this.blend.current = null;
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      this.blend.current = 'Normal';
     }
-    // Premultiplied source-over, matching canvas2d triangle compositing. Set on
-    // every mesh flush: a frame job in between leaves its last blend behind.
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    this.bound = 'mesh';
   }
 
   /** The frame layout: [x, y, u, v, r, g, b, a], and [dr, dg, db] at stride 11. */
   private bindFrame(stride: 8 | 11): void {
+    if (this.bound === stride) return;
     const gl = this.gl;
+    this.bound = null;
     gl.useProgram(this.frameProgram);
     this.disableAttributes();
     frameAttributes(gl, stride, this.framePos, this.frameUV, this.frameColor, this.frameDark);
-    this.bound = 'frame';
+    this.bound = stride;
   }
 
   private disableAttributes(): void {
     const gl = this.gl;
-    for (const location of [this.meshPos, this.meshUV, this.framePos, this.frameUV, this.frameColor, this.frameDark]) {
-      if (location >= 0) gl.disableVertexAttribArray(location);
-    }
+    for (const location of this.attributes) gl.disableVertexAttribArray(location);
   }
 
   private link(vertex: string, fragment: string): WebGLProgram {
@@ -538,6 +592,9 @@ class MeshGlBlitter {
    */
   private markLost(): void {
     this.lost = true;
+    this.bound = null;
+    this.blend.current = null;
+    this.meshPrefix.view = undefined;
     this.vertexCapacityBytes = 0;
     this.textures = new WeakMap();
     this.liveTextureCount = 0;

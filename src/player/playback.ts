@@ -117,7 +117,7 @@ export function advance(player: PlayerState, dt: number): void {
     player.lastStep = step;
     player.applyRuntimeTime();
     const completionClock = player.runtimeCompletionClock;
-    if (player.listeners.event.size > 0) {
+    if (player.listeners.event.size > 0 && player.runtimeFrames.pose.events.length > 0) {
       dispatchRuntimeEvents(player.runtimeFrames.pose.events, player.listeners.event);
     }
     if (player.listeners.complete.size > 0) {
@@ -146,12 +146,14 @@ export function advance(player: PlayerState, dt: number): void {
   const previous = player.rawPose;
   const tracks = player.tracks;
   if (tracks !== null) {
-    const before: Array<TrackEntryView | null> = [];
-    for (let t = 0; t < player.trackCount; t++) before.push(tracks.current(t));
+    // current() allocates an entry view. An adjustment can register a
+    // listener inside step(), so retain the pre-step clocks in that case.
+    const before = player.adjustFn !== null || player.listeners.event.size > 0 || player.listeners.complete.size > 0
+      ? currentEntries(tracks, player.trackCount) : null;
     const raw = tracks.step(step);
     if (player.rawPose !== previous) return;
     player.setRawPose(raw);
-    player.dispatch(raw, before, tracks);
+    if (before !== null) player.dispatch(raw, before, tracks);
     return;
   }
   const track = player.track;
@@ -175,11 +177,19 @@ export function dispatchSingle(player: PlayerState, pose: RawPose, before: numbe
   }
 }
 
-export function dispatch(player: PlayerState, pose: RawPose, before: ReadonlyArray<TrackEntryView | null>, tracks: LiveTracks): void {
-  const after: Array<TrackEntryView | null> = [];
-  for (let t = 0; t < player.trackCount; t++) after.push(tracks.current(t));
+function currentEntries(tracks: LiveTracks, count: number): Array<TrackEntryView | null> {
+  const entries: Array<TrackEntryView | null> = [];
+  for (let t = 0; t < count; t++) entries.push(tracks.current(t));
+  return entries;
+}
 
-  if (player.listeners.event.size > 0 && pose.events.length > 0) {
+export function dispatch(player: PlayerState, pose: RawPose, before: ReadonlyArray<TrackEntryView | null>, tracks: LiveTracks): void {
+  const events = player.listeners.event.size > 0 && pose.events.length > 0;
+  if (!events && player.listeners.complete.size === 0) return;
+  // Keep both snapshots local to this delivery. Listeners can step again
+  // and install completion listeners during event delivery.
+  const after = currentEntries(tracks, player.trackCount);
+  if (events) {
     dispatchTrackEvents(player.view, pose, before, after, player.listeners.event);
   }
   if (player.listeners.complete.size > 0) {

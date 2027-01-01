@@ -1,15 +1,22 @@
 import { frameBounds } from './geometry.js';
 import { openTrack, physicsClockStep, poseRawSetup, type RawPose } from '@rig-c/core/core';
-import { checkedLiveFrame, oracleLiveFrame, type LiveFrame } from '../liveFrame.js';
+import { checkedLiveFrame, oracleLiveFrame, type LiveFrame, type RuntimeFrames } from '../liveFrame.js';
 import { frameOf, type PosedFrame } from '../posedFrame.js';
 import { applySetToPose } from './sets.js';
 import { collectSlotIdentities, predicateOf, selectSlots, timelineClearsSlot } from './slots.js';
 
-import type { PlayerState, SlotFilter, SlotIdentitySnapshot } from './state.js';
+import type { PlayerState, SlotFilter, SlotIdentity, SlotIdentitySnapshot } from './state.js';
+
+// Advance already populated the renderer's rows. Reuse them only while the
+// generation, draw function and all four colour channels still match. A
+// predicate can change its answer without a setter, so always run it again.
+function refresh(player: PlayerState, frames: RuntimeFrames): void {
+  frames.update(player.poseGeneration, player.color, player.draws, false, typeof player.slotFilter !== 'function');
+}
 
 export function draw(player: PlayerState): void {
   if (player.runtimeFrames !== null) {
-    player.runtimeFrames.update(player.poseGeneration, player.color, player.draws, false);
+    refresh(player, player.runtimeFrames);
     player.renderer.render(player.runtimeFrames.live);
     return;
   }
@@ -34,19 +41,21 @@ export function liveFrame(player: PlayerState): LiveFrame {
   if (player.liveDisposed) throw new Error('LIVE_FRAME_DISPOSED: cannot borrow a frame after dispose');
   let frame: LiveFrame;
   if (player.runtimeFrames !== null) {
-    // A caller's predicate can change what it draws without a setter or pose step.
-    player.runtimeFrames.update(player.poseGeneration, player.color, player.draws, false, typeof player.slotFilter !== 'function');
+    refresh(player, player.runtimeFrames);
     frame = player.runtimeFrames.live;
   } else {
-    const identities = new Map(player.slotIdentity().slots.map(slot => [slot.slot, slot]));
+    const identities = new Map<string, SlotIdentity>();
+    for (const slot of player.slotIdentity().slots) identities.set(slot.slot, slot);
     frame = oracleLiveFrame(player.posedFrame(), identities, player.source.slotIndex);
   }
   return player.liveChecks ? player.checkedFrame(frame) : frame;
 }
 
+const drawAll = () => true;
+
 export function posedFrame(player: PlayerState, slots?: SlotFilter | null): PosedFrame {
-  const draws = slots === undefined ? player.draws : slots === null ? () => true : typeof slots === 'function' ? slots : predicateOf(slots);
-  if (player.runtimeFrames !== null) player.runtimeFrames.update(player.poseGeneration, player.color, player.draws, false);
+  const draws = slots === undefined ? player.draws : slots === null ? drawAll : typeof slots === 'function' ? slots : predicateOf(slots);
+  if (player.runtimeFrames !== null) refresh(player, player.runtimeFrames);
   const frame: PosedFrame = player.runtimeFrames !== null ? player.runtimeFrames.snapshot(draws) : player.pose === null ? { order: [] } : frameOf(player.source, player.pose, player.color, draws);
   Object.defineProperty(frame, 'generation', {
     value: player.poseGeneration,
@@ -98,7 +107,14 @@ export function dispose(player: PlayerState): void {
   player.rawPose = null;
 }
 
-export function bounds(player: PlayerState) {
+export function bounds(player: PlayerState, defaultSnapshot: PlayerState['posedFrame']) {
+  // Bounds consume coordinates synchronously. A dynamic filter must still
+  // see both the refresh and the snapshot walk, as must a custom snapshot.
+  const frames = player.runtimeFrames;
+  if (frames !== null && typeof player.slotFilter !== 'function' && player.posedFrame === defaultSnapshot) {
+    refresh(player, frames);
+    return frameBounds(frames.renderFrame);
+  }
   const frame = player.runtimeFrames === null && player.pose === null
     ? frameOf(player.source, player.posed(), player.color, player.draws)
     : player.posedFrame();

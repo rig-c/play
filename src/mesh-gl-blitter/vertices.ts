@@ -66,23 +66,29 @@ export function frameFloats(
   return floats;
 }
 
-export function meshVertices(data: Float32Array<ArrayBuffer>, jobs: readonly MeshSource[]) {
+export function meshVertices(
+  batch: { data: Float32Array<ArrayBuffer>; firsts: number[]; floats: number }, jobs: readonly MeshSource[],
+): boolean {
+  const { firsts } = batch;
+  let data = batch.data;
   // Build one interleaved vertex array for the whole batch (unindexed —
   // meshes are a few hundred triangles, expansion is cheaper than managing
   // index buffers), in each job's own device px: no pack offset is folded
   // in, so the Float32 a vertex is rounded to is the job's alone.
   let floats = 0;
   for (const job of jobs) floats += job.triangles.length * 4;
-  if (floats * Float32Array.BYTES_PER_ELEMENT > MAX_VERTEX_BUFFER_BYTES) return null;
+  if (floats * Float32Array.BYTES_PER_ELEMENT > MAX_VERTEX_BUFFER_BYTES) return false;
   if (data.length < floats) {
     data = new Float32Array(1 << Math.ceil(Math.log2(floats)));
   }
-  const firsts = new Array<number>(jobs.length);
+  firsts.length = jobs.length;
   let f = 0;
   for (let i = 0; i < jobs.length; i++) {
     firsts[i] = f / 4;
     f = appendMesh(data, f, jobs[i]);
-    if (f < 0) return null;
+    if (f < 0) return false;
   }
-  return { data, floats, firsts };
+  batch.data = data;
+  batch.floats = floats;
+  return true;
 }

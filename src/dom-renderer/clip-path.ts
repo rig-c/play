@@ -36,12 +36,17 @@ function clipNum(v: number): number {
  */
 const CLIP_COORD_LIMIT = 1e9;
 
-/** Converts the already rounded world vertices to CSS space. */
-export function copyClipToCss(world: Float32Array, poly: Float64Array, count: number): void {
+/** Converts the rounded world vertices to CSS space and reports changed coordinates. */
+export function copyClipToCss(world: Float32Array, poly: Float64Array, count: number): boolean {
+  let changed = false;
   for (let v = 0; v < count; v += 2) {
-    poly[v] = world[v];
-    poly[v + 1] = -world[v + 1]; // The frame is Y-up, CSS is Y-down.
+    const x = world[v], y = -world[v + 1]; // The frame is Y-up, CSS is Y-down.
+    if (poly[v] === x && poly[v + 1] === y) continue;
+    changed = true;
+    poly[v] = x;
+    poly[v + 1] = y;
   }
+  return changed;
 }
 
 /** Returns the slot-local CSS clip, or undefined when the inverse cannot be written. */
@@ -94,6 +99,10 @@ export function rootClipPath(poly: Float64Array, n: number): string {
   return `${s})`;
 }
 
+function side(xy: readonly number[], a: number, b: number, p: number): number {
+  return (xy[b] - xy[a]) * (xy[p + 1] - xy[a + 1]) - (xy[b + 1] - xy[a + 1]) * (xy[p] - xy[a]);
+}
+
 /**
  * CSS accepts collapsed rings and fills the lobes of crossing rings. Skip
  * both before writing a root or element mask. Check proper crossings even
@@ -101,16 +110,14 @@ export function rootClipPath(poly: Float64Array, n: number): string {
  */
 export function hasSimpleFill(xy: readonly number[]): boolean {
   const n = xy.length;
-  const side = (a: number, b: number, p: number) =>
-    (xy[b] - xy[a]) * (xy[p + 1] - xy[a + 1]) - (xy[b + 1] - xy[a + 1]) * (xy[p] - xy[a]);
   let twiceArea = 0;
   for (let a = 0; a < n; a += 2) {
     const b = (a + 2) % n;
-    twiceArea += side(0, a, b);
+    twiceArea += side(xy, 0, a, b);
     for (let c = a + 4; c < n; c += 2) {
       const d = (c + 2) % n;
       if (d === a) continue;
-      if (side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0) return false;
+      if (side(xy, a, b, c) * side(xy, a, b, d) < 0 && side(xy, c, d, a) * side(xy, c, d, b) < 0) return false;
     }
   }
   return Number.isFinite(twiceArea) && twiceArea !== 0;
