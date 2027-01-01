@@ -28,7 +28,7 @@ test.beforeEach(async ({ page }) => {
 
 for (const backend of ['webgl', 'canvas2d'] as const) {
   test(backend + ' invalidates one mesh input at a time and leaves style changes off the raster', async ({ page }) => {
-    const failures = await page.evaluate(async backend => {
+    const { failures, growth, restored } = await page.evaluate(async backend => {
       const { loadModel, RigPlayer, DomRenderer } = window.probePlayerDomBlitter376Perf;
       const assets = await loadModel({ modelUrl: '/rigs/named/skeleton.model.json' });
       const player = new RigPlayer(document.createElement('div'), assets);
@@ -44,11 +44,42 @@ for (const backend of ['webgl', 'canvas2d'] as const) {
         player.seek(1.2);
         const mesh = player.posedFrame().order.find(s => s.kind === 'mesh')!;
         const draw = (slot: PosedMesh) => renderer.render({ order: [slot] });
-        draw(mesh);
-        const canvas = root.querySelector('canvas')!;
         const pixels = (el: HTMLCanvasElement) => el.getContext('2d')!.getImageData(0, 0, el.width, el.height).data;
+        // The shared GL buffer grows but never shrinks. Its height enters the
+        // viewport Y, so the same 1x job can land at different device coordinates
+        // before and after 2x. Size it on a separate view before taking the
+        // reference. The tested view still goes through the full 1x/2x/1x cycle.
+        let cold: Uint8ClampedArray | undefined;
+        if (backend === 'webgl') {
+          const target = document.createElement('div');
+          const probe = new DomRenderer(target, assets.regionImages, pages);
+          probe.meshBackend = backend;
+          try {
+            for (const ratio of [1, 2]) {
+              probe.pixelRatio = ratio;
+              probe.render({ order: [mesh] });
+              if (probe.meshBackendActive !== 'webgl' || probe.meshCount !== 1) errors.push('growth control');
+              if (ratio === 1) cold = pixels(target.querySelector('canvas')!);
+            }
+            // Keep the same page texture alive across the two 1x reads.
+            draw(mesh);
+          } finally { probe.dispose(); }
+        } else draw(mesh);
+        const canvas = root.querySelector('canvas')!;
         const clean = pixels(canvas);
         if (!clean.some((v, i) => i % 4 === 3 && v > 0)) errors.push('blank control');
+        function difference(a: Uint8ClampedArray, b: Uint8ClampedArray) {
+          if (!a.length || a.length !== b.length) throw Error('Raster size changed');
+          let changedPixels = 0, maxDelta = 0;
+          for (let i = 0; i < a.length; i += 4) {
+            let delta = 0;
+            for (let j = i; j < i + 4; j++) delta = Math.max(delta, Math.abs(a[j] - b[j]));
+            if (delta) changedPixels++;
+            maxDelta = Math.max(maxDelta, delta);
+          }
+          return { changedPixels, maxDelta };
+        }
+        const growth = cold && difference(cold, clean);
         const observer = new MutationObserver(() => {});
         observer.observe(root, { subtree: true, attributes: true, childList: true });
         function check(label: string, slot: PosedMesh, dirty: boolean) {
@@ -115,7 +146,9 @@ for (const backend of ['webgl', 'canvas2d'] as const) {
         renderer.render({ order: [] });
         if (canvas.style.display !== 'none' || root.style.clipPath !== original) errors.push('hidden');
         check('visible', mesh, false);
-        if (canvas.style.display || pixels(canvas).some((v, i) => v !== clean[i])) errors.push('restored');
+        if (canvas.style.display) errors.push('restored display');
+        const restored = difference(clean, pixels(canvas));
+        if (restored.changedPixels) errors.push('restored pixels ' + JSON.stringify(restored));
         observer.disconnect();
 
         // Throw after a dirty signature was selected. A retry must really paint.
@@ -133,9 +166,10 @@ for (const backend of ['webgl', 'canvas2d'] as const) {
         draw(clipped);
         renderer.dispose();
         if (root.childElementCount || root.style.clipPath !== original) errors.push('dispose');
-        return errors;
+        return { failures: errors, growth, restored };
       } finally { renderer.dispose(); player.dispose(); assets.dispose(); }
     }, backend);
+    if (growth) console.log('named/tilt 1x', JSON.stringify({ growth, restored }));
     expect(failures).toEqual([]);
   });
 }
