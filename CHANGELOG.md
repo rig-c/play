@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.32.1
+
+### Bug Fixes
+
+* **composed take, physics, DomTexture:** reject inherited report headers and indices, isolate trial physics steps and guard coordinate/inverse overflow, preserve copied axes, clean up failed observer listeners, block layout reads after disposal during playback, handle holes and pending sources, clear stale PMA after zero-pixel failures, and guard invalid geometry/ratios/oversized writes/lost contexts ([#384](https://github.com/rig-c/play/pull/384), closes [#383](https://github.com/rig-c/play/issues/383)).
+* **renderer lifecycle & WebGL:** restore `TEXTURE_WRAP_T` clamp for NPOT WebGL1 atlas pages, retire lost WebGL contexts before the event, free failed/thrown texture uploads cleanly, skip empty-batch buffer growth, avoid redundant program binds on stride changes, recover automatic canvas backing after oversized spans, guard malformed rigid DOM dimensions, and restore caller root clip priority after disposal/failure ([#385](https://github.com/rig-c/play/pull/385), closes [#382](https://github.com/rig-c/play/issues/382)).
+* **canvas, DOM, composed take:** harden texture invalidation and preserve redraw after `CanvasRenderer.dispose()` ([#380](https://github.com/rig-c/play/pull/380)).
+* **render & raster inputs:** guard raster inputs, skip invalid canvas backings and redraw newly loaded pages, reject malformed region corners, skip collapsed and crossing clips while preserving reuse counts, and guard WebGL uploads ([#375](https://github.com/rig-c/play/pull/375), [#367](https://github.com/rig-c/play/pull/367), [#363](https://github.com/rig-c/play/pull/363), [#357](https://github.com/rig-c/play/pull/357), [#352](https://github.com/rig-c/play/pull/352)).
+* **player:** preserve completion identity across reentrant playback ([#347](https://github.com/rig-c/play/pull/347)).
+
+### Performance
+
+* **player, DOM, WebGL, canvas, live frame:** cut steady-state allocations and redundant state writes across snapshots, subscriptions, live frames, canvas run records, DOM clip checks, and WebGL frame program binds ([#385](https://github.com/rig-c/play/pull/385), [#377](https://github.com/rig-c/play/pull/377)).
+
+### Refactor
+
+* **internal modules:** decompose `player.ts`, `composed-take.ts`, `DomRenderer.ts`, `MeshGlBlitter.ts`, `DomTexture.ts`, and `scene-camera.ts` into acyclic internal modules with zero import cycles, flat 36-file `dist/` layout, and byte-identical public `.d.ts` declarations ([#385](https://github.com/rig-c/play/pull/385), [#377](https://github.com/rig-c/play/pull/377), [#375](https://github.com/rig-c/play/pull/375), [#365](https://github.com/rig-c/play/pull/365), [#361](https://github.com/rig-c/play/pull/361), [#359](https://github.com/rig-c/play/pull/359), [#355](https://github.com/rig-c/play/pull/355), [#349](https://github.com/rig-c/play/pull/349), [#345](https://github.com/rig-c/play/pull/345)).
+
+### Tests, Docs, and CI
+
+* **probes & tests:** split browser harness probes, scene-hold, sets, track/cut/env, seek/clip/slot, PMA/mesh/posed, and five large test modules with boundary controls ([#381](https://github.com/rig-c/play/pull/381), [#373](https://github.com/rig-c/play/pull/373), [#371](https://github.com/rig-c/play/pull/371), [#369](https://github.com/rig-c/play/pull/369), [#353](https://github.com/rig-c/play/pull/353), [#343](https://github.com/rig-c/play/pull/343)).
+* **docs:** document mix-on-empty-track cut-ins, composed takes, and headless rendering with chosen attachment sets ([#336](https://github.com/rig-c/play/pull/336), [#334](https://github.com/rig-c/play/pull/334)).
+* **tooling & CI:** migrate to TypeScript 7 and `bun lint`, and run typecheck/lint before browser setup ([#340](https://github.com/rig-c/play/pull/340), [#338](https://github.com/rig-c/play/pull/338)).
+
 ## 1.32.0
 
 ### Features
