@@ -3,7 +3,7 @@ import { backdropChecks } from './composed-take/backdrop.js';
 import { CanvasRenderer, type CanvasBackend, type CanvasViewport } from './CanvasRenderer.js';
 import { easeCamera, planeOffsets, pointerTarget, type CameraMode } from './composed-camera.js';
 import { RigPlayer } from './player.js';
-import { type PosedFrame, type PosedRegion, type PosedSlot } from './posedFrame.js';
+import { type PosedClip, type PosedFrame, type PosedRegion, type PosedSlot } from './posedFrame.js';
 import {
   bindSceneCameraReport, projectSceneCamera, sceneCameraModelDigest,
   type BoundSceneCamera, type SceneCameraFrame, type SceneCameraRefusal,
@@ -87,6 +87,11 @@ export function bindSceneCamera(
   report: unknown,
   model: { sha256: string; stage: CanvasViewport | null; animations: readonly { name: string; duration: number }[] },
 ): BoundSceneCamera | null {
+  if (typeof report === 'object' && report !== null && !ArrayBuffer.isView(report)
+    && (!Object.hasOwn(report, 'spec') || ('spec' in report && report.spec === 'spine-parts-scene-report/2'
+      && (!Object.hasOwn(report, 'camera') || !Object.hasOwn(report, 'canvas'))))) {
+    refuseSceneCamera('SCENE_CAMERA_REPORT_INVALID', 'expected the report to declare its own spec, camera and canvas');
+  }
   return bindSceneCameraReport(report, model, refuseSceneCamera);
 }
 
@@ -145,7 +150,24 @@ const { backdropGuard, plateCoverageError, checkPlateEnvelopes } = backdropCheck
 const { bindSlots, checkFrame, bindPlanes, keyedPlaneGains } = planeBindings(ComposedTakeError, BACKDROP_GAIN);
 const { checkOptions, loadTake, bindCamera, requireStage } = takeAdmission(ComposedTakeError, refuseSceneCamera);
 
-const drawSceneCamera = cameraDrawing(transformFrame, refuseSceneCamera);
+const drawSceneCamera = cameraDrawing((pose, shiftFor, projection) => {
+  const projected = transformFrame(pose, shiftFor, projection);
+  let clips: Set<PosedClip> | undefined;
+  for (const layer of projected.order) {
+    const { slot, clip } = layer;
+    const points = layer.kind === 'region' ? layer.corners : layer.vertices;
+    if (!points.every(Number.isFinite)) {
+      refuseSceneCamera('SCENE_CAMERA_VIEW_INVALID', `projection of slot ${JSON.stringify(slot)} has nonfinite coordinates`);
+    }
+    if (clip && !clips?.has(clip)) {
+      if (!clip.polygon.every(Number.isFinite)) {
+        refuseSceneCamera('SCENE_CAMERA_VIEW_INVALID', `projection of the clip at slot ${JSON.stringify(slot)} has nonfinite coordinates`);
+      }
+      (clips ??= new Set()).add(clip);
+    }
+  }
+  return projected;
+}, refuseSceneCamera);
 
 /** Draw a pose into the camera output, optionally scaling to an integer backing size. */
 export function renderSceneCameraFrame(
@@ -167,15 +189,34 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
   const { explicit, sweepLimit, sweepPeriod, transitionSeconds } = displacementLimits(
     options, detail => new ComposedTakeError('COMPOSED_INVALID_DISPLACEMENT', detail),
   );
+  // Check the axis values that the layout and sweep actually keep.
+  for (const limit of [explicit, sweepLimit]) {
+    if (limit && (!Object.hasOwn(limit, 'x') || !Object.hasOwn(limit, 'y')
+      || !Number.isFinite(limit.x) || limit.x < 0 || !Number.isFinite(limit.y) || limit.y < 0)) {
+      throw new ComposedTakeError('COMPOSED_INVALID_DISPLACEMENT', 'x and y must be explicit finite nonnegative CSS pixel excursions');
+    }
+  }
   const report = sceneReportUrl === undefined ? undefined : await fetchSceneReport(sceneReportUrl, phaseEnabled, refuseSceneCamera, error => error instanceof ComposedTakeError);
   const digest = sceneReportUrl === undefined ? null : sceneCameraModelDigest(report, refuseSceneCamera);
   if (digest === null && loop !== true) throw new ComposedTakeError('COMPOSED_LOOP_REQUIRED', 'declare the existing take as loop: true');
   const { assets, sha256 } = await loadTake(options.modelUrl, digest);
-  const doc = root.ownerDocument;
-  const surface = doc.createElement('div');
+  let mountedSurface: HTMLElement | undefined;
   let player: RigPlayer | undefined;
   let audit: CanvasRenderer | undefined;
+  let releaseControls: (() => void) | undefined;
+  let disposed = false;
+  function dispose(): void {
+    if (disposed) return;
+    disposed = true;
+    releaseControls?.();
+    player?.dispose();
+    audit?.dispose();
+    mountedSurface?.remove();
+    assets.dispose();
+  }
   try {
+    const doc = root.ownerDocument;
+    const surface = mountedSurface = doc.createElement('div');
     const { bound, driftEvidence, cameraFor } = bindCamera(report, digest, assets, sha256, phaseEnabled, phaseUnavailable);
     const initialView = cameraFor(options.animation, 0, loop);
     if (!initialView && loop !== true) throw new ComposedTakeError('COMPOSED_LOOP_REQUIRED', 'declare the existing take as loop: true');
@@ -229,7 +270,6 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     let drawingKeyed = initialView !== null;
     let refusal: ComposedTakeError | null = null;
     let stopped = false;
-    let disposed = false;
     let frameId: number | undefined;
     const window = doc.defaultView!;
     const origin = { x: stage.x, y: stageTop(stage) };
@@ -454,7 +494,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     }
 
     function advanceCamera(elapsed: number): void {
-      if (!(elapsed > 0)) return;
+      if (!Number.isFinite(elapsed) || elapsed <= 0) return;
       if (namedInput && mode === 'parallax') handoff.advance(elapsed, target);
       else camera = easeCamera(camera, target, elapsed);
     }
@@ -530,6 +570,18 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     const hoverLost = (event: PointerEvent) => {
       if (namedInput || scene.clock || hover !== undefined) recenter(event);
     };
+    let observer: ResizeObserver | undefined;
+    releaseControls = () => {
+      if (frameId !== undefined) window.cancelAnimationFrame(frameId);
+      observer?.disconnect();
+      root.removeEventListener('pointermove', aim, true);
+      root.removeEventListener('pointerleave', recenter, true);
+      root.removeEventListener('pointercancel', recenter, true);
+      root.removeEventListener('pointerenter', hoverEnter, true);
+      root.removeEventListener('pointerdown', contact, true);
+      root.removeEventListener('lostpointercapture', hoverLost, true);
+      window.removeEventListener('blur', leave);
+    };
     root.addEventListener('pointermove', aim, true);
     root.addEventListener('pointerleave', recenter, true);
     root.addEventListener('pointercancel', recenter, true);
@@ -537,7 +589,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     root.addEventListener('pointerdown', contact, true);
     root.addEventListener('lostpointercapture', hoverLost, true);
     window.addEventListener('blur', leave);
-    const observer = new ResizeObserver(() => {
+    observer = new ResizeObserver(() => {
       try { render(); } catch (error) { if (!(error instanceof ComposedTakeError)) throw error; }
     });
     observer.observe(surface);
@@ -555,9 +607,10 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
         } else {
           advance(Math.min(elapsed, 1 / 15), elapsed);
         }
+        if (disposed || stopped) return;
         if (namedInput || layout.dpr !== window.devicePixelRatio) measure();
         try { renderCurrent(); } catch (error) { if (!(error instanceof ComposedTakeError)) throw error; }
-        if (!stopped) frameId = window.requestAnimationFrame(tick);
+        if (!disposed && !stopped) frameId = window.requestAnimationFrame(tick);
       });
     }
 
@@ -577,30 +630,10 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
         return readouts(target, hover !== undefined);
       },
       get refusal() { return refusal; },
-      setCamera, advance, render,
-      dispose() {
-        if (disposed) return;
-        disposed = true;
-        if (frameId !== undefined) window.cancelAnimationFrame(frameId);
-        observer.disconnect();
-        root.removeEventListener('pointermove', aim, true);
-        root.removeEventListener('pointerleave', recenter, true);
-        root.removeEventListener('pointercancel', recenter, true);
-        root.removeEventListener('pointerenter', hoverEnter, true);
-        root.removeEventListener('pointerdown', contact, true);
-        root.removeEventListener('lostpointercapture', hoverLost, true);
-        window.removeEventListener('blur', leave);
-        poser.dispose();
-        audit?.dispose();
-        surface.remove();
-        assets.dispose();
-      },
+      setCamera, advance, render, dispose,
     };
   } catch (error) {
-    player?.dispose();
-    audit?.dispose();
-    surface.remove();
-    assets.dispose();
+    dispose();
     throw error;
   }
 }

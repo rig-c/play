@@ -1,3 +1,5 @@
+import { derivePage } from './straight-alpha.js';
+
 interface Placement {
   region: { x: number; y: number; width: number; height: number; degrees: number };
   page: { name: string; width: number; height: number; pma?: boolean };
@@ -70,7 +72,12 @@ export interface CutPlan {
 export function planCut({ region, page }: Placement, image: HTMLImageElement): CutPlan {
   const iw = image.naturalWidth;
   const ih = image.naturalHeight;
-  if (!(iw > 0 && ih > 0)) throw new Error(`Missing page pixels: ${page.name}`);
+  if (!image.complete || !(iw > 0 && ih > 0)) {
+    // An incomplete replacement or failed decode invalidates the old PMA pixels.
+    derivePage(image);
+    throw new Error(`Missing page pixels: ${page.name}`);
+  }
+  if (page.width === Infinity || page.height === Infinity) throw new Error(`Invalid declared page size: ${page.name}`);
   // A page with no `size:` line (or a malformed one) declares nothing, so the
   // image is taken to be its own declared size — which is what this did for
   // every page before the frame above existed.
@@ -105,22 +112,30 @@ export function planCut({ region, page }: Placement, image: HTMLImageElement): C
     region.x === 0 &&
     region.y === 0 &&
     packedW === pageW &&
-    packedH === pageH
+    packedH === pageH &&
+    Number.isFinite(iw) &&
+    Number.isFinite(ih)
   ) {
     return { passThrough: true, sx: 0, sy: 0, sw: iw, sh: ih, cw: iw, ch: ih };
   }
 
   const scaleX = iw / pageW;
   const scaleY = ih / pageH;
-  const x0 = Math.round(region.x * scaleX);
-  const y0 = Math.round(region.y * scaleY);
-  const sw = Math.max(1, Math.round((region.x + packedW) * scaleX) - x0);
-  const sh = Math.max(1, Math.round((region.y + packedH) * scaleY) - y0);
+  const sx = Math.round(region.x * scaleX);
+  const sy = Math.round(region.y * scaleY);
+  const sw = Math.max(1, Math.round((region.x + packedW) * scaleX) - sx);
+  const sh = Math.max(1, Math.round((region.y + packedH) * scaleY) - sy);
+
+  if (packedW < 0 || packedH < 0 || !Number.isFinite(packedW) || !Number.isFinite(packedH) ||
+      !Number.isFinite(sx) || !Number.isFinite(sy) || !Number.isFinite(sw) || !Number.isFinite(sh)) {
+    const regionName = 'name' in region ? String(region.name) : '';
+    throw new Error(`Invalid region geometry: ${page.name}/${regionName}`);
+  }
 
   return {
     passThrough: false,
-    sx: x0,
-    sy: y0,
+    sx,
+    sy,
     sw,
     sh,
     cw: rotated ? sh : sw,
