@@ -27,11 +27,20 @@ export interface CanvasViewport {
 /** Root units added round the drawn bounds when the automatic viewport grows. */
 const GROW_PAD = 16;
 
-// Scratch belongs to one renderer. Removal also makes disposal terminal.
+// Scratch belongs to one renderer; dispose clears it and a later render recreates it.
 const scratch = new WeakMap<CanvasRenderer, {
   clips: Map<PosedClip, boolean>;
   transform: Float64Array;
 }>();
+
+function ensureScratch(renderer: CanvasRenderer) {
+  let work = scratch.get(renderer);
+  if (!work) {
+    work = { clips: new Map(), transform: new Float64Array(6) };
+    scratch.set(renderer, work);
+  }
+  return work;
+}
 
 function backingSize(span: number, ratio: number): number {
   const pixels = Math.ceil(span * ratio);
@@ -181,13 +190,12 @@ export class CanvasRenderer {
    * the next `render`; a root that is not laid out leaves the ratio alone.
    */
   syncPixelRatio(): number {
-    if (!scratch.has(this)) return this.pixelRatio;
     this.pixelRatio = syncedPixelRatio(this.root, this.pixelRatio);
     return this.pixelRatio;
   }
 
   reserve(box: CanvasViewport): void {
-    if (!scratch.has(this) || !(box.width > 0 && box.height > 0)) return;
+    if (!(box.width > 0 && box.height > 0)) return;
     this.growTo(box.x, -(box.y + box.height), box.x + box.width, -box.y);
   }
 
@@ -201,8 +209,7 @@ export class CanvasRenderer {
     this.canvasReallocCount = 0;
     this.clipCount = 0;
     this.clipSkipCount = 0;
-    const work = scratch.get(this);
-    if (!work) return;
+    const work = ensureScratch(this);
     const frame = renderFrameOf(input);
     const blitter = this.backend === 'webgl' ? getMeshGlBlitter() : null;
     this.backendActive = blitter ? 'webgl' : 'canvas2d';
@@ -277,7 +284,7 @@ export class CanvasRenderer {
 
   /** Removes the canvas from the root and hands the pages it uploaded back to the shared blitter. Idempotent. */
   dispose(): void {
-    if (!scratch.delete(this)) return;
+    scratch.delete(this);
     this.canvas.remove();
     if (this.glPages.size) {
       const blitter = getMeshGlBlitter();
