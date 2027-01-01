@@ -52,11 +52,14 @@ export function resizeMeshBacking(
     const floorH = ratioChanged ? 0 : view.canvasH;
     view.canvasW = Math.ceil(Math.max(needW * 1.25, floorW) / step) * step;
     view.canvasH = Math.ceil(Math.max(needH * 1.25, floorH) / step) * step;
-    view.meshRatio = ratio;
+    // Either dimension write may already have discarded the raster when
+    // sizing throws. Retry the full resize before accepting a cache hit.
+    view.meshRatio = -1;
     canvas.width = view.canvasW;
     canvas.height = view.canvasH;
     canvas.style.width = `${view.canvasW / ratio}px`;
     canvas.style.height = `${view.canvasH / ratio}px`;
+    view.meshRatio = ratio;
     return true;
   }
   return false;

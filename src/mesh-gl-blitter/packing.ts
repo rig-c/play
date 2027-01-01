@@ -44,9 +44,11 @@ function onPhase(v: number): number {
  * with its gutter. Sets each piece's position and pass, and returns the
  * height the packing needs (the last pass's, when there are several).
  */
-export function shelfPack(pieces: Piece[], bufW: number, bufH: number): number {
+export function shelfPack(pieces: Piece[], bufW: number, bufH: number, order: Piece[] = []): number {
   // Array.prototype.sort is stable, so equal heights keep job and tile order.
-  const order = pieces.slice().sort((a, b) => b.th - a.th);
+  order.length = pieces.length;
+  for (let i = 0; i < pieces.length; i++) order[i] = pieces[i];
+  if (order.length > 1) order.sort(tallestFirst);
   let pass = 0;
   let shelfX = GUTTER;
   let shelfY = GUTTER;
@@ -73,6 +75,10 @@ export function shelfPack(pieces: Piece[], bufW: number, bufH: number): number {
     if (shelfY + piece.th + GUTTER > height) height = shelfY + piece.th + GUTTER;
   }
   return height;
+}
+
+function tallestFirst(a: Piece, b: Piece): number {
+  return b.th - a.th;
 }
 
 // An infinite side would leave the window loops below running forever.
@@ -114,9 +120,17 @@ export function plan(
   return pieces.sort((a, b) => a.pass - b.pass);
 }
 
+/** The two pairs are program state. Packing and buffer size only affect the viewport and scissor. */
+export class WindowUniforms {
+  width = -1;
+  height = -1;
+  x = -1;
+  y = -1;
+}
+
 export function placePiece(
   gl: WebGLRenderingContext, maxSize: number, piece: Piece, width: number, height: number, bufH: number,
-  scale: WebGLUniformLocation, origin: WebGLUniformLocation,
+  scale: WebGLUniformLocation, origin: WebGLUniformLocation, uniforms: WindowUniforms,
 ): void {
   const wx = piece.tx - (piece.tx % maxSize);
   const wy = piece.ty - (piece.ty % maxSize);
@@ -126,7 +140,18 @@ export function placePiece(
   const left = piece.bx - piece.tx;
   const top = piece.by - piece.ty;
   gl.viewport(left + wx, bufH - (top + wy) - wh, ww, wh);
-  gl.uniform2f(scale, ww === 0 ? 0 : 2 / ww, wh === 0 ? 0 : 2 / wh);
-  gl.uniform2f(origin, wx, wy);
+  // Invalidate before each write so an exception cannot leave a stale hit.
+  if (uniforms.width !== ww || uniforms.height !== wh) {
+    uniforms.width = -1;
+    gl.uniform2f(scale, ww === 0 ? 0 : 2 / ww, wh === 0 ? 0 : 2 / wh);
+    uniforms.width = ww;
+    uniforms.height = wh;
+  }
+  if (uniforms.x !== wx || uniforms.y !== wy) {
+    uniforms.x = -1;
+    gl.uniform2f(origin, wx, wy);
+    uniforms.x = wx;
+    uniforms.y = wy;
+  }
   gl.scissor(piece.bx, bufH - piece.by - piece.th, piece.tw, piece.th);
 }

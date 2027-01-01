@@ -57,7 +57,7 @@ export function acquireBuffer(
 
 export function uploadVertices(
   gl: WebGLRenderingContext, data: Float32Array, floats: number, vertexCapacityBytes: number,
-  allocateVertexBuffer: (bytes: number) => boolean,
+  allocateVertexBuffer: (bytes: number) => boolean, prefix?: { view?: Float32Array },
 ): boolean {
   if (floats === 0) return true;
   const bytes = floats * Float32Array.BYTES_PER_ELEMENT;
@@ -70,7 +70,18 @@ export function uploadVertices(
       if (capacity === bytes || gl.isContextLost() || !allocateVertexBuffer(bytes)) return false;
     }
   }
-  gl.bufferSubData(gl.ARRAY_BUFFER, 0, data.subarray(0, floats));
+  // Cache a view only for owned scratch. A caller's frame may be borrowed.
+  // Always upload the live bytes, even if the same view was used last time.
+  let payload = data;
+  if (floats !== data.length) {
+    if (prefix?.view?.length === floats && prefix.view.buffer === data.buffer) {
+      payload = prefix.view;
+    } else {
+      payload = data.subarray(0, floats);
+      if (prefix) prefix.view = payload;
+    }
+  }
+  gl.bufferSubData(gl.ARRAY_BUFFER, 0, payload);
   return true;
 }
 

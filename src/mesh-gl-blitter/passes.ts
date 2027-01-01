@@ -13,22 +13,25 @@ interface Page {
   pma: boolean;
 }
 
-interface PassContext {
+export interface PassContext {
   gl: WebGLRenderingContext;
   canvas: HTMLCanvasElement;
   stats: { passes: number; pieces: number };
   scale: WebGLUniformLocation;
   origin: WebGLUniformLocation;
+  blend: { current: BlendMode | null };
   textureFor(page: HTMLImageElement, pma: boolean): WebGLTexture | null;
   placePiece(piece: Piece, width: number, height: number, bufH: number, scale: WebGLUniformLocation, origin: WebGLUniformLocation): void;
 }
 
 export function meshPasses(
-  context: PassContext, pieces: Piece[], firsts: number[],
+  context: PassContext & { cleared: Uint8Array }, pieces: Piece[], firsts: number[],
   jobs: (Target & Page & { triangles: ArrayLike<number> })[],
 ): boolean {
   const { gl } = context;
-  const cleared = new Uint8Array(jobs.length);
+  if (context.cleared.length < jobs.length) context.cleared = new Uint8Array(jobs.length);
+  else context.cleared.fill(0, 0, jobs.length);
+  const cleared = context.cleared;
   const bufH = context.canvas.height;
   let start = 0;
   while (start < pieces.length) {
@@ -37,14 +40,16 @@ export function meshPasses(
     while (end < pieces.length && pieces[end].pass === pass) end++;
 
     let boundPage: HTMLImageElement | null = null;
+    let boundPma = false;
     for (let k = start; k < end; k++) {
       const piece = pieces[k];
       const job = jobs[piece.job];
-      if (job.page !== boundPage) {
+      if (job.page !== boundPage || job.pma !== boundPma) {
         const texture = context.textureFor(job.page, job.pma);
         if (!texture) return false;
         gl.bindTexture(gl.TEXTURE_2D, texture);
         boundPage = job.page;
+        boundPma = job.pma;
       }
       context.placePiece(piece, job.width, job.height, bufH, context.scale, context.origin);
       gl.clear(gl.COLOR_BUFFER_BIT);
@@ -101,7 +106,7 @@ export function framePasses(
   }
   let cleared = false;
   let boundPage: HTMLImageElement | null = null;
-  let boundBlend: BlendMode | null = null;
+  let boundPma = false;
   let start = 0;
   while (start < pieces.length) {
     const pass = pieces[start].pass;
@@ -111,16 +116,18 @@ export function framePasses(
       context.placePiece(pieces[k], job.width, job.height, bufH, context.scale, context.origin);
       gl.clear(gl.COLOR_BUFFER_BIT);
       for (const run of job.runs) {
-        if (run.page !== boundPage) {
+        if (run.page !== boundPage || run.pma !== boundPma) {
           const texture = context.textureFor(run.page, run.pma);
           if (!texture) return false;
           gl.bindTexture(gl.TEXTURE_2D, texture);
           boundPage = run.page;
+          boundPma = run.pma;
         }
-        if (run.blend !== boundBlend) {
+        if (run.blend !== context.blend.current) {
           const [src, dst] = BLEND_FACTORS[run.blend];
+          context.blend.current = null;
           gl.blendFuncSeparate(src, dst, gl.ONE, dst);
-          boundBlend = run.blend;
+          context.blend.current = run.blend;
         }
         gl.drawArrays(gl.TRIANGLES, run.first, run.count);
       }

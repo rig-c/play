@@ -8,7 +8,7 @@ import { type FrameSource, frameSource, type PosedFrame } from './posedFrame.js'
 import { boneWorld } from './player/geometry.js';
 import { createRenderer, replaceRenderer } from './player/renderer.js';
 import { replaySteps, type SeekCache } from './player/seek.js';
-import { applyEasedLocals, easeRotation, type SetEase } from './player/sets.js';
+import { easeRotation, type SetEase } from './player/sets.js';
 import { currentEntry } from './player/tracks.js';
 import * as playback from './player/playback.js';
 import * as physics from './player/motion.js';
@@ -16,6 +16,8 @@ import * as replay from './player/replay.js';
 import * as frames from './player/frames.js';
 import * as posing from './player/posing.js';
 import * as activation from './player/activation.js';
+import * as adjustment from './player/adjustment.js';
+import * as settings from './player/track-settings.js';
 import type { PlayerState } from './player/state.js';
 
 // A live view, never a copy: callbacks can re-enter the player mid-step.
@@ -35,7 +37,7 @@ type StateFields = Pick<RigPlayer, keyof RigPlayer & keyof PlayerState> & {
   drawnPose: RigPlayer['drawnPose']; easing: RigPlayer['easing']; lastStep: RigPlayer['lastStep']; easePlant: RigPlayer['easePlant'];
   adjustFn: RigPlayer['adjustFn']; physicsPatches: RigPlayer['physicsPatches']; heldParameters: RigPlayer['heldParameters'];
   slotFilter: RigPlayer['slotFilter']; draws: RigPlayer['draws']; adjustHook: RigPlayer['adjustHook']; adjustLocals: RigPlayer['adjustLocals'];
-  listeners: RigPlayer['listeners']; compose: RigPlayer['compose']; setRawPose: RigPlayer['setRawPose'];
+  applyEase: RigPlayer['applyEase']; listeners: RigPlayer['listeners']; compose: RigPlayer['compose']; setRawPose: RigPlayer['setRawPose'];
   requirePhysicsTrack: RigPlayer['requirePhysicsTrack']; readParameters: RigPlayer['readParameters'];
   applyPhysicsParameters: RigPlayer['applyPhysicsParameters']; initializeSingle: RigPlayer['initializeSingle']; heldStep: RigPlayer['heldStep'];
   seekWithEnvironment: RigPlayer['seekWithEnvironment']; clearSeekCache: RigPlayer['clearSeekCache'];
@@ -490,9 +492,7 @@ export class RigPlayer {
   /** Reads the current `adjust` and set ease during live evaluation. */
   private readonly adjustHook: CoreLocalAdjust = (locals, ctx) => this.adjustLocals(locals, ctx, this.easing);
   private adjustLocals(locals: Parameters<CoreLocalAdjust>[0], ctx: Parameters<CoreLocalAdjust>[1], easing: SetEase | null): void {
-    if (easing !== null) this.applyEase(easing, locals);
-    else if (this.drawnPose !== null) for (const [bone, rotation] of this.drawnPose) locals.bone(bone).rotation = rotation;
-    if (this.adjustFn !== null) this.adjustFn(locals, ctx);
+    adjustment.adjustLocals(state(this), locals, ctx, easing);
   }
   private readonly listeners = {
     event: new Set<Listener<RigEvent>>(),
@@ -621,16 +621,10 @@ export class RigPlayer {
   clearPhysicsParameters(name: string): void { physics.clearPhysicsParameters(state(this), name); }
   private requirePhysicsTrack(operation: string, name: string): LiveTrack | LiveTracks { return physics.requirePhysicsTrack(state(this), operation, name); }
   /** No private parameter state is copied into the core's seek snapshots. */
-  private readParameters(live: LiveTrack | LiveTracks): ReadonlyMap<string, PhysicsParameterRead> {
-    return new Map(this.view.constraints.filter((c) => c.kind === 'physics')
-      .map((c) => [c.name, live.readPhysicsParameters(c.name)]));
-  }
-  private applyPhysicsParameters(live: LiveTrack | LiveTracks): void { for (const [name, patch] of this.physicsPatches) live.setPhysicsParameters(name, patch); }
+  private readParameters(live: LiveTrack | LiveTracks): ReadonlyMap<string, PhysicsParameterRead> { return settings.readParameters(state(this), live); }
+  private applyPhysicsParameters(live: LiveTrack | LiveTracks): void { settings.applyPhysicsParameters(state(this), live); }
   /** Like the environment, standing patches are pending after the ordinary first pose; no extra evaluation. */
-  private initializeSingle(live: LiveTrack): RawPose {
-    this.applyPhysicsParameters(live);
-    return live.first;
-  }
+  private initializeSingle(live: LiveTrack): RawPose { return settings.initializeSingle(state(this), live); }
 
   /**
    * The world the rig's physics answers (#121): `wind` and `gravity`, as
@@ -716,12 +710,9 @@ export class RigPlayer {
   /** Whatever is open, opened again with track 0's animation as `play` last set it, at pose 0: the single track, or the tracks under `tracks: true`. */
   private reopen(): void { replay.reopen(state(this)); }
   /** What is open: the tracks, the single track, or nothing before `play`. */
-  private stepper(): LiveTrack | LiveTracks | null {
-    this.oracle('oracle track operation');
-    return this.tracks ?? this.track;
-  }
+  private stepper(): LiveTrack | LiveTracks | null { return settings.stepper(state(this)); }
   /** A newly opened track or tracks answer the environment the player stands in; one never set leaves it untouched. */
-  private applyEnvironment(live: LiveTrack | LiveTracks): void { if (this.env !== null) live.setEnvironment(this.env); }
+  private applyEnvironment(live: LiveTrack | LiveTracks): void { settings.applyEnvironment(state(this), live); }
   /** Steps whatever is open forward to `time` in `seekStep` increments, the last one shorter. */
   private stepTo(time: number): void { replay.stepTo(state(this), time); }
   private replaySteps(stepper: LiveTrack | LiveTracks, time: number, step: (dt: number) => void): void { replaySteps(stepper, time, this.seekStep, step); }
@@ -895,10 +886,7 @@ export class RigPlayer {
    * The composition the held pose draws: `activeSet`, except before an ease's
    * swap (#174), when it is the composition the ease started from.
    */
-  private shownSet(): RigSet | null {
-    const easing = this.easing;
-    return easing === null || easing.swapped ? this.activeSet : easing.fromSet;
-  }
+  private shownSet(): RigSet | null { return adjustment.shownSet(state(this)); }
   /** The local an eased bone shows at the ease's current progress, given the clip's local `clip`. */
   private easedLocal(easing: SetEase, from: number | null, to: number | null, clip: number): number { return easeRotation(easing, from, to, clip, this.easePlant === 'overshoot'); }
 
@@ -907,7 +895,7 @@ export class RigPlayer {
    * turn takes its drawn local, as without an ease; every eased bone reads
    * the clip's local (what the timelines left) and then takes its blend.
    */
-  private applyEase(easing: SetEase, locals: Parameters<CoreLocalAdjust>[0]): void { applyEasedLocals(easing, locals, this.drawnPose, (ease, from, to, clip) => this.easedLocal(ease, from, to, clip)); }
+  private applyEase(easing: SetEase, locals: Parameters<CoreLocalAdjust>[0]): void { adjustment.applyEase(state(this), easing, locals); }
 
   /**
    * Starts an eased switch (#174) to the sets already made active, from what
@@ -925,10 +913,7 @@ export class RigPlayer {
    * being at `next`: it is when `u` reached ½ or the next one would be
    * farther from it; a tie (within 1e-9) goes to the later frame.
    */
-  private swapsNow(u: number, next: number): boolean {
-    if (u >= 0.5) return true;
-    return next > u && 0.5 - u < next - 0.5 - 1e-9;
-  }
+  private swapsNow(u: number, next: number): boolean { return adjustment.swapsNow(u, next); }
 
   /**
    * One step of an eased switch (#174), before the track steps: the elapsed
@@ -994,7 +979,7 @@ export class RigPlayer {
    * count. `null` when nothing draws. The same numbers in `dom` and `canvas`
    * mode; nothing is computed until called.
    */
-  bounds(): PoseBounds | null { return frames.bounds(state(this)); }
+  bounds(): PoseBounds | null { return frames.bounds(state(this), defaultSnapshot); }
   /** The pose the reads above see: the track's, or the setup pose before `play` (posed once). */
   private posed(): RawPose { return frames.posed(state(this)); }
   /** Selected poser, including the named reason when the oracle is required. */
@@ -1051,3 +1036,5 @@ export class RigPlayer {
    */
   private dispatch(pose: RawPose, before: ReadonlyArray<TrackEntryView | null>, tracks: LiveTracks): void { playback.dispatch(state(this), pose, before, tracks); }
 }
+
+const defaultSnapshot = RigPlayer.prototype.posedFrame;

@@ -1,4 +1,4 @@
-import { type CompiledDocument, type CoreSlotRow, type LocalAdjust, poseRawSetup, type RawClip, type RawDrawn, type RawPose } from '@rig-c/core/core';
+import { type CompiledDocument, type CoreSlotRow, poseRawSetup, type RawClip, type RawDrawn, type RawPose } from '@rig-c/core/core';
 import type { RigSet } from '../loadModel.js';
 
 type SetActivationOptions = { physics?: 'carry' | 'reset'; ease?: number };
@@ -49,18 +49,6 @@ export function easeRotation(ease: SetEase, from: number | null, to: number | nu
   const u = easeProgress(ease);
   const w = overshoot ? (u < 1 ? 1.2 * u : 1) : smoothstep(u);
   return start + normaliseDegrees(end - start) * w;
-}
-
-export function applyEasedLocals(
-  easing: SetEase, locals: Parameters<LocalAdjust>[0], drawn: ReadonlyMap<string, number> | null, easeLocal: EaseLocal,
-): void {
-  for (const bone of easing.bones.keys()) easing.clip.set(bone, locals.bone(bone).rotation);
-  if (drawn !== null) {
-    for (const [bone, rotation] of drawn) if (!easing.bones.has(bone)) locals.bone(bone).rotation = rotation;
-  }
-  for (const [bone, { from, to }] of easing.bones) {
-    locals.bone(bone).rotation = easeLocal(easing, from, to, easing.clip.get(bone) as number);
-  }
 }
 
 export function bonesForEase(
@@ -213,40 +201,38 @@ export function composeSets(sets: readonly RigSet[]): RigSet | null {
  */
 export function applySetToPose(view: CompiledDocument, raw: RawPose, set: RigSet): RawPose {
   const coveredNames = new Set(Object.keys(set.slots));
-  const overrideSlots = view.slots.flatMap((slot) => {
+  const overrideSlots: CompiledDocument['slots'][number][] = [];
+  for (const slot of view.slots) {
     const setup = set.slots[slot.name];
-    return setup !== undefined ? [{ ...slot, setup }] : [];
-  });
-  const world = new Map(
-    raw.bones.map((bone) => [
-      bone.name,
-      { a: bone.a, b: bone.b, c: bone.c, d: bone.d, worldX: bone.worldX, worldY: bone.worldY },
-    ]),
-  );
-  const overridePose =
-    overrideSlots.length > 0
-      ? poseRawSetup(
-          { ...view, slots: overrideSlots, constraints: [] },
-          { evaluate: () => world, constraints: () => [] },
-        )
-      : null;
+    if (setup !== undefined) overrideSlots.push({ ...slot, setup });
+  }
   const overRowBySlot = new Map<string, CoreSlotRow>();
   const overShownBySlot = new Map<string, RawPose['shown'][number]>();
   const overDrawnBySlot = new Map<string, RawDrawn>();
   const overClipBySlot = new Map<string, RawClip>();
-  if (overridePose !== null) {
+  if (overrideSlots.length > 0) {
+    const world = new Map<string, Pick<RawPose['bones'][number], 'a' | 'b' | 'c' | 'd' | 'worldX' | 'worldY'>>();
+    for (const { name, a, b, c, d, worldX, worldY } of raw.bones) {
+      world.set(name, { a, b, c, d, worldX, worldY });
+    }
+    const overridePose = poseRawSetup(
+      { ...view, slots: overrideSlots, constraints: [] },
+      { evaluate: () => world, constraints: () => [] },
+    );
     for (const row of overridePose.slots) overRowBySlot.set(row[0], row);
     for (const s of overridePose.shown) overShownBySlot.set(s.slot, s);
     for (const d of overridePose.drawn) overDrawnBySlot.set(d.slot, d);
     for (const c of overridePose.clips) overClipBySlot.set(c[0], c);
   }
-  const rawShownBySlot = new Map(raw.shown.map((s) => [s.slot, s]));
-  const rawDrawnBySlot = new Map(raw.drawn.map((d) => [d.slot, d]));
-  const rawClipBySlot = new Map(raw.clips.map((c) => [c[0], c]));
-  const hiddenSlot = (slotName: string): boolean => hiddenBySet(slotName, set);
+  const rawShownBySlot = new Map<string, RawPose['shown'][number]>();
+  const rawDrawnBySlot = new Map<string, RawDrawn>();
+  const rawClipBySlot = new Map<string, RawClip>();
+  for (const s of raw.shown) rawShownBySlot.set(s.slot, s);
+  for (const d of raw.drawn) rawDrawnBySlot.set(d.slot, d);
+  for (const c of raw.clips) rawClipBySlot.set(c[0], c);
   const slots: CoreSlotRow[] = raw.slots.map((rawRow): CoreSlotRow => {
     const slotName = rawRow[0];
-    if (hiddenSlot(slotName)) {
+    if (hiddenBySet(slotName, set)) {
       return [slotName, null, rawRow[2], rawRow[3], rawRow[4], rawRow[5], rawRow[6], null, rawRow[8]];
     }
     const overRow = overRowBySlot.get(slotName);
@@ -259,7 +245,7 @@ export function applySetToPose(view: CompiledDocument, raw: RawPose, set: RigSet
   const drawn: RawDrawn[] = [];
   const clips: RawClip[] = [];
   for (const slotName of raw.drawOrder) {
-    if (hiddenSlot(slotName)) continue;
+    if (hiddenBySet(slotName, set)) continue;
     if (coveredNames.has(slotName)) {
       const s = overShownBySlot.get(slotName);
       if (s !== undefined) shown.push(s);

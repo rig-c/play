@@ -1,3 +1,5 @@
+import type { AtlasRegion } from '../DomTexture.js';
+import type { MeshBlitJob } from '../MeshGlBlitter.js';
 import type { BlendMode, PosedSlot } from '../posedFrame.js';
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
@@ -11,6 +13,9 @@ export interface SlotView {
   el: HTMLImageElement | HTMLCanvasElement;
   /** Region name currently shown (image kind), to skip src rewrites. */
   regionName: string;
+  regionSource: AtlasRegion | string | null;
+  regionW: number;
+  regionH: number;
   /** Native (1) or the minification band last drawn for an atlas region. */
   regionRatio: number;
   visible: boolean;
@@ -19,8 +24,13 @@ export interface SlotView {
   blendMode: BlendMode;
   /** Last transform string written, to skip no-op style writes. */
   transform: string;
+  /** CSS transform components. Mesh translation can move independently of its last raster. */
+  a: number; b: number; c: number; d: number; e: number; f: number;
   /** Last clip-path string written ('' = none), to skip no-op style writes. */
   clipPath: string;
+  clipRevision: number;
+  clipW: number;
+  clipH: number;
   /** Current RGB tint; (1,1,1) means untinted (no filter applied). */
   tintR: number;
   tintG: number;
@@ -42,6 +52,9 @@ export interface SlotView {
   meshUvs: ArrayLike<number> | null;
   meshTriangles: ArrayLike<number> | null;
   meshPage: HTMLImageElement | null;
+  meshPma: boolean;
+  /** Available only while the view has no job in flight. */
+  meshJob: MeshBlitJob | null;
   meshSequenceIndex: number;
   meshExpand: number;
   meshSourceRect: 'triangle' | 'page' | '';
@@ -76,13 +89,13 @@ export function applySlotStyle<Renderer>(
   const zIndex = slot.z;
   const tint = slot.tint;
   if (view.zIndex !== zIndex) {
-    view.zIndex = zIndex;
     view.el.style.zIndex = String(zIndex);
+    view.zIndex = zIndex;
   }
   const alpha = tint[3];
   if (view.opacity !== alpha) {
-    view.opacity = alpha;
     view.el.style.opacity = alpha === 1 ? '' : String(alpha);
+    view.opacity = alpha;
   }
   // RGB tint (uniform per slot) rides an feColorMatrix reference filter:
   // scaling the channels is an exact multiply, applies to <img> and
@@ -92,9 +105,6 @@ export function applySlotStyle<Renderer>(
   const g = tint[1];
   const b = tint[2];
   if (view.tintR !== r || view.tintG !== g || view.tintB !== b) {
-    view.tintR = r;
-    view.tintG = g;
-    view.tintB = b;
     if (r === 1 && g === 1 && b === 1) {
       view.el.style.filter = '';
     } else {
@@ -102,17 +112,23 @@ export function applySlotStyle<Renderer>(
         'values',
         `${r} 0 0 0 0 0 ${g} 0 0 0 0 0 ${b} 0 0 0 0 0 1 0`,
       );
-      view.el.style.filter = `url(#${view.tintId})`;
+      // The filter reference stays fixed while its matrix animates.
+      if (view.tintR === 1 && view.tintG === 1 && view.tintB === 1) {
+        view.el.style.filter = `url(#${view.tintId})`;
+      }
     }
+    view.tintR = r;
+    view.tintG = g;
+    view.tintB = b;
   }
   const blendMode = slot.blend;
   if (view.blendMode !== blendMode) {
-    view.blendMode = blendMode;
     view.el.style.mixBlendMode = BLEND_CSS[blendMode];
+    view.blendMode = blendMode;
   }
   if (!view.visible) {
-    view.visible = true;
     view.el.style.display = '';
+    view.visible = true;
   }
 }
 
@@ -162,13 +178,20 @@ export function slotView(root: HTMLElement, views: Map<string, SlotView>, slot: 
       kind,
       el,
       regionName: '',
+      regionSource: null,
+      regionW: NaN,
+      regionH: NaN,
       regionRatio: -1,
       visible: false,
       zIndex: -1,
       opacity: 1,
       blendMode: 'Normal',
       transform: '',
+      a: NaN, b: NaN, c: NaN, d: NaN, e: NaN, f: NaN,
       clipPath: '',
+      clipRevision: -1,
+      clipW: 0,
+      clipH: 0,
       tintR: 1,
       tintG: 1,
       tintB: 1,
@@ -180,6 +203,8 @@ export function slotView(root: HTMLElement, views: Map<string, SlotView>, slot: 
       meshUvs: null,
       meshTriangles: null,
       meshPage: null,
+      meshPma: false,
+      meshJob: null,
       meshSequenceIndex: -1,
       meshExpand: -1,
       meshSourceRect: '',

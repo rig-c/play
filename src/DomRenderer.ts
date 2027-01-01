@@ -187,6 +187,10 @@ export class DomRenderer {
    * changing what those paths see.
    */
   private scratchVertices = new Float32Array(256);
+  /** @internal Consumed synchronously before the next slot. */
+  private readonly rigidScratch = { w: 0, h: 0, a: 0, b: 0, c: 0, d: 0, ulx: 0, uly: 0, band: 0 };
+  /** @internal Only the view's signature buffer survives into a queued job. */
+  private readonly boundsScratch = { minX: 0, minY: 0, w: 0, h: 0 };
   private tintDefs: SVGSVGElement | null = null;
   /** The clip whose polygon is loaded in `clipPolygon`, if any. */
   private clipActive: PosedClip | null = null;
@@ -198,6 +202,10 @@ export class DomRenderer {
   /** The active clip polygon in CSS space (Y already negated), flat x,y. */
   private clipPolygon = new Float64Array(0);
   private clipPolygonLength = 0;
+  /** @internal Tracks the copied coordinates, length and inverse flag across borrowed frames. */
+  private clipRevision = 0;
+  /** @internal */
+  private rootClipRevision = -1;
   /**
    * The root's inline `clip-path` before this renderer borrowed it; null means
    * not borrowed. The root belongs to the caller, so the fast path gives back
@@ -296,9 +304,8 @@ export class DomRenderer {
     const frame = renderFrameOf(input);
     resetCounts(this);
     this.clipActive = null;
-    this.clipInverse = false;
     this.clipOnRoot = false;
-    this.clipsSeen.clear();
+    if (this.clipsSeen.size) this.clipsSeen.clear();
     const stamp = ++this.frameNumber;
     const blitter = this.meshBackend === 'webgl' ? getMeshGlBlitter() : null;
     this.meshBackendActive = blitter ? 'webgl' : 'canvas2d';
@@ -311,17 +318,28 @@ export class DomRenderer {
       this.useClip(first);
       if (this.clipActive) {
         this.clipOnRoot = true;
-        this.writeRootClip(this.rootClipPath());
+        if (this.rootClipSaved === null || this.rootClipRevision !== this.clipRevision) {
+          this.writeRootClip(this.rootClipPath());
+          this.rootClipRevision = this.clipRevision;
+        }
       }
     }
 
-    drawSlots(this, order, stamp, this.views, this.clipOnRoot ? null : this.useClip,
-      this.renderRegion, this.renderMesh, this.hide);
-    // Only a clip that covered the whole frame keeps the root's style; every
-    // other frame hands the caller's inline value back.
-    if (!this.clipOnRoot) this.releaseRootClip();
-
-    flushBatch(this, blitter, this.pendingJobs, this.pendingViews, this.rasterizeMesh2d);
+    try {
+      drawSlots(this, order, stamp, this.views, this.clipOnRoot ? null : this.useClip,
+        this.renderRegion, this.renderMesh, this.hide);
+      // Only a clip that covered the whole frame keeps the root's style.
+      if (!this.clipOnRoot) this.releaseRootClip();
+      flushBatch(this, blitter, this.pendingJobs, this.pendingViews, this.rasterizeMesh2d);
+    } catch (error) {
+      // A raster can fail after recording its signature, even before the
+      // first job is queued. Never reuse a partial canvas or replay a batch.
+      this.pendingJobs.length = this.pendingViews.length = 0;
+      for (const view of this.views.values()) {
+        if (view.kind === 'canvas') view.meshBackendDrawn = '';
+      }
+      throw error;
+    }
   }
 
   /**
@@ -348,6 +366,9 @@ export class DomRenderer {
     this.releaseRootClip();
     for (const view of this.views.values()) view.el.remove();
     this.views.clear();
+    this.pendingJobs.length = this.pendingViews.length = 0;
+    this.clipActive = null;
+    this.clipsSeen.clear();
     this.tintDefs?.remove();
     this.tintDefs = null;
     releasePages(this.glPages);
@@ -358,30 +379,43 @@ export class DomRenderer {
 
   private renderRegion(slot: PosedRegion): SlotView | null {
     const atlas = this.atlasRegions.get(slot.region);
-    const regionImage = atlas ? atlas.region : this.regionImages.get(slot.region);
+    const image = atlas ? undefined : this.regionImages.get(slot.region);
+    const regionImage = atlas ? atlas.region : image;
     if (!regionImage) return null;
 
-    const geometry = rigidGeometry(slot.corners, regionImage, this.pixelRatio);
+    const geometry = rigidGeometry(slot.corners, regionImage, this.pixelRatio, this.scratchVertices, this.rigidScratch);
     if (!geometry) return null;
     const view = this.view(slot.slot, atlas ? 'region-canvas' : 'image');
 
     const { w, h, a, b, c, d, ulx, uly, band } = geometry;
-    if (view.regionName !== slot.region || (atlas && view.regionRatio !== band)) {
-      view.regionName = slot.region;
-      view.regionRatio = band;
+    const source = atlas ?? image!.url;
+    if (view.regionName !== slot.region || view.regionSource !== source || view.regionW !== w || view.regionH !== h ||
+        (atlas && view.regionRatio !== band)) {
+      // A failed cut or size write may already have changed the element.
+      const previous = view.regionSource;
+      view.regionSource = null;
       if (atlas) {
         drawAtlasRegion(view.el as HTMLCanvasElement, atlas, band < 1 ? band : undefined);
-        view.el.style.width = `${w}px`;
-        view.el.style.height = `${h}px`;
+        if (previous === null || view.regionW !== w) view.el.style.width = `${w}px`;
+        if (previous === null || view.regionH !== h) view.el.style.height = `${h}px`;
         this.rigidRasterCount++;
       } else {
         const img = view.el as HTMLImageElement;
-        img.src = this.regionImages.get(slot.region)!.url;
-        img.width = w;
-        img.height = h;
+        if (previous !== source) img.src = image!.url;
+        if (previous === null || view.regionW !== w) img.width = w;
+        if (previous === null || view.regionH !== h) img.height = h;
       }
+      view.regionName = slot.region;
+      view.regionRatio = band;
+      view.regionW = w;
+      view.regionH = h;
+      view.regionSource = source;
     }
-    this.setTransform(view, `matrix(${a},${b},${c},${d},${ulx},${uly})`);
+    if (view.a !== a || view.b !== b || view.c !== c || view.d !== d || view.e !== ulx || view.f !== uly) {
+      this.setTransform(view, `matrix(${a},${b},${c},${d},${ulx},${uly})`);
+      view.a = a; view.b = b; view.c = c; view.d = d;
+      view.e = ulx; view.f = uly;
+    }
     // Rigid elements carry a full affine, so the clip polygon rides its
     // inverse into the local (atlas-unit) frame the <img> box spans.
     this.applyClip(view, a, b, c, d, ulx, uly, w, h);
@@ -399,7 +433,7 @@ export class DomRenderer {
     const count = source.length;
     if (this.scratchVertices.length < count) this.scratchVertices = new Float32Array(count);
     const vertices = this.scratchVertices;
-    const bounds = meshGeometry(source, vertices);
+    const bounds = meshGeometry(source, vertices, this.boundsScratch);
     if (!bounds || !fitsBacking(bounds.w, bounds.h, this.pixelRatio)) return null;
 
     const view = this.view(slot.slot, 'canvas');
@@ -525,7 +559,8 @@ export class DomRenderer {
     const world = this.scratchVertices;
     for (let v = 0; v < count; v++) world[v] = polygon[v];
     if (this.clipPolygon.length < count) this.clipPolygon = new Float64Array(count);
-    copyClipToCss(world, this.clipPolygon, count);
+    const changed = copyClipToCss(world, this.clipPolygon, count);
+    if (changed || count !== this.clipPolygonLength || this.clipInverse !== clip.inverse) this.clipRevision++;
     this.clipPolygonLength = count;
     this.clipActive = clip;
     this.clipInverse = clip.inverse;
@@ -550,14 +585,22 @@ export class DomRenderer {
       this.setClipPath(view, '');
       return;
     }
+    // A transform change or a clear invalidates the local path. The inverse
+    // ring also depends on the box, which can resize without any motion.
+    if (view.clipRevision === this.clipRevision && view.clipW === boxW && view.clipH === boxH) return;
     const path = localClipPath(this.clipPolygon, this.clipPolygonLength, this.clipInverse, a, b, c, d, e, f, boxW, boxH);
-    if (path !== undefined) this.setClipPath(view, path);
+    if (path === undefined) return;
+    this.setClipPath(view, path);
+    view.clipRevision = this.clipRevision;
+    view.clipW = boxW;
+    view.clipH = boxH;
   }
 
   private setClipPath(view: SlotView, clipPath: string): void {
     if (view.clipPath === clipPath) return;
-    view.clipPath = clipPath;
     view.el.style.clipPath = clipPath;
+    view.clipPath = clipPath;
+    if (!clipPath) view.clipRevision = -1;
     this.clipWriteCount++;
   }
 
@@ -571,8 +614,8 @@ export class DomRenderer {
     // exactly what was there. Reading `.style` is CSSOM, not a layout read.
     if (this.rootClipSaved === null) this.rootClipSaved = this.root.style.clipPath;
     if (this.rootClipWritten === clipPath) return;
-    this.rootClipWritten = clipPath;
     this.root.style.clipPath = clipPath;
+    this.rootClipWritten = clipPath;
     this.clipWriteCount++;
   }
 
@@ -581,6 +624,7 @@ export class DomRenderer {
     this.root.style.clipPath = this.rootClipSaved;
     this.rootClipSaved = null;
     this.rootClipWritten = '';
+    this.rootClipRevision = -1;
     this.clipWriteCount++;
   }
 
@@ -588,8 +632,9 @@ export class DomRenderer {
 
   private setTransform(view: SlotView, transform: string): void {
     if (view.transform !== transform) {
-      view.transform = transform;
       view.el.style.transform = transform;
+      view.transform = transform;
+      view.clipRevision = -1;
     }
   }
 
@@ -609,8 +654,8 @@ export class DomRenderer {
 
   private hide(view: SlotView): void {
     if (view.visible) {
-      view.visible = false;
       view.el.style.display = 'none';
+      view.visible = false;
     }
     // A hidden element keeps no clip-path: one left behind would sit there
     // stale until the slot draws again, and "nothing is clipped" has to be
