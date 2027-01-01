@@ -82,9 +82,15 @@ for (const backend of ['canvas2d', 'webgl'] as const) {
         const live = (gpu?.liveTextureCount ?? 0) - before;
         renderer.dispose();
         renderer.dispose();
+        const disposed = (gpu?.liveTextureCount ?? 0) - before;
+        const detached = !renderer.canvas.isConnected;
         renderer.render({ order: [slot] });
-        return { red, repeat, blue, straight, restored, live, after: (gpu?.liveTextureCount ?? 0) - before,
-          draws: renderer.drawCalls, connected: renderer.canvas.isConnected };
+        const after = (gpu?.liveTextureCount ?? 0) - before;
+        const draws = renderer.drawCalls;
+        const connected = renderer.canvas.isConnected;
+        renderer.dispose();
+        const cleaned = (gpu?.liveTextureCount ?? 0) - before;
+        return { red, repeat, blue, straight, restored, live, disposed, detached, after, draws, connected, cleaned };
       } finally { renderer.dispose(); assets.dispose(); }
     }, { backend, modelUrl: model('overscan'), stage: STAGE });
     const { red, repeat, blue, straight, restored } = result;
@@ -96,7 +102,8 @@ for (const backend of ['canvas2d', 'webgl'] as const) {
     expect(straight.a).toBe(blue.a);
     expect(restored).toEqual(blue);
     expect([red, blue, straight].map(row => row.reused)).toEqual([0, 0, 0]);
-    expect([result.live, result.after, result.draws, result.connected]).toEqual([Number(backend === 'webgl'), 0, 0, false]);
+    expect([result.live, result.disposed, result.detached, result.after, result.draws, result.connected, result.cleaned])
+      .toEqual([Number(backend === 'webgl'), 0, true, Number(backend === 'webgl'), 1, false, 0]);
   });
 }
 
