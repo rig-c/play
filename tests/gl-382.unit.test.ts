@@ -261,6 +261,19 @@ test('empty frame runs are skipped, and retain/get honour context loss before th
   assert.equal(gpu.liveTextureCount, 0);
 });
 
+test('replacing gpu.stats still receives pass and piece counts on the next flush', async () => {
+  const { gpu, mesh, frame } = await setup();
+  gpu.stats = { jobs: 0, passes: 0, pieces: 0, tiledJobs: 0 };
+  assert.equal(gpu.flush([mesh]), null);
+  assert.equal(gpu.stats.passes, 1);
+  assert.equal(gpu.stats.pieces, 1);
+
+  gpu.stats = { jobs: 0, passes: 0, pieces: 0, tiledJobs: 0 };
+  assert.equal(gpu.flushFrame(frame), null);
+  assert.equal(gpu.stats.passes, 1);
+  assert.equal(gpu.stats.pieces, 1);
+});
+
 test('compile, link, and pipeline failures clean up shaders and programs', async () => {
   const { link, compile } = await import('../src/mesh-gl-blitter/programs.js');
   const { createPipeline } = await import('../src/mesh-gl-blitter/pipeline.js');

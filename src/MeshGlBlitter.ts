@@ -329,6 +329,7 @@ class MeshGlBlitter {
     const { data, floats, firsts } = this.vertexData;
     if (!this.uploadVertices(data, floats)) return this.bufferFallback();
 
+    this.meshPass.stats = this.stats;
     const complete = meshPasses(this.meshPass, pieces, firsts, jobs);
     return complete ? null : this.bufferFallback();
   }
@@ -477,6 +478,7 @@ class MeshGlBlitter {
     const floats = frameFloats(job.data, job.stride, job.runs);
     if (floats < 0 || !this.uploadVertices(job.data, floats)) return this.bufferFallback();
 
+    this.framePass.stats = this.stats;
     const complete = framePasses(this.framePass, pieces, bufH, job);
     return complete ? null : this.bufferFallback();
   }
