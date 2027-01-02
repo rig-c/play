@@ -62,8 +62,9 @@ export function bonesForEase(
     let from: number | null;
     const eased = previous?.bones.get(bone);
     if (previous !== null && eased !== undefined) {
-      // Mid-ease: what it shows now. At u = 0 that is the previous start, the clip's value included.
-      from = previous.elapsed > 0 ? easeLocal(previous, eased.from, eased.to, previous.clip.get(bone) as number) : eased.from;
+      // Mid-ease: what it shows now. At u = 0 (or before clip was captured) that is the previous start.
+      const clip = previous.clip.get(bone);
+      from = previous.elapsed > 0 && clip !== undefined ? easeLocal(previous, eased.from, eased.to, clip) : eased.from;
     } else {
       from = before?.get(bone) ?? null;
     }

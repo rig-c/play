@@ -99,11 +99,13 @@ export interface PlayerState {
   readonly setList: readonly RigSet[];
   readonly setsByName: ReadonlyMap<string, RigSet>;
   activeList: readonly RigSet[];
+  activeSetNames: readonly string[];
   activeSet: RigSet | null;
   readonly touchedSets: Map<string, ReadonlySet<string>>;
   drawnPose: ReadonlyMap<string, number> | null;
   easing: SetEase | null;
   lastStep: number;
+  carryPlant: boolean;
   easePlant: 'swap-at-0' | 'overshoot' | null;
   adjustFn: BoneAdjust | null;
   readonly physicsPatches: Map<string, PhysicsParameterPatch>;
@@ -119,7 +121,6 @@ export interface PlayerState {
   entry(track?: number): TrackEntry | null;
   compose(): LiveTracks;
   setRawPose(raw: RawPose, set?: RigSet | null): void;
-  requirePhysicsTrack(operation: string, name: string): LiveTrack | LiveTracks;
   readParameters(live: LiveTrack | LiveTracks): ReadonlyMap<string, PhysicsParameterRead>;
   applyPhysicsParameters(live: LiveTrack | LiveTracks): void;
   initializeSingle(live: LiveTrack): RawPose;
@@ -135,14 +136,9 @@ export interface PlayerState {
   stepTo(time: number): void;
   replaySteps(stepper: LiveTrack | LiveTracks, time: number, step: (dt: number) => void): void;
   readonly activeSets: readonly string[];
-  namedSet(name: string): RigSet;
-  reposeDrawn(): void;
   drawnSetup(): RawPose;
-  touched(set: RigSet): ReadonlySet<string>;
-  handOverPhysics(changed: ReadonlySet<string>, mode: 'carry' | 'reset'): void;
   shownSet(): RigSet | null;
   easedLocal(easing: SetEase, from: number | null, to: number | null, clip: number): number;
-  startEase(duration: number, shownBefore: RigSet | null, drawn: Readonly<Record<string, number>> | undefined, physics: 'carry' | 'reset' | undefined): boolean;
   swapsNow(u: number, next: number): boolean;
   advanceEase(easing: SetEase, step: number): void;
   activate(sets: readonly RigSet[], physics?: 'carry' | 'reset', ease?: number): void;

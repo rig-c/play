@@ -5,13 +5,15 @@ import { poseWithDrawnLocals, applySetToPose, assertDisjoint, composeSets, creat
 
 import type { PlayerState, SetActivationOptions } from './state.js';
 
+const EMPTY_SET_NAMES: readonly string[] = Object.freeze([]);
+
 export function setSet(player: PlayerState, name: string | null, options?: SetActivationOptions): void {
   if (player.setList.length === 0) {
     throw new Error(`cannot setSet(${JSON.stringify(name)}): this model has no sets.json`);
   }
   const physics = setPhysicsOption('setSet', options);
   const ease = setEaseOption('setSet', options);
-  player.activate(name === null ? [] : [player.namedSet(name)], physics, ease);
+  player.activate(name === null ? [] : [namedSet(player, name)], physics, ease);
 }
 
 export function setSets(player: PlayerState, names: readonly string[], options?: SetActivationOptions): void {
@@ -20,7 +22,7 @@ export function setSets(player: PlayerState, names: readonly string[], options?:
   }
   const physics = setPhysicsOption('setSets', options);
   const ease = setEaseOption('setSets', options);
-  const sets = names.map((name) => player.namedSet(name));
+  const sets = names.map((name) => namedSet(player, name));
   for (let i = 0; i < sets.length; i++) {
     for (let j = 0; j < i; j++) {
       if (sets[i] === sets[j]) throw new Error(`set ${JSON.stringify(sets[i].name)} is named twice in setSets`);
@@ -35,7 +37,7 @@ export function addSet(player: PlayerState, name: string, options?: SetActivatio
   }
   const physics = setPhysicsOption('addSet', options);
   const ease = setEaseOption('addSet', options);
-  const found = player.namedSet(name);
+  const found = namedSet(player, name);
   if (player.activeList.includes(found)) return;
   player.activate([...player.activeList, found], physics, ease);
 }
@@ -46,7 +48,7 @@ export function removeSet(player: PlayerState, name: string, options?: SetActiva
   }
   const physics = setPhysicsOption('removeSet', options);
   const ease = setEaseOption('removeSet', options);
-  const found = player.namedSet(name);
+  const found = namedSet(player, name);
   if (!player.activeList.includes(found)) return;
   player.activate(player.activeList.filter((s) => s !== found), physics, ease);
 }
@@ -86,10 +88,18 @@ export function startEase(player: PlayerState, duration: number, shownBefore: Ri
     (ease, from, to, clip) => player.easedLocal(ease, from, to, clip));
   if (easing === null) return false;
   if (player.easePlant === 'swap-at-0' || player.swapsNow(0, player.lastStep / duration)) easing.swapped = true;
+  const prevEasing = player.easing;
+  const prevDrawn = player.drawnPose;
   player.easing = easing;
   player.drawnPose = after;
-  if (physics === 'reset') player.handOverPhysics(new Set(easing.bones.keys()), 'reset');
-  player.reposeDrawn();
+  try {
+    if (physics === 'reset') handOverPhysics(player, new Set(easing.bones.keys()), 'reset', player.carryPlant);
+    reposeDrawn(player);
+  } catch (error) {
+    player.easing = prevEasing;
+    player.drawnPose = prevDrawn;
+    throw error;
+  }
   return true;
 }
 
@@ -97,19 +107,21 @@ export function advanceEase(player: PlayerState, easing: SetEase, step: number):
   easing.elapsed += step;
   if (easing.elapsed >= easing.duration) player.easing = null;
   else if (!easing.swapped && player.swapsNow(easing.elapsed / easing.duration, (easing.elapsed + step) / easing.duration)) easing.swapped = true;
-  if (easing.physics === 'carry') player.handOverPhysics(new Set(easing.bones.keys()), 'carry');
+  if (easing.physics === 'carry') handOverPhysics(player, new Set(easing.bones.keys()), 'carry', player.carryPlant);
 }
 
 export function activate(player: PlayerState, sets: readonly RigSet[], physics?: 'carry' | 'reset', ease = 0): void {
+  if (player.liveDisposed) return;
   player.oracle('attachment sets');
-  assertDisjoint(sets, set => player.touched(set));
+  assertDisjoint(sets, set => touched(player, set));
   const drawnBefore = player.activeSet?.drawn;
   const shownBefore = player.shownSet();
   player.activeList = player.setList.filter((s) => sets.includes(s));
+  player.activeSetNames = player.activeList.length === 0 ? EMPTY_SET_NAMES : Object.freeze(player.activeList.map((s) => s.name));
   player.activeSet = composeSets(player.activeList);
   player.clearSeekCache();
   const drawn = player.activeSet?.drawn;
-  if (ease > 0 && player.startEase(ease, shownBefore, drawn, physics)) return;
+  if (ease > 0 && startEase(player, ease, shownBefore, drawn, physics)) return;
   const easing = player.easing;
   if (easing !== null) {
     // An instant call during an ease lands every eased bone at once, from what it shows.
@@ -118,15 +130,15 @@ export function activate(player: PlayerState, sets: readonly RigSet[], physics?:
     player.drawnPose = drawn === undefined ? null : drawnLocals(player.view, drawn);
     const changed = drawnChanged(posedBefore, player.drawnPose);
     for (const bone of easing.bones.keys()) changed.add(bone);
-    if (physics !== undefined) player.handOverPhysics(changed, physics);
-    player.reposeDrawn();
+    if (physics !== undefined) handOverPhysics(player, changed, physics, player.carryPlant);
+    reposeDrawn(player);
     return;
   }
   if (drawn !== drawnBefore && !(drawn === undefined && drawnBefore === undefined)) {
     const posedBefore = player.drawnPose;
     player.drawnPose = drawn === undefined ? null : drawnLocals(player.view, drawn);
-    if (physics !== undefined) player.handOverPhysics(drawnChanged(posedBefore, player.drawnPose), physics);
-    player.reposeDrawn();
+    if (physics !== undefined) handOverPhysics(player, drawnChanged(posedBefore, player.drawnPose), physics, player.carryPlant);
+    reposeDrawn(player);
     return;
   }
   const base = player.rawPose ?? (player.setup ?? (player.setup = poseRawSetup(player.view)));

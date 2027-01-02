@@ -13,11 +13,12 @@ export function snapshot(player: PlayerState, slots?: SlotFilter | null): PosedF
   const draws = slots === undefined ? player.draws : slots === null ? drawEverySlot : typeof slots === 'function' ? slots : predicateOf(slots);
   const frames = player.runtimeFrames;
   if (frames) refresh(player, frames);
+  const generation = player.poseGeneration;
 
   // A colour accessor can re-enter and change the pose or filter during
   // refresh. Preserve the original selection over the resulting pose.
   let frame: PosedFrame;
-  if (frames && frames === player.runtimeFrames && frames.live.generation === player.poseGeneration &&
+  if (frames && frames === player.runtimeFrames && frames.live.generation === generation &&
       slots === undefined && player.draws === draws && typeof player.slotFilter !== 'function' && frames.pose.clipping === null) {
     frame = { order: frames.renderFrame.order.map(copyUnclipped) };
   } else if (player.runtimeFrames) {
@@ -26,6 +27,6 @@ export function snapshot(player: PlayerState, slots?: SlotFilter | null): PosedF
   } else {
     frame = player.pose === null ? { order: [] } : frameOf(player.source, player.pose, player.color, draws);
   }
-  Object.defineProperty(frame, 'generation', { value: player.poseGeneration, enumerable: false, configurable: true });
+  Object.defineProperty(frame, 'generation', { value: generation, enumerable: false, configurable: true });
   return frame;
 }

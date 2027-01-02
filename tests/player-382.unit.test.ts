@@ -286,3 +286,15 @@ test('liveFrame snapshots colour once per walk', () => {
   assert.equal(live.tint[firstDrawn.slotIndex * 4], 0.5);
   player.dispose();
 });
+
+test('read-only environment query keeps the runtime poser active and activeSets stays frozen', () => {
+  const player = new RigPlayer(root, assets());
+  player.play('idle');
+  assert.equal(player.poser, 'runtime');
+  const env = player.environment();
+  assert.deepEqual(env.wind, [1, 0]);
+  assert.equal(player.poser, 'runtime');
+  assert.equal(Object.isFrozen(player.activeSets), true);
+  assert.strictEqual(player.activeSets, player.slotIdentity().sets);
+  player.dispose();
+});

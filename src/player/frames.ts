@@ -67,7 +67,7 @@ export function slotIdentity(player: PlayerState): SlotIdentitySnapshot {
   const snapshot: SlotIdentitySnapshot = Object.freeze({
     generation: player.poseGeneration,
     set: player.set,
-    sets: Object.freeze(player.activeSets),
+    sets: player.activeSets,
     skin: player.skinName ?? null,
     slots: Object.freeze(slots),
   });
