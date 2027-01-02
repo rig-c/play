@@ -24,6 +24,16 @@ export interface PassContext {
   placePiece(piece: Piece, width: number, height: number, bufH: number, scale: WebGLUniformLocation, origin: WebGLUniformLocation): void;
 }
 
+const blitContexts = new WeakMap<HTMLCanvasElement, CanvasRenderingContext2D>();
+
+function destination2d(canvas: HTMLCanvasElement): CanvasRenderingContext2D | null {
+  let ctx = blitContexts.get(canvas);
+  if (ctx !== undefined) return ctx;
+  const created = canvas.getContext('2d');
+  if (created) blitContexts.set(canvas, created);
+  return created;
+}
+
 export function meshPasses(
   context: PassContext & { cleared: Uint8Array }, pieces: Piece[], firsts: number[],
   jobs: (Target & Page & { triangles: ArrayLike<number> })[],
@@ -33,17 +43,18 @@ export function meshPasses(
   else context.cleared.fill(0, 0, jobs.length);
   const cleared = context.cleared;
   const bufH = context.canvas.height;
+  let boundPage: HTMLImageElement | null = null;
+  let boundPma = false;
   let start = 0;
   while (start < pieces.length) {
     const pass = pieces[start].pass;
     let end = start;
     while (end < pieces.length && pieces[end].pass === pass) end++;
 
-    let boundPage: HTMLImageElement | null = null;
-    let boundPma = false;
     for (let k = start; k < end; k++) {
       const piece = pieces[k];
       const job = jobs[piece.job];
+      if (piece.tw === 0 || piece.th === 0 || job.triangles.length === 0) continue;
       if (job.page !== boundPage || job.pma !== boundPma) {
         const texture = context.textureFor(job.page, job.pma);
         if (!texture) return false;
@@ -65,7 +76,7 @@ export function meshPasses(
     for (let k = start; k < end; k++) {
       const piece = pieces[k];
       const job = jobs[piece.job];
-      const ctx = job.canvas.getContext('2d');
+      const ctx = destination2d(job.canvas);
       if (!ctx) continue;
       if (!cleared[piece.job]) {
         cleared[piece.job] = 1;
@@ -73,7 +84,7 @@ export function meshPasses(
         // Clear the full backing: the previous raster may have been larger.
         ctx.clearRect(0, 0, job.canvas.width, job.canvas.height);
       }
-      if (piece.tw > 0 && piece.th > 0) {
+      if (piece.tw > 0 && piece.th > 0 && job.triangles.length > 0) {
         ctx.drawImage(context.canvas, piece.bx, piece.by, piece.tw, piece.th, piece.tx, piece.ty, piece.tw, piece.th);
       }
     }
@@ -84,7 +95,7 @@ export function meshPasses(
   // A job that drew no piece (none on a context it could get) is still cleared.
   for (let i = 0; i < jobs.length; i++) {
     if (cleared[i]) continue;
-    const ctx = jobs[i].canvas.getContext('2d');
+    const ctx = destination2d(jobs[i].canvas);
     if (!ctx) continue;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, jobs[i].canvas.width, jobs[i].canvas.height);
@@ -98,7 +109,7 @@ export function framePasses(
   job: Target & { runs: (Page & { blend: BlendMode; first: number; count: number })[] },
 ): boolean {
   const { gl } = context;
-  const ctx = job.canvas.getContext('2d');
+  const ctx = destination2d(job.canvas);
   if (ctx) {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.globalAlpha = 1;
@@ -113,7 +124,9 @@ export function framePasses(
     let end = start;
     while (end < pieces.length && pieces[end].pass === pass) end++;
     for (let k = start; k < end; k++) {
-      context.placePiece(pieces[k], job.width, job.height, bufH, context.scale, context.origin);
+      const piece = pieces[k];
+      if (piece.tw === 0 || piece.th === 0) continue;
+      context.placePiece(piece, job.width, job.height, bufH, context.scale, context.origin);
       gl.clear(gl.COLOR_BUFFER_BIT);
       for (const run of job.runs) {
         if (run.count === 0) continue;
