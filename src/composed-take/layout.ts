@@ -16,16 +16,17 @@ export function measureLayout(
   surface: HTMLElement, dpr: number, stage: CanvasViewport, explicit: Point | undefined, layout?: Layout,
 ): Layout {
   const box = surface.getBoundingClientRect();
-  const cssWidth = box.width || stage.width;
-  const cssHeight = box.height || stage.height;
-  if (layout?.cssWidth === cssWidth && layout.cssHeight === cssHeight && layout.dpr === dpr) return layout;
-  const width = Math.ceil(cssWidth * dpr);
-  const height = Math.ceil(cssHeight * dpr);
+  const safeDpr = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+  const cssWidth = Number.isFinite(box.width) && box.width > 0 ? box.width : stage.width;
+  const cssHeight = Number.isFinite(box.height) && box.height > 0 ? box.height : stage.height;
+  if (layout?.cssWidth === cssWidth && layout.cssHeight === cssHeight && layout.dpr === safeDpr) return layout;
+  const width = Math.ceil(cssWidth * safeDpr);
+  const height = Math.ceil(cssHeight * safeDpr);
   const pixelRatio = width / stage.width;
   const native = [stage.x, stage.y, stage.width, stage.height].every(Number.isInteger)
     && stage.width * pixelRatio === width && stage.height * pixelRatio === height;
   const excursion = explicit ?? cameraLimits(cssWidth, cssHeight);
-  return { cssWidth, cssHeight, width, height, dpr, native, excursion };
+  return { cssWidth, cssHeight, width, height, dpr: safeDpr, native, excursion };
 }
 
 const DEFAULT_TRANSITION_MS = 120;

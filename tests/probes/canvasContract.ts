@@ -79,25 +79,32 @@ export async function canvasPmaStage(page: 'straight' | 'pma', backend: 'webgl' 
   const root = document.createElement('div');
   root.style.cssText = `position: absolute; left: ${PMA_STAGE.originX}px; top: ${PMA_STAGE.originY}px; transform-origin: 0 0; transform: scale(${PMA_STAGE.scale});`;
   stage.append(root);
-  const renderer = new CanvasRenderer(root, scene.pageImages);
-  renderer.backend = backend;
-  renderer.pixelRatio = (window.devicePixelRatio || 1) * PMA_STAGE.scale;
   const sources = new Set<CanvasImageSource>();
-  const ctx = renderer.canvas.getContext('2d');
-  if (!ctx) throw new Error('canvas renderer has no 2d context');
-  const drawImage = ctx.drawImage;
-  const draw = drawImage.bind(ctx);
-  if (backend === 'canvas2d') {
-    ctx.drawImage = (image: CanvasImageSource, ...coordinates: number[]): void => {
-      sources.add(image);
-      if (coordinates.length === 2) draw(image, coordinates[0], coordinates[1]);
-      else if (coordinates.length === 4) draw(image, coordinates[0], coordinates[1], coordinates[2], coordinates[3]);
-      else if (coordinates.length === 8) draw(image, coordinates[0], coordinates[1], coordinates[2], coordinates[3], coordinates[4], coordinates[5], coordinates[6], coordinates[7]);
-      else throw new Error(`drawImage received ${coordinates.length} coordinates`);
-    };
-  }
-  try { renderer.render(frame); } finally { ctx.drawImage = drawImage; }
+  const renderer = new CanvasRenderer(root, scene.pageImages);
   publicPmaRenderer = renderer;
+  try {
+    renderer.backend = backend;
+    renderer.pixelRatio = (window.devicePixelRatio || 1) * PMA_STAGE.scale;
+    const ctx = renderer.canvas.getContext('2d');
+    if (!ctx) throw new Error('canvas renderer has no 2d context');
+    const drawImage = ctx.drawImage;
+    const draw = drawImage.bind(ctx);
+    if (backend === 'canvas2d') {
+      ctx.drawImage = (image: CanvasImageSource, ...coordinates: number[]): void => {
+        sources.add(image);
+        if (coordinates.length === 2) draw(image, coordinates[0], coordinates[1]);
+        else if (coordinates.length === 4) draw(image, coordinates[0], coordinates[1], coordinates[2], coordinates[3]);
+        else if (coordinates.length === 8) draw(image, coordinates[0], coordinates[1], coordinates[2], coordinates[3], coordinates[4], coordinates[5], coordinates[6], coordinates[7]);
+        else throw new Error(`drawImage received ${coordinates.length} coordinates`);
+      };
+    }
+    try { renderer.render(frame); } finally { ctx.drawImage = drawImage; }
+  } catch (error) {
+    renderer.dispose();
+    publicPmaRenderer = null;
+    root.remove();
+    throw error;
+  }
   let sourceAudit: CanvasPmaStageResult['sourceAudit'] = null;
   if (backend === 'canvas2d') {
     // Independent of straightAlphaSource: read the PMA page through the

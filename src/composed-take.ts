@@ -204,15 +204,27 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
   let player: RigPlayer | undefined;
   let audit: CanvasRenderer | undefined;
   let releaseControls: (() => void) | undefined;
+  let stopped = false;
+  let frameId: number | undefined;
   let disposed = false;
   function dispose(): void {
     if (disposed) return;
     disposed = true;
-    releaseControls?.();
-    player?.dispose();
-    audit?.dispose();
-    mountedSurface?.remove();
-    assets.dispose();
+    stopped = true;
+    try {
+      releaseControls?.();
+    } finally {
+      try {
+        player?.dispose();
+      } finally {
+        try {
+          audit?.dispose();
+        } finally {
+          mountedSurface?.remove();
+          assets.dispose();
+        }
+      }
+    }
   }
   try {
     const doc = root.ownerDocument;
@@ -269,12 +281,15 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     let legacyLayoutPending = true;
     let drawingKeyed = initialView !== null;
     let refusal: ComposedTakeError | null = null;
-    let stopped = false;
-    let frameId: number | undefined;
-    const window = doc.defaultView!;
+    const defaultView = doc.defaultView;
+    if (!defaultView) throw new ComposedTakeError('COMPOSED_INVALID_CAMERA', 'root element has no defaultView');
+    const window: Window & typeof globalThis = defaultView;
     const origin = { x: stage.x, y: stageTop(stage) };
     const autoStart = options.autoStart !== false;
     let lastCameraAt = window.performance.now();
+    let canvasStyled = false;
+    let canvasHidden = false;
+    const backdropOrder: PosedSlot[] = [];
 
     function applyLegacyLayout(): void {
       const { native, width, height } = layout;
@@ -376,7 +391,11 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
         boundary = poser.slotIdentity().slots.find(slot => figureSlots.has(slot.slot))?.z ?? Infinity;
       }
       // Keep the prepared slots so the audit samples the same clip geometry as the display.
-      const order = frame.order.filter(slot => slot.z < boundary);
+      const order = backdropOrder;
+      order.length = 0;
+      for (const slot of frame.order) {
+        if (slot.z < boundary) order.push(slot);
+      }
       coverage.backend = renderer.backend;
       coverage.clipping = renderer.clipping;
       coverage.meshSourceRect = renderer.meshSourceRect;
@@ -428,8 +447,14 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       if (!namedInput && switching && mode === 'fixed') camera = target = NEUTRAL;
       offsets = displayed;
       if (namedInput && mode === 'parallax') handoff.painted();
-      canvas.style.visibility = '';
-      Object.assign(canvas.style, { width: '100%', height: '100%', transform: 'none', pointerEvents: 'auto' });
+      if (canvasHidden) {
+        canvas.style.visibility = '';
+        canvasHidden = false;
+      }
+      if (!canvasStyled) {
+        Object.assign(canvas.style, { width: '100%', height: '100%', transform: 'none', pointerEvents: 'auto' });
+        canvasStyled = true;
+      }
     }
 
     function select(next: CameraMode, switching: boolean, allowFallback: boolean): void {
@@ -458,6 +483,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
           drawMode(fixed.frame, fixed.backdrop, 'fixed', true, fixedView, named);
         } catch (fixedError) {
           canvas.style.visibility = 'hidden';
+          canvasHidden = true;
           if (fixedError instanceof ComposedTakeError && fixedError.code === 'COMPOSED_HOVER_HOLD_UNAVAILABLE') throw error;
           throw fixedError;
         }
@@ -471,9 +497,15 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
         select(mode, false, true);
       } catch (error) {
         if (error instanceof ComposedTakeError) refusal = error;
-        if (namedInput || drawingKeyed) canvas.style.visibility = 'hidden';
+        if (namedInput || drawingKeyed) {
+          canvas.style.visibility = 'hidden';
+          canvasHidden = true;
+        }
         stopped = true;
-        if (frameId !== undefined) window.cancelAnimationFrame(frameId);
+        if (frameId !== undefined) {
+          window.cancelAnimationFrame(frameId);
+          frameId = undefined;
+        }
         throw error;
       }
     }
@@ -488,7 +520,10 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       } catch (error) {
         if (error instanceof ComposedTakeError) refusal = error;
         if ((namedInput || drawingKeyed) && next === 'fixed'
-          && (!(error instanceof ComposedTakeError) || error.code !== 'COMPOSED_HOVER_HOLD_UNAVAILABLE')) canvas.style.visibility = 'hidden';
+          && (!(error instanceof ComposedTakeError) || error.code !== 'COMPOSED_HOVER_HOLD_UNAVAILABLE')) {
+          canvas.style.visibility = 'hidden';
+          canvasHidden = true;
+        }
         throw error;
       }
     }
@@ -500,6 +535,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     }
 
     function syncCamera(now: number): void {
+      if (!Number.isFinite(now)) return;
       const next = Math.max(lastCameraAt, now);
       advanceCamera((next - lastCameraAt) / 1000);
       lastCameraAt = next;
@@ -543,7 +579,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       }
       if (!Number.isFinite(event.clientX) || (!phaseEnabled && !Number.isFinite(event.clientY))) return;
       const box = surface.getBoundingClientRect();
-      if (!(box.width > 0 && box.height > 0)) return;
+      if (!Number.isFinite(box.left) || !Number.isFinite(box.top) || !(box.width > 0 && box.height > 0)) return;
       if (namedInput || scene.clock) {
         if (namedInput && autoStart) syncCamera(window.performance.now());
         if (hover === undefined) {
@@ -572,7 +608,10 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     };
     let observer: ResizeObserver | undefined;
     releaseControls = () => {
-      if (frameId !== undefined) window.cancelAnimationFrame(frameId);
+      if (frameId !== undefined) {
+        window.cancelAnimationFrame(frameId);
+        frameId = undefined;
+      }
       observer?.disconnect();
       root.removeEventListener('pointermove', aim, true);
       root.removeEventListener('pointerleave', recenter, true);
@@ -590,7 +629,16 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     root.addEventListener('lostpointercapture', hoverLost, true);
     window.addEventListener('blur', leave);
     observer = new ResizeObserver(() => {
-      try { render(); } catch (error) { if (!(error instanceof ComposedTakeError)) throw error; }
+      try { render(); } catch (error) {
+        if (!(error instanceof ComposedTakeError)) {
+          stopped = true;
+          if (frameId !== undefined) {
+            window.cancelAnimationFrame(frameId);
+            frameId = undefined;
+          }
+          throw error;
+        }
+      }
     });
     observer.observe(surface);
 
@@ -599,6 +647,10 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       lastCameraAt = last;
       frameId = window.requestAnimationFrame(function tick(now) {
         if (disposed || stopped) return;
+        if (!Number.isFinite(now)) {
+          frameId = window.requestAnimationFrame(tick);
+          return;
+        }
         const elapsed = Math.max(0, (now - last) / 1000);
         last = now;
         if (namedInput) {

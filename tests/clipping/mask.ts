@@ -1,5 +1,5 @@
 import { type Page } from '@playwright/test';
-import type { ClipCapture } from '../harness';
+import type { ClipCapture } from '../probes/clipping';
 import { measureMask } from './mask-page';
 import type { MaskMetrics } from './mask-types';
 

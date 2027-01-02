@@ -308,8 +308,8 @@ export async function cutRuleStage(options: CutRuleStageOptions): Promise<CutRul
   stage.append(root);
 
   const renderer = new DomRenderer(root, cut.images, pageImages);
-  renderer.render(rigidOnly(frameAt(source.assets, options.animation, options.time)));
   cutRuleLive = { renderer, release: cut.release };
+  renderer.render(rigidOnly(frameAt(source.assets, options.animation, options.time)));
 
   const images = [...root.querySelectorAll('img')];
   // The bitmap is the whole point, and naturalWidth is 0 until it decodes.

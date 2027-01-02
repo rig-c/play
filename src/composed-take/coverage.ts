@@ -96,6 +96,7 @@ export function sweptQuad(
     const dx = xs[next] - x;
     const dy = ys[next] - ys[i];
     const length = Math.hypot(dx, dy);
+    if (!(length > 0)) return () => NaN;
     return (px: number, py: number) => (dx * (py - ys[i]) - dy * (px - x)) / length;
   });
   const winding = Math.sign(distances[0](xs[2], ys[2]));
