@@ -1,7 +1,7 @@
 import { writeFileSync } from 'node:fs';
 
 import { type Page, test } from '@playwright/test';
-import type { ClipCapture } from '../harness';
+import type { ClipCapture } from '../probes/clipping';
 import { CHANNEL_TOLERANCE, RIM_PX, type MaskMetrics } from './mask';
 
 export async function report(

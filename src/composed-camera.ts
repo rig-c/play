@@ -9,7 +9,7 @@ const TIME_CONSTANT = 0.12; // seconds
 const NEUTRAL_THRESHOLD = 0.00001; // normalized, under 0.001 CSS px at the camera limit
 
 export function pointerTarget(clientX: number, clientY: number, viewport: DOMRectReadOnly): Point {
-  const clamp = (value: number) => Math.max(-1, Math.min(1, value));
+  const clamp = (value: number) => Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0;
   return {
     x: clamp(2 * (clientX - viewport.left) / viewport.width - 1),
     y: clamp(1 - 2 * (clientY - viewport.top) / viewport.height),

@@ -270,3 +270,48 @@ test('disposing in a playback callback ends the current animation frame', async 
     }
   });
 });
+
+test('nonfinite animation frame timestamps do not poison playback or easing', async () => {
+  await withMountEnvironment(async ({ root, tick }) => {
+    const take = await mountComposedTake(root, mountOptions());
+    try {
+      tick(NaN);
+      const before = take.player.time;
+      tick(20);
+      assert.ok(Number.isFinite(take.player.time));
+      assert.ok(take.player.time > before);
+    } finally {
+      take.dispose();
+    }
+  });
+});
+
+test('measureLayout, sweepAt, and pointerTarget tolerate invalid numeric inputs', async () => {
+  const { measureLayout } = await import('../src/composed-take/layout.js');
+  const { motionInput } = await import('../src/composed-take/motion.js');
+  const { pointerTarget, createCameraHandoff } = await import('../src/composed-camera.js');
+  const surface = { getBoundingClientRect: () => ({ width: -10, height: Infinity }) } as unknown as HTMLElement;
+  const layout = measureLayout(surface, NaN, stage, undefined);
+  assert.deepEqual([layout.cssWidth, layout.cssHeight, layout.dpr, layout.width, layout.height], [128, 128, 1, 128, 128]);
+  const handoff = createCameraHandoff(0.12);
+  const input = motionInput('parallax', 'parallax', { x: 0, y: 0 }, { x: 4, y: 4 }, handoff, NaN, 4, { x: 10, y: 5 });
+  assert.deepEqual(input.sweep, { x: 0, y: 0 });
+  const target = pointerTarget(50, 50, { left: NaN, top: Infinity, width: 100, height: 100 } as DOMRectReadOnly);
+  assert.deepEqual(target, { x: 0, y: 0 });
+});
+
+test('dispose continues cleaning up remaining resources when player.dispose throws', async () => {
+  await withMountEnvironment(async ({ root, children, listenerCount, observed, frames }) => {
+    const take = await mountComposedTake(root, mountOptions());
+    const originalDispose = take.player.dispose.bind(take.player);
+    take.player.dispose = () => {
+      originalDispose();
+      throw new Error('player dispose failure');
+    };
+    assert.throws(() => take.dispose(), /player dispose failure/);
+    assert.equal(children.size, 0);
+    assert.equal(listenerCount(), 0);
+    assert.equal(observed.size, 0);
+    assert.equal(frames.size, 0);
+  });
+});

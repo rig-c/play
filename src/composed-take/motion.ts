@@ -57,7 +57,8 @@ export function plateEnvelope(baked: Range, pointer: Point, sweep: Point, mode: 
 }
 
 function sweepAt(time: number, period: number | undefined, limit: Point): Point {
-  const phase = period === undefined ? 0 : Math.sin(2 * Math.PI * ((time % period) / period));
+  if (period === undefined || !Number.isFinite(time)) return NEUTRAL;
+  const phase = Math.sin(2 * Math.PI * ((time % period) / period));
   return { x: limit.x * phase, y: limit.y * phase };
 }
 

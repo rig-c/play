@@ -1,4 +1,4 @@
-import type { ClipCapture } from '../harness';
+import type { ClipCapture } from '../probes/clipping';
 
 export interface MaskInput {
   aB64: string;

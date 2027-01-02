@@ -249,98 +249,121 @@ export async function regionLoadingProbe(): Promise<RegionLoadingProbeResult> {
 
   const noneLoad = await trackObjectUrls(() => loadModel({ modelUrl: LOADER_RIG, regions: 'none' }));
   const none = noneLoad.result;
-  let domRefusal = '';
+  let canvasPlayer: RigPlayer | undefined;
+  let noneDisposed = false;
+  let domPlayer: RigPlayer | undefined;
+  let blobAssets: Awaited<ReturnType<typeof loadModel>> | undefined;
+  let data: Awaited<ReturnType<typeof loadModel>> | undefined;
+  let dataDisposed = false;
   try {
-    new RigPlayer(root, none);
-  } catch (error) {
-    domRefusal = error instanceof Error ? error.message : String(error);
-  }
-  const canvasPlayer = new RigPlayer(root, none, { mode: 'canvas' });
-  canvasPlayer.play(none.animations[0].name);
-  canvasPlayer.seek(1.2);
-  canvasPlayer.draw();
-  const canvasElements = root.querySelectorAll('canvas').length;
-  const canvasRenderer = canvasPlayer.renderer as CanvasRenderer;
-  const canvasDrew = canvasRenderer.blits > 0 || canvasRenderer.drawCalls > 0;
-  let switchRefusal = '';
-  try {
-    canvasPlayer.mode = 'dom';
-  } catch (error) {
-    switchRefusal = error instanceof Error ? error.message : String(error);
-  }
-  const modeAfterSwitch = canvasPlayer.mode;
-  canvasPlayer.dispose();
-  const noneRelease = await trackObjectUrls(async () => none.dispose());
-
-  const blobAssets = await loadModel({ modelUrl: LOADER_RIG });
-  const dataLoad = await trackObjectUrls(() => loadModel({ modelUrl: LOADER_RIG, regions: 'data' }));
-  const data = dataLoad.result;
-  let dataUrls = 0;
-  let passThroughUrls = 0;
-  for (const image of data.regionImages.values()) {
-    if (image.url.startsWith('data:image/png')) dataUrls++;
-    else passThroughUrls++;
-  }
-  root.replaceChildren();
-  const domPlayer = new RigPlayer(root, data);
-  domPlayer.play(data.animations[0].name);
-  domPlayer.seek(1.2);
-  domPlayer.draw();
-  const imageCount = root.querySelectorAll('img').length;
-  domPlayer.dispose();
-
-  const decode = async (url: string): Promise<Uint8ClampedArray> => {
-    const image = await loadImage(url);
-    const canvas = document.createElement('canvas');
-    canvas.width = image.naturalWidth;
-    canvas.height = image.naturalHeight;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) throw new Error('no 2d context');
-    ctx.drawImage(image, 0, 0);
-    return ctx.getImageData(0, 0, canvas.width, canvas.height).data;
-  };
-  let pixelMismatches = 0;
-  let comparedRegions = 0;
-  for (const [name, image] of data.regionImages) {
-    const reference = blobAssets.regionImages.get(name);
-    if (!reference) continue;
-    const [a, b] = await Promise.all([decode(image.url), decode(reference.url)]);
-    comparedRegions++;
-    if (a.length !== b.length) {
-      pixelMismatches++;
-      continue;
+    let domRefusal = '';
+    try {
+      new RigPlayer(root, none);
+    } catch (error) {
+      domRefusal = error instanceof Error ? error.message : String(error);
     }
-    for (let i = 0; i < a.length; i++) {
-      if (a[i] !== b[i]) {
+    canvasPlayer = new RigPlayer(root, none, { mode: 'canvas' });
+    canvasPlayer.play(none.animations[0].name);
+    canvasPlayer.seek(1.2);
+    canvasPlayer.draw();
+    const canvasElements = root.querySelectorAll('canvas').length;
+    const canvasRenderer = canvasPlayer.renderer as CanvasRenderer;
+    const canvasDrew = canvasRenderer.blits > 0 || canvasRenderer.drawCalls > 0;
+    let switchRefusal = '';
+    try {
+      canvasPlayer.mode = 'dom';
+    } catch (error) {
+      switchRefusal = error instanceof Error ? error.message : String(error);
+    }
+    const modeAfterSwitch = canvasPlayer.mode;
+    canvasPlayer.dispose();
+    canvasPlayer = undefined;
+    const noneRelease = await trackObjectUrls(async () => {
+      none.dispose();
+      noneDisposed = true;
+    });
+
+    blobAssets = await loadModel({ modelUrl: LOADER_RIG });
+    const dataLoad = await trackObjectUrls(() => loadModel({ modelUrl: LOADER_RIG, regions: 'data' }));
+    data = dataLoad.result;
+    let dataUrls = 0;
+    let passThroughUrls = 0;
+    for (const image of data.regionImages.values()) {
+      if (image.url.startsWith('data:image/png')) dataUrls++;
+      else passThroughUrls++;
+    }
+    root.replaceChildren();
+    domPlayer = new RigPlayer(root, data);
+    domPlayer.play(data.animations[0].name);
+    domPlayer.seek(1.2);
+    domPlayer.draw();
+    const imageCount = root.querySelectorAll('img').length;
+    domPlayer.dispose();
+    domPlayer = undefined;
+
+    const decode = async (url: string): Promise<Uint8ClampedArray> => {
+      const image = await loadImage(url);
+      const canvas = document.createElement('canvas');
+      canvas.width = image.naturalWidth;
+      canvas.height = image.naturalHeight;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('no 2d context');
+      ctx.drawImage(image, 0, 0);
+      return ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    };
+    let pixelMismatches = 0;
+    let comparedRegions = 0;
+    for (const [name, image] of data.regionImages) {
+      const reference = blobAssets.regionImages.get(name);
+      if (!reference) continue;
+      const [a, b] = await Promise.all([decode(image.url), decode(reference.url)]);
+      comparedRegions++;
+      if (a.length !== b.length) {
         pixelMismatches++;
-        break;
+        continue;
+      }
+      for (let i = 0; i < a.length; i++) {
+        if (a[i] !== b[i]) {
+          pixelMismatches++;
+          break;
+        }
       }
     }
-  }
-  const dataRelease = await trackObjectUrls(async () => data.dispose());
-  blobAssets.dispose();
+    const dataRelease = await trackObjectUrls(async () => {
+      data!.dispose();
+      dataDisposed = true;
+    });
+    blobAssets.dispose();
+    blobAssets = undefined;
 
-  return {
-    none: {
-      regionCount: none.regionImages.size,
-      createdUrls: noneLoad.created.length,
-      pageCount: none.pageImages.size,
-      domRefusal,
-      canvasElements,
-      canvasDrew,
-      switchRefusal,
-      modeAfterSwitch,
-      revokedOnDispose: noneRelease.revoked.length,
-    },
-    data: {
-      regionCount: data.regionImages.size,
-      dataUrls,
-      passThroughUrls,
-      createdUrls: dataLoad.created.length,
-      imageCount,
-      pixelMismatches,
-      comparedRegions,
-      revokedOnDispose: dataRelease.revoked.length,
-    },
-  };
+    return {
+      none: {
+        regionCount: none.regionImages.size,
+        createdUrls: noneLoad.created.length,
+        pageCount: none.pageImages.size,
+        domRefusal,
+        canvasElements,
+        canvasDrew,
+        switchRefusal,
+        modeAfterSwitch,
+        revokedOnDispose: noneRelease.revoked.length,
+      },
+      data: {
+        regionCount: data.regionImages.size,
+        dataUrls,
+        passThroughUrls,
+        createdUrls: dataLoad.created.length,
+        imageCount,
+        pixelMismatches,
+        comparedRegions,
+        revokedOnDispose: dataRelease.revoked.length,
+      },
+    };
+  } finally {
+    canvasPlayer?.dispose();
+    domPlayer?.dispose();
+    if (!noneDisposed) none.dispose();
+    if (data && !dataDisposed) data.dispose();
+    blobAssets?.dispose();
+  }
 }

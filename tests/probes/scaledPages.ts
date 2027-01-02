@@ -276,39 +276,45 @@ export async function halfResRenderProbe(): Promise<HalfResRenderProbeResult> {
   async function run(resolvePage?: () => string): Promise<RigidBox[]> {
     const assets = await loadRig(RIGID_RIG, resolvePage ? { resolvePage } : {});
     const renderer = new DomRenderer(root, assets.regionImages, assets.pageImages);
-    renderer.render(rigidOnly(frameAt(assets, RIGID_POSE.animation, RIGID_POSE.time)));
+    try {
+      renderer.render(rigidOnly(frameAt(assets, RIGID_POSE.animation, RIGID_POSE.time)));
 
-    const images = [...root.querySelectorAll('img')];
-    // naturalWidth is 0 until the blob decodes, and it is half of the point.
-    await Promise.all(images.map((image) => image.decode().catch(() => {})));
-    const rootBox = root.getBoundingClientRect();
-    const round = (value: number): number => Math.round(value * 1000) / 1000;
-    const boxes = images.map((image) => {
-      const box = image.getBoundingClientRect();
-      return {
-        attrWidth: image.width,
-        attrHeight: image.height,
-        naturalWidth: image.naturalWidth,
-        naturalHeight: image.naturalHeight,
-        rect: {
-          x: round(box.x - rootBox.x),
-          y: round(box.y - rootBox.y),
-          width: round(box.width),
-          height: round(box.height),
-        },
-      };
-    });
-
-    renderer.dispose();
-    root.replaceChildren();
-    assets.dispose();
-    return boxes;
+      const images = [...root.querySelectorAll('img')];
+      // naturalWidth is 0 until the blob decodes, and it is half of the point.
+      await Promise.all(images.map((image) => image.decode().catch(() => {})));
+      const rootBox = root.getBoundingClientRect();
+      const round = (value: number): number => Math.round(value * 1000) / 1000;
+      return images.map((image) => {
+        const box = image.getBoundingClientRect();
+        return {
+          attrWidth: image.width,
+          attrHeight: image.height,
+          naturalWidth: image.naturalWidth,
+          naturalHeight: image.naturalHeight,
+          rect: {
+            x: round(box.x - rootBox.x),
+            y: round(box.y - rootBox.y),
+            width: round(box.width),
+            height: round(box.height),
+          },
+        };
+      });
+    } finally {
+      renderer.dispose();
+      root.replaceChildren();
+      assets.dispose();
+    }
   }
 
-  const full = await run();
-  const half = await run(() => halfPageUrl);
-  root.remove();
-  URL.revokeObjectURL(halfPageUrl);
+  let full: RigidBox[];
+  let half: RigidBox[];
+  try {
+    full = await run();
+    half = await run(() => halfPageUrl);
+  } finally {
+    root.remove();
+    URL.revokeObjectURL(halfPageUrl);
+  }
 
   const atlasPage = source.layout[0];
 
