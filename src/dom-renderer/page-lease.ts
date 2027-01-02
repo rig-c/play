@@ -11,7 +11,7 @@ export function retainPage(pages: Set<HTMLImageElement>, page: HTMLImageElement)
 }
 
 export function releasePages(pages: Set<HTMLImageElement> | null): void {
-  if (!pages) return;
+  if (!pages || !pages.size) return;
   const blitter = getMeshGlBlitter();
   if (blitter) for (const page of pages) blitter.release(page);
 }

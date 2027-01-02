@@ -8,6 +8,8 @@ export interface MeshBounds {
   minX: number; minY: number; w: number; h: number;
 }
 
+const LOG_1_25 = Math.log(1.25);
+
 export function rigidGeometry(
   corners: ArrayLike<number>, regionImage: { width: number; height: number }, pixelRatio: number,
   regionVertices: Float32Array, out: RigidGeometry,
@@ -36,7 +38,7 @@ export function rigidGeometry(
   // ×1.25 bands: at most 25% linear over-resolution, never undersampled,
   // and ordinary motion within a band reuses the same native cut raster.
   const effective = pixelRatio * Math.max(Math.hypot(a, b), Math.hypot(c, d));
-  const band = effective > 0 && effective < 1 ? 1.25 ** Math.ceil(Math.log(effective) / Math.log(1.25)) : 1;
+  const band = effective > 0 && effective < 1 ? 1.25 ** Math.ceil(Math.log(effective) / LOG_1_25) : 1;
   out.w = w; out.h = h;
   out.a = a; out.b = b; out.c = c; out.d = d;
   out.ulx = ulx; out.uly = uly; out.band = band;
@@ -45,11 +47,11 @@ export function rigidGeometry(
 
 export function meshGeometry(source: ArrayLike<number>, vertices: Float32Array, out: MeshBounds) {
   const count = source.length;
-  for (let v = 0; v < count; v++) vertices[v] = source[v];
-
-  // World bounds (in CSS coords: Y negated).
+  // World bounds (in CSS coords: Y negated) in a single pass.
   let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
   for (let v = 0; v < count; v += 2) {
+    vertices[v] = source[v];
+    vertices[v + 1] = source[v + 1];
     const x = vertices[v];
     const y = -vertices[v + 1];
     if (!Number.isFinite(x) || !Number.isFinite(y)) return null;

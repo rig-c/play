@@ -1,6 +1,5 @@
 import { drawSlots } from './dom-renderer/draw-slots.js';
 import { retainPage, releasePages } from './dom-renderer/page-lease.js';
-import { drawablePage } from './canvas-renderer/page.js';
 import { validTopology, fitsBacking } from './dom-renderer/mesh-input.js';
 import { meshGeometry, rigidGeometry } from './dom-renderer/geometry.js';
 import { rasterizeMesh2d } from './dom-renderer/mesh-raster.js';
@@ -14,7 +13,7 @@ import { defaultMeshSourceRect as canvasSourceRect, drawTexturedTriangle as rast
 import { ClipState } from './dom-renderer/clip-state.js';
 import { resetCounts, wholeClip } from './dom-renderer/frame.js';
 import { drawMesh, flushBatch } from './dom-renderer/mesh-batch.js';
-import { appendTintDefs, appendTintMatrix, applySlotStyle, pagePixelsChanged, slotView, type SlotKind, type SlotView } from './dom-renderer/slot-view.js';
+import { appendTintDefs, appendTintMatrix, applySlotStyle, pagePixelsChanged, releaseSlotElement, slotView, type SlotKind, type SlotView } from './dom-renderer/slot-view.js';
 
 /** Rasterizer used for the mesh (deform) tier. */
 export type MeshBackend = 'canvas2d' | 'webgl';
@@ -173,6 +172,8 @@ export class DomRenderer {
   private frameNumber = 0;
   private readonly pendingJobs: MeshBlitJob[] = [];
   private readonly pendingViews: SlotView[] = [];
+  /** Frame-local cache so shared pages read currentSrc/naturalWidth/naturalHeight once per render(). */
+  private readonly framePages = new Map<HTMLImageElement, { url: string; width: number; height: number }>();
   /**
    * Atlas page images this renderer has retained from the shared blitter,
    * one retain each. Allocated on the first webgl mesh job, so a renderer
@@ -296,6 +297,7 @@ export class DomRenderer {
       : this.meshBackend === 'webgl' ? meshGlUnavailableReason() : 'not-requested';
     const order = frame.order;
 
+    this.framePages.clear();
     try {
       const first = wholeClip(order, this.clipping);
       if (first) this.clipState.activateRoot(this, first, this.ensureScratchVertices);
@@ -314,6 +316,8 @@ export class DomRenderer {
       }
       this.clipState.releaseRoot(this);
       throw error;
+    } finally {
+      this.framePages.clear();
     }
   }
 
@@ -339,7 +343,7 @@ export class DomRenderer {
     // The root is the caller's element and outlives this renderer, so the
     // borrowed inline clip-path goes back before the slot elements go.
     this.clipState.dispose(this);
-    for (const view of this.views.values()) view.el.remove();
+    for (const view of this.views.values()) releaseSlotElement(view);
     this.views.clear();
     this.pendingJobs.length = this.pendingViews.length = 0;
     this.tintDefs?.remove();
@@ -359,7 +363,8 @@ export class DomRenderer {
         !(regionImage.width > 0 && Number.isFinite(regionImage.width)) ||
         !(regionImage.height > 0 && Number.isFinite(regionImage.height))) return null;
     const page = atlas?.image;
-    if (atlas && (!page?.complete || !(page.naturalWidth > 0 && page.naturalHeight > 0))) {
+    const meta = page?.complete ? this.pageMeta(page) : undefined;
+    if (atlas && (!meta || !(meta.width > 0 && meta.height > 0))) {
       const view = this.views.get(slot.slot);
       if (view?.kind === 'region-canvas') view.rasterUrl = null;
       return null;
@@ -370,7 +375,7 @@ export class DomRenderer {
     const { w, h, a, b, c, d, ulx, uly, band } = geometry;
     if (!Number.isFinite(a) || !Number.isFinite(b) || !Number.isFinite(c) || !Number.isFinite(d)) return null;
     const view = this.view(slot.slot, atlas ? 'region-canvas' : 'image');
-    const pageChanged = page && pagePixelsChanged(view, page);
+    const pageChanged = meta && pagePixelsChanged(view, meta.url, meta.width, meta.height);
     if (view.regionName !== slot.region || view.regionSource !== source || view.regionW !== w || view.regionH !== h ||
         pageChanged || (atlas && view.regionRatio !== band)) {
       // A failed cut or size write may already have changed the element.
@@ -409,8 +414,9 @@ export class DomRenderer {
   // --- deform tier ----------------------------------------------------------
 
   private renderMesh(slot: PosedMesh): SlotView | null {
-    const page = drawablePage(this.pages, slot.page);
-    if (!page) {
+    const page = this.pages.get(slot.page);
+    const meta = page?.complete ? this.pageMeta(page) : undefined;
+    if (!page || !meta || !(meta.width > 0 && meta.height > 0)) {
       const view = this.views.get(slot.slot);
       if (view?.kind === 'canvas') view.rasterUrl = null;
       return null;
@@ -424,11 +430,20 @@ export class DomRenderer {
     if (!bounds || !fitsBacking(bounds.w, bounds.h, this.pixelRatio)) return null;
 
     const view = this.view(slot.slot, 'canvas');
-    if (pagePixelsChanged(view, page)) view.meshBackendDrawn = '';
+    if (pagePixelsChanged(view, meta.url, meta.width, meta.height)) view.meshBackendDrawn = '';
     drawMesh(this, slot, page, view, vertices, bounds, this.pendingJobs, this.pendingViews,
       this.rasterizeMesh2d, this.retainPage, this.setTransform, this.applyClip);
     this.applyCommon(view, slot);
     return view;
+  }
+
+  private pageMeta(page: HTMLImageElement): { url: string; width: number; height: number } {
+    let meta = this.framePages.get(page);
+    if (meta === undefined) {
+      meta = { url: page.currentSrc || page.src, width: page.naturalWidth, height: page.naturalHeight };
+      this.framePages.set(page, meta);
+    }
+    return meta;
   }
 
   /**
