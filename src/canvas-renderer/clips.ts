@@ -1,5 +1,8 @@
 import { clipThrough, REGION_TRIANGLES } from '@rig-c/core/core';
 import type { PosedClip, PosedSlot } from '../posedFrame.js';
+import { drawablePage } from './page.js';
+
+const EMPTY_CLIP_INPUT: readonly number[] = [];
 
 type Point = { readonly x: number; readonly y: number };
 export const composedClips = new WeakMap<PosedSlot, { source: PosedSlot; shift: Point; origin: Point; scale: Point }>();
@@ -40,4 +43,29 @@ export function cutSlot(state: ClipState, slot: PosedSlot, clips: Map<PosedClip,
     return { vertices, uvs: slot.uvs, triangles };
   }
   return cut.clipped ? cut : { vertices, uvs: slot.uvs, triangles };
+}
+
+/** Counts distinct clips on a reused frame without allocating scratch arrays. */
+export function countReusedClips(
+  state: ClipState,
+  order: PosedSlot[],
+  pages: ReadonlyMap<string, HTMLImageElement>,
+  canvas2d: boolean,
+  seen: Map<PosedClip, boolean>,
+): void {
+  try {
+    for (const slot of order) {
+      const source = canvas2d ? composedClips.get(slot)?.source : undefined;
+      const clip = (source ?? slot).clip;
+      if (!clip || seen.has(clip) || !drawablePage(pages, slot.page)) continue;
+      seen.set(clip, true);
+      // Include the core's Float32 check for concave pieces without cutting triangles.
+      if (state.clipping && clip.polygon.length >= 6 && clip.polygon.length % 2 === 0 &&
+        clip.polygon.every(Number.isFinite) &&
+        clipThrough(clip, EMPTY_CLIP_INPUT, EMPTY_CLIP_INPUT, EMPTY_CLIP_INPUT) !== null) state.clipCount++;
+      else state.clipSkipCount++;
+    }
+  } finally {
+    seen.clear();
+  }
 }

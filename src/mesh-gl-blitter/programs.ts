@@ -76,13 +76,31 @@ export function link(gl: WebGLRenderingContext, compile: (type: number, source: 
   vertex: string, fragment: string): WebGLProgram {
   const program = gl.createProgram();
   if (!program) throw new Error('createProgram failed');
-  gl.attachShader(program, compile(gl.VERTEX_SHADER, vertex));
-  gl.attachShader(program, compile(gl.FRAGMENT_SHADER, fragment));
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-    throw new Error(`program link failed: ${gl.getProgramInfoLog(program)}`);
+  let vs: WebGLShader | null = null;
+  let fs: WebGLShader | null = null;
+  try {
+    vs = compile(gl.VERTEX_SHADER, vertex);
+    fs = compile(gl.FRAGMENT_SHADER, fragment);
+    gl.attachShader(program, vs);
+    gl.attachShader(program, fs);
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      throw new Error(`program link failed: ${gl.getProgramInfoLog(program)}`);
+    }
+    return program;
+  } catch (error) {
+    gl.deleteProgram(program);
+    throw error;
+  } finally {
+    if (vs) {
+      gl.detachShader(program, vs);
+      gl.deleteShader(vs);
+    }
+    if (fs) {
+      gl.detachShader(program, fs);
+      gl.deleteShader(fs);
+    }
   }
-  return program;
 }
 
 export function compile(gl: WebGLRenderingContext, type: number, source: string): WebGLShader {
@@ -91,7 +109,9 @@ export function compile(gl: WebGLRenderingContext, type: number, source: string)
   gl.shaderSource(shader, source);
   gl.compileShader(shader);
   if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-    throw new Error(`shader compile failed: ${gl.getShaderInfoLog(shader)}`);
+    const log = gl.getShaderInfoLog(shader);
+    gl.deleteShader(shader);
+    throw new Error(`shader compile failed: ${log}`);
   }
   return shader;
 }

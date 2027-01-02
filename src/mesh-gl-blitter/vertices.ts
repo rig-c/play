@@ -79,7 +79,8 @@ export function meshVertices(
   for (const job of jobs) floats += job.triangles.length * 4;
   if (floats * Float32Array.BYTES_PER_ELEMENT > MAX_VERTEX_BUFFER_BYTES) return false;
   if (data.length < floats) {
-    data = new Float32Array(1 << Math.ceil(Math.log2(floats)));
+    const maxFloats = MAX_VERTEX_BUFFER_BYTES / Float32Array.BYTES_PER_ELEMENT;
+    data = new Float32Array(Math.min(2 ** Math.ceil(Math.log2(floats)), maxFloats));
   }
   firsts.length = jobs.length;
   let f = 0;

@@ -116,6 +116,7 @@ export function framePasses(
       context.placePiece(pieces[k], job.width, job.height, bufH, context.scale, context.origin);
       gl.clear(gl.COLOR_BUFFER_BIT);
       for (const run of job.runs) {
+        if (run.count === 0) continue;
         if (run.page !== boundPage || run.pma !== boundPma) {
           const texture = context.textureFor(run.page, run.pma);
           if (!texture) return false;
