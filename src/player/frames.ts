@@ -52,7 +52,7 @@ export function liveFrame(player: PlayerState): LiveFrame {
 }
 
 export function slotIdentity(player: PlayerState): SlotIdentitySnapshot {
-  if (player.cachedIdentity !== null && player.cachedIdentityGen === player.poseGeneration) {
+  if (typeof player.slotFilter !== 'function' && player.cachedIdentity !== null && player.cachedIdentityGen === player.poseGeneration) {
     return player.cachedIdentity;
   }
   const setupPose = player.setup ?? (player.setup = poseRawSetup(player.view));

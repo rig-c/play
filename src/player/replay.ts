@@ -111,6 +111,12 @@ export function reopen(player: PlayerState): void {
 
 export function stepTo(player: PlayerState, time: number): void {
   const stepper = player.tracks ?? (player.track as LiveTrack);
-  player.replaySteps(stepper, time, (dt) => { player.rawPose = stepper.step(dt); });
-  if (player.rawPose !== null) player.setRawPose(player.rawPose);
+  const previous = player.rawPose;
+  let rawPose = previous;
+  player.replaySteps(stepper, time, (dt) => {
+    if (player.rawPose !== previous) return;
+    rawPose = stepper.step(dt);
+  });
+  if (player.rawPose !== previous || rawPose === null) return;
+  player.setRawPose(rawPose);
 }

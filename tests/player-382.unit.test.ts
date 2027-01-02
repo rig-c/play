@@ -207,3 +207,82 @@ test('double disposal ends borrowing and replay without disposing shared assets'
   shared.dispose();
   assert.equal(disposals, 1);
 });
+
+test('failing oracle play leaves animation metadata unchanged', () => {
+  const player = new RigPlayer(root, assets(), { poser: 'oracle' });
+  player.play('idle');
+  const before = player.entry()!;
+  assert.throws(() => player.play('no-such-animation'));
+  assert.equal(player.current, 'idle');
+  assert.equal(player.entry()?.animation, before.animation);
+  player.dispose();
+});
+
+test('runtime advance handles reentrant dispose and restores trackTime on thrown colour read', () => {
+  const throwing = new RigPlayer(root, assets());
+  throwing.play('idle');
+  assert.equal(throwing.poser, 'runtime');
+  let fail = true;
+  Object.defineProperty(throwing.color, '0', {
+    configurable: true,
+    get() {
+      if (fail) throw new Error('boom');
+      return 1;
+    },
+  });
+  const start = throwing.time;
+  assert.throws(() => throwing.advance(0.1), /boom/);
+  assert.equal(throwing.time, start);
+  fail = false;
+  throwing.advance(0.1);
+  assert.equal(throwing.time, start + 0.1);
+  throwing.dispose();
+
+  const disposing = new RigPlayer(root, assets());
+  disposing.play('idle');
+  let disposed = false;
+  Object.defineProperty(disposing.color, '0', {
+    configurable: true,
+    get() {
+      if (!disposed) {
+        disposed = true;
+        disposing.dispose();
+      }
+      return 1;
+    },
+  });
+  disposing.advance(0.1);
+  assert.equal(disposed, true);
+  assert.equal(disposing.current, null);
+});
+
+test('slotIdentity re-evaluates dynamic slot predicates without stale cache', () => {
+  const player = new RigPlayer(root, assets());
+  player.play('idle');
+  let allow = true;
+  player.slots = () => allow;
+  const first = player.slotIdentity();
+  assert.ok(first.slots.some(slot => slot.reason === null));
+  allow = false;
+  const second = player.slotIdentity();
+  assert.ok(second.slots.every(slot => slot.reason === 'hidden'));
+  player.dispose();
+});
+
+test('liveFrame snapshots colour once per walk', () => {
+  const player = new RigPlayer(root, assets());
+  player.play('idle');
+  let reads = 0;
+  Object.defineProperty(player.color, '0', {
+    configurable: true,
+    get() {
+      reads++;
+      return 0.5;
+    },
+  });
+  const live = player.liveFrame();
+  assert.equal(reads, 1);
+  const firstDrawn = live.attachments[live.drawOrder[0]];
+  assert.equal(live.tint[firstDrawn.slotIndex * 4], 0.5);
+  player.dispose();
+});
