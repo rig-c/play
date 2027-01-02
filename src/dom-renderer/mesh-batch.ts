@@ -25,7 +25,8 @@ export function drawMesh<T extends MeshState>(
   bounds: MeshBounds, jobs: MeshBlitJob[], views: SlotView[],
   raster: Raster<T>, retain: (this: T, page: HTMLImageElement) => void,
   transform: (this: T, view: SlotView, value: string) => void,
-  clip: (this: T, view: SlotView, ...matrix: number[]) => void,
+  clip: (this: T, view: SlotView, a: number, b: number, c: number, d: number,
+    e: number, f: number, boxW: number, boxH: number) => void,
 ): void {
   const { minX, minY, w, h } = bounds;
   const count = slot.vertices.length;
@@ -119,7 +120,8 @@ export function drawMesh<T extends MeshState>(
 export function flushBatch<T extends MeshState>(
   state: T, blitter: ReturnType<typeof getMeshGlBlitter>, jobs: MeshBlitJob[], views: SlotView[], raster: Raster<T>,
 ): void {
-  if (jobs.length) {
+  if (!jobs.length) return;
+  try {
     const reason = blitter ? blitter.flush(jobs) : state.meshBackendFallbackReason;
     if (reason !== null) {
       // Rasterize this batch on the 2d path so the frame stays complete;
@@ -141,6 +143,8 @@ export function flushBatch<T extends MeshState>(
         );
       }
     }
+  } finally {
+    // Always return lent job descriptors so a thrown flush/raster does not lose reuse.
     for (let i = 0; i < jobs.length; i++) views[i].meshJob = jobs[i];
     jobs.length = 0;
     views.length = 0;

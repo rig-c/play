@@ -11,8 +11,8 @@ import { type AtlasRegion, drawAtlasRegion, type PageSource, type RegionImage } 
 import { getMeshGlBlitter, meshGlUnavailableReason, type MeshBlitJob, type WebGLFallbackReason } from './MeshGlBlitter.js';
 import type { PosedClip, PosedFrame, PosedMesh, PosedRegion, PosedSlot } from './posedFrame.js';
 import { defaultMeshSourceRect as canvasSourceRect, drawTexturedTriangle as rasterizeTriangle, offsetTriangle as expandTriangle } from './dom-renderer/canvas-raster.js';
-import { copyClipToCss, localClipPath, rootClipPath } from './dom-renderer/clip-path.js';
-import { acceptClip, resetCounts, wholeClip } from './dom-renderer/frame.js';
+import { ClipState } from './dom-renderer/clip-state.js';
+import { resetCounts, wholeClip } from './dom-renderer/frame.js';
 import { drawMesh, flushBatch } from './dom-renderer/mesh-batch.js';
 import { appendTintDefs, appendTintMatrix, applySlotStyle, pagePixelsChanged, slotView, type SlotKind, type SlotView } from './dom-renderer/slot-view.js';
 
@@ -192,30 +192,11 @@ export class DomRenderer {
   /** @internal Only the view's signature buffer survives into a queued job. */
   private readonly boundsScratch = { minX: 0, minY: 0, w: 0, h: 0 };
   private tintDefs: SVGSVGElement | null = null;
-  /** The clip whose polygon is loaded in `clipPolygon`, if any. */
-  private clipActive: PosedClip | null = null;
-  /** The clips counted so far this frame, applied or skipped — one count each. */
-  private readonly clipsSeen = new Map<PosedClip, boolean>();
-  private clipInverse = false;
-  /** True while the active clip is served by one clip-path on the root. */
-  private clipOnRoot = false;
-  /** The active clip polygon in CSS space (Y already negated), flat x,y. */
-  private clipPolygon = new Float64Array(0);
-  private clipPolygonLength = 0;
-  /** @internal Tracks the copied coordinates, length and inverse flag across borrowed frames. */
-  private clipRevision = 0;
-  /** @internal */
-  private rootClipRevision = -1;
-  /**
-   * The root's inline `clip-path` before this renderer borrowed it; null means
-   * not borrowed. The root belongs to the caller, so the fast path gives back
-   * exactly the string it found.
-   */
-  private rootClipSaved: string | null = null;
-  /** @internal Inline priority belongs to the caller along with the value. */
-  private rootClipSavedPriority = '';
-  /** Last clip-path string written to the root, to skip no-op style writes. */
-  private rootClipWritten = '';
+  private readonly clipState: ClipState;
+  private readonly ensureScratchVertices = (count: number): Float32Array => {
+    if (this.scratchVertices.length < count) this.scratchVertices = new Float32Array(count);
+    return this.scratchVertices;
+  };
 
   /**
    * @param root Positioned element (e.g. position:absolute) that becomes the
@@ -234,7 +215,9 @@ export class DomRenderer {
     private readonly regionImages: ReadonlyMap<string, RegionImage>,
     private readonly pages: ReadonlyMap<string, HTMLImageElement> = new Map(),
     private readonly atlasRegions: ReadonlyMap<string, AtlasRegion> = new Map(),
-  ) {}
+  ) {
+    this.clipState = new ClipState(root);
+  }
 
   /**
    * Backing-store pixels currently allocated across the mesh canvases
@@ -305,9 +288,7 @@ export class DomRenderer {
   render(input: PosedFrame | LiveFrame): void {
     const frame = renderFrameOf(input);
     resetCounts(this);
-    this.clipActive = null;
-    this.clipOnRoot = false;
-    if (this.clipsSeen.size) this.clipsSeen.clear();
+    this.clipState.beginFrame();
     const stamp = ++this.frameNumber;
     const blitter = this.meshBackend === 'webgl' ? getMeshGlBlitter() : null;
     this.meshBackendActive = blitter ? 'webgl' : 'canvas2d';
@@ -317,21 +298,12 @@ export class DomRenderer {
 
     try {
       const first = wholeClip(order, this.clipping);
-      if (first) {
-        this.useClip(first);
-        if (this.clipActive) {
-          this.clipOnRoot = true;
-          if (this.rootClipSaved === null || this.rootClipRevision !== this.clipRevision) {
-            this.writeRootClip(this.rootClipPath());
-            this.rootClipRevision = this.clipRevision;
-          }
-        }
-      }
+      if (first) this.clipState.activateRoot(this, first, this.ensureScratchVertices);
 
-      drawSlots(this, order, stamp, this.views, this.clipOnRoot ? null : this.useClip,
+      drawSlots(this, order, stamp, this.views, this.clipState.onRoot ? null : this.useClip,
         this.renderRegion, this.renderMesh, this.hide);
       // Only a clip that covered the whole frame keeps the root's style.
-      if (!this.clipOnRoot) this.releaseRootClip();
+      if (!this.clipState.onRoot) this.clipState.releaseRoot(this);
       flushBatch(this, blitter, this.pendingJobs, this.pendingViews, this.rasterizeMesh2d);
     } catch (error) {
       // A raster can fail after recording its signature, even before the
@@ -340,7 +312,7 @@ export class DomRenderer {
       for (const view of this.views.values()) {
         if (view.kind === 'canvas') view.meshBackendDrawn = '';
       }
-      this.releaseRootClip();
+      this.clipState.releaseRoot(this);
       throw error;
     }
   }
@@ -366,12 +338,10 @@ export class DomRenderer {
   dispose(): void {
     // The root is the caller's element and outlives this renderer, so the
     // borrowed inline clip-path goes back before the slot elements go.
-    this.releaseRootClip();
+    this.clipState.dispose(this);
     for (const view of this.views.values()) view.el.remove();
     this.views.clear();
     this.pendingJobs.length = this.pendingViews.length = 0;
-    this.clipActive = null;
-    this.clipsSeen.clear();
     this.tintDefs?.remove();
     this.tintDefs = null;
     releasePages(this.glPages);
@@ -551,113 +521,19 @@ export class DomRenderer {
 
   // --- clipping tier ---------------------------------------------------------
 
-  /**
-   * Makes `clip` the clip in force for the slot about to be drawn, loading its
-   * polygon when it is not the one already loaded. Each clip object is counted
-   * once per frame — in clipCount when applied, in clipSkipCount when
-   * `clipping` is off or the polygon has fewer than three points (no clip is
-   * in force then, so the slot draws unclipped, as the runtime would).
-   *
-   * The polygon is the poser's world-space one, and the only things done to it
-   * here are the single-precision read the vertex paths share and the Y
-   * negation the rest of the renderer already applies. It is NOT convexified
-   * or triangulated the way the CPU clipper does — CSS `polygon()` takes a
-   * concave polygon directly, so the decomposition that exists to feed a
-   * triangle rasterizer has no job here.
-   */
   private useClip(clip: PosedClip | undefined): void {
-    if (clip && clip === this.clipActive) return;
-    if (!clip || !acceptClip(clip, this.clipsSeen, this)) {
-      this.clipActive = null;
-      return;
-    }
-    const count = clip.polygon.length;
-    const polygon = clip.polygon;
-    if (this.scratchVertices.length < count) this.scratchVertices = new Float32Array(count);
-    const world = this.scratchVertices;
-    for (let v = 0; v < count; v++) {
-      world[v] = polygon[v];
-      // Finite doubles can still overflow while rounding to the CSS-space input.
-      if (!Number.isFinite(world[v])) {
-        this.clipsSeen.set(clip, false);
-        this.clipActive = null;
-        this.clipCount--;
-        this.clipSkipCount++;
-        return;
-      }
-    }
-    if (this.clipPolygon.length < count) this.clipPolygon = new Float64Array(count);
-    const changed = copyClipToCss(world, this.clipPolygon, count);
-    if (changed || count !== this.clipPolygonLength || this.clipInverse !== clip.inverse) this.clipRevision++;
-    this.clipPolygonLength = count;
-    this.clipActive = clip;
-    this.clipInverse = clip.inverse;
+    this.clipState.use(this, clip, this.ensureScratchVertices);
   }
 
-  /**
-   * Writes (or clears) this element's clip-path. `a…f` is the element's own
-   * CSS transform, and the world polygon is carried through its INVERSE:
-   * clip-path is resolved in the element's local frame and then transformed
-   * along with the element, so the polygon has to arrive there already.
-   *
-   * `transform-origin` is `0 0` on every slot element (see view()), so the
-   * matrix maps local (0,0) to (e,f) with no origin term to undo, and
-   * `left/top: 0` puts the border box — clip-path's reference box — on that
-   * same local origin.
-   */
   private applyClip(
     view: SlotView, a: number, b: number, c: number, d: number,
     e: number, f: number, boxW: number, boxH: number,
   ): void {
-    if (!this.clipActive || this.clipOnRoot) {
-      this.setClipPath(view, '');
-      return;
-    }
-    // A transform change or a clear invalidates the local path. The inverse
-    // ring also depends on the box, which can resize without any motion.
-    if (view.clipRevision === this.clipRevision && view.clipW === boxW && view.clipH === boxH) return;
-    const path = localClipPath(this.clipPolygon, this.clipPolygonLength, this.clipInverse, a, b, c, d, e, f, boxW, boxH);
-    if (path === undefined) return;
-    this.setClipPath(view, path);
-    view.clipRevision = this.clipRevision;
-    view.clipW = boxW;
-    view.clipH = boxH;
+    this.clipState.apply(this, view, a, b, c, d, e, f, boxW, boxH);
   }
 
   private setClipPath(view: SlotView, clipPath: string): void {
-    if (view.clipPath === clipPath) return;
-    view.el.style.clipPath = clipPath;
-    view.clipPath = clipPath;
-    if (!clipPath) view.clipRevision = -1;
-    this.clipWriteCount++;
-  }
-
-  /** The active polygon in the root's own frame — no element transform. */
-  private rootClipPath(): string {
-    return rootClipPath(this.clipPolygon, this.clipPolygonLength);
-  }
-
-  private writeRootClip(clipPath: string): void {
-    // Borrow the caller's inline declaration once, including its priority.
-    const style = this.root.style;
-    if (this.rootClipSaved === null) {
-      this.rootClipSaved = style.clipPath;
-      this.rootClipSavedPriority = style.getPropertyPriority('clip-path');
-    }
-    if (this.rootClipWritten === clipPath) return;
-    style.setProperty('clip-path', clipPath, this.rootClipSavedPriority);
-    this.rootClipWritten = clipPath;
-    this.clipWriteCount++;
-  }
-
-  private releaseRootClip(): void {
-    if (this.rootClipSaved === null) return;
-    this.root.style.setProperty('clip-path', this.rootClipSaved, this.rootClipSavedPriority);
-    this.rootClipSaved = null;
-    this.rootClipSavedPriority = '';
-    this.rootClipWritten = '';
-    this.rootClipRevision = -1;
-    this.clipWriteCount++;
+    this.clipState.setPath(this, view, clipPath);
   }
 
   // --- shared plumbing -------------------------------------------------------

@@ -7,7 +7,7 @@ export function loadProfilePlugin(): Plugin {
     enforce: 'pre',
     transform(source, id) {
       if (id.split('?')[0].endsWith('/src/DomRenderer.ts') && !id.includes('/base.generated/')) {
-        const boundary = 'drawAtlasRegion(view.el as HTMLCanvasElement, atlas, band < 1 ? band : undefined);';
+        const boundary = 'drawAtlasRegion(view.el as HTMLCanvasElement, source, band < 1 ? band : undefined);';
         if (source.split(boundary).length !== 2) throw new Error('LOAD_PROFILE_BOUNDARY: rigid raster');
         return source.replace(boundary, `const __rigidStart = performance.now();
         ${boundary}

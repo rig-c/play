@@ -35,8 +35,9 @@ async function setup() {
     getParameter: (name: number): Int32Array | number => name === gl.MAX_VIEWPORT_DIMS ? new Int32Array([1024, 1024]) : 1024,
     createBuffer: () => ({}), bindBuffer: noop, enable: noop, clearColor: noop, activeTexture: noop,
     createProgram: () => { const program = {}; programs.push(program); return program; },
+    deleteProgram: noop,
     createShader: () => ({}), shaderSource: noop, compileShader: noop, getShaderParameter: () => true,
-    attachShader: noop, linkProgram: noop, getProgramParameter: () => true,
+    attachShader: noop, detachShader: noop, deleteShader: noop, linkProgram: noop, getProgramParameter: () => true,
     useProgram: (program: object) => { usedPrograms.push(program); },
     getUniformLocation: () => ({}), uniform1i: noop, getAttribLocation: (_program: object, name: string) => index[name],
     disableVertexAttribArray: (location: number) => { enabled.delete(location); },
@@ -247,4 +248,67 @@ test('frame stride changes update pointers without rebinding the same program', 
   assert.equal(usedPrograms.length, 3);
   assert.ok(usedPrograms[0] === programs[1] && usedPrograms[1] === programs[0] && usedPrograms[2] === programs[1]);
   assert.equal(calls.filter(call => call === 'draw').length, 5);
+});
+
+test('empty frame runs are skipped, and retain/get honour context loss before the event', async () => {
+  const { gpu, driver, calls, frame, mesh } = await setup();
+  const emptyRun = { ...frame, runs: [{ ...frame.runs[0], count: 0 }] };
+  assert.equal(gpu.flushFrame(emptyRun), null);
+  assert.ok(!calls.includes('draw'));
+
+  driver.lost = true;
+  gpu.retain(mesh.page);
+  assert.equal(gpu.liveTextureCount, 0);
+});
+
+test('compile, link, and pipeline failures clean up shaders and programs', async () => {
+  const { link, compile } = await import('../src/mesh-gl-blitter/programs.js');
+  const { createPipeline } = await import('../src/mesh-gl-blitter/pipeline.js');
+  const events: string[] = [];
+  const baseGl = () => ({
+    VERTEX_SHADER: 1,
+    FRAGMENT_SHADER: 2,
+    LINK_STATUS: 3,
+    COMPILE_STATUS: 4,
+    ARRAY_BUFFER: 5,
+    BLEND: 6,
+    SCISSOR_TEST: 7,
+    TEXTURE0: 8,
+    MAX_VIEWPORT_DIMS: 9,
+    MAX_RENDERBUFFER_SIZE: 10,
+    createProgram: () => ({ kind: 'program' }),
+    deleteProgram: () => events.push('deleteProgram'),
+    createShader: (type: number) => ({ kind: 'shader', type }),
+    shaderSource: () => {},
+    compileShader: () => {},
+    getShaderParameter: () => true,
+    getShaderInfoLog: () => 'bad shader',
+    attachShader: () => {},
+    detachShader: () => events.push('detachShader'),
+    deleteShader: () => events.push('deleteShader'),
+    linkProgram: () => {},
+    getProgramParameter: () => true,
+    getProgramInfoLog: () => 'bad link',
+    useProgram: () => {},
+    getUniformLocation: () => ({}),
+    uniform1i: () => {},
+    getAttribLocation: () => 0,
+    createBuffer: () => ({}),
+  });
+
+  const compileFail = { ...baseGl(), getShaderParameter: () => false } as unknown as WebGLRenderingContext;
+  assert.throws(() => compile(compileFail, 1, 'x'), /shader compile failed/);
+  assert.deepEqual(events.splice(0), ['deleteShader']);
+
+  const linkFail = { ...baseGl(), getProgramParameter: () => false } as unknown as WebGLRenderingContext;
+  assert.throws(() => link(linkFail, (t, s) => compile(linkFail, t, s), 'v', 'f'), /program link failed/);
+  assert.deepEqual(events.splice(0), ['deleteProgram', 'detachShader', 'deleteShader', 'detachShader', 'deleteShader']);
+
+  const okGl = baseGl() as unknown as WebGLRenderingContext;
+  link(okGl, (t, s) => compile(okGl, t, s), 'v', 'f');
+  assert.deepEqual(events.splice(0), ['detachShader', 'deleteShader', 'detachShader', 'deleteShader']);
+
+  const bufFail = { ...baseGl(), createBuffer: () => null } as unknown as WebGLRenderingContext;
+  assert.throws(() => createPipeline(bufFail, (v, f) => link(bufFail, (t, s) => compile(bufFail, t, s), v, f)), /createBuffer failed/);
+  assert.equal(events.filter(e => e === 'deleteProgram').length, 2);
 });

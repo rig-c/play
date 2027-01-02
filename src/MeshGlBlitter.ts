@@ -57,9 +57,10 @@ import { framePasses, meshPasses, type PassContext } from './mesh-gl-blitter/pas
 import { ALIGN, GUTTER, type Piece, placePiece, plan, shelfPack, validExtent, WindowUniforms } from './mesh-gl-blitter/packing.js';
 import { createPipeline } from './mesh-gl-blitter/pipeline.js';
 import { compile, link } from './mesh-gl-blitter/programs.js';
-import { type PageTexture, uploadPage } from './mesh-gl-blitter/textures.js';
+import { PageTextureCache } from './mesh-gl-blitter/texture-cache.js';
+import { ProgramBinding } from './mesh-gl-blitter/binding.js';
 import { frameFloats, meshVertices, triangleReadSource as readIndices } from './mesh-gl-blitter/vertices.js';
-import { acquireBuffer, frameAttributes, reserveBuffer, uploadVertices } from './mesh-gl-blitter/buffers.js';
+import { acquireBuffer, reserveBuffer, uploadVertices } from './mesh-gl-blitter/buffers.js';
 
 /** @internal Ordinary indices for raster reads, preserving mutable inputs live. */
 export function triangleReadSource(source: ArrayLike<number>): ArrayLike<number> {
@@ -167,32 +168,21 @@ class MeshGlBlitter {
    * now. Deterministic (no GC in the path), which is what the lifetime tests
    * assert against — see tests/gl-textures.spec.ts.
    */
-  liveTextureCount = 0;
+  get liveTextureCount(): number {
+    return this.textureCache.liveCount;
+  }
 
   private readonly canvas = document.createElement('canvas');
   private readonly gl: WebGLRenderingContext;
   private readonly uScale: WebGLUniformLocation;
   private readonly uOrigin: WebGLUniformLocation;
-  private readonly meshProgram: WebGLProgram;
-  private readonly meshPos: number;
-  private readonly meshUV: number;
-  private readonly frameProgram: WebGLProgram;
   private readonly frameScale: WebGLUniformLocation;
   private readonly frameOrigin: WebGLUniformLocation;
-  private readonly framePos: number;
-  private readonly frameUV: number;
-  private readonly frameColor: number;
-  private readonly frameDark: number;
-  /** Which program's attribute layout is bound — each flush binds its own. */
-  private bound: 'mesh' | 8 | 11 | null = null;
-  /** @internal Attribute locations can overlap between the two programs. */
-  private readonly attributes: number[];
-  /** @internal Uniforms belong to each linked program. Blend belongs to the context. */
+  private readonly binding: ProgramBinding;
+  /** @internal Uniforms belong to each linked program. */
   private readonly meshUniforms = new WindowUniforms();
   /** @internal */
   private readonly frameUniforms = new WindowUniforms();
-  /** @internal */
-  private readonly blend: { current: BlendMode | null } = { current: null };
   /** @internal Keep only numeric scratch here, never jobs or their pages. */
   private readonly meshPieces: Piece[] = [];
   /** @internal */
@@ -205,13 +195,8 @@ class MeshGlBlitter {
   private readonly meshPass: PassContext & { cleared: Uint8Array };
   /** @internal */
   private readonly framePass: PassContext;
-  /**
-   * Weak by the page image on purpose: a consumer that forgets dispose()
-   * leaks its texture until context loss, but dropping the image still lets
-   * the image (and then the WebGLTexture this entry holds) be collected.
-   * Reassigned wholesale on context loss, never iterated.
-   */
-  private textures = new WeakMap<HTMLImageElement, PageTexture>();
+  private readonly textureCache = new PageTextureCache();
+  private readonly checkLost = () => this.hasLostContext();
   private readonly maxSize: number;
   /**
    * The smallest drawing-buffer area the browser has refused to grant in full
@@ -265,24 +250,14 @@ class MeshGlBlitter {
     });
 
     const pipeline = createPipeline(gl, this.link.bind(this));
-    this.meshProgram = pipeline.mesh.program;
     this.uScale = pipeline.mesh.scale;
     this.uOrigin = pipeline.mesh.origin;
-    this.meshPos = pipeline.mesh.pos;
-    this.meshUV = pipeline.mesh.uv;
-    this.frameProgram = pipeline.frame.program;
     this.frameScale = pipeline.frame.scale;
     this.frameOrigin = pipeline.frame.origin;
-    this.framePos = pipeline.frame.pos;
-    this.frameUV = pipeline.frame.uv;
-    this.frameColor = pipeline.frame.color;
-    this.frameDark = pipeline.frame.dark;
-    this.attributes = [...new Set([
-      this.meshPos, this.meshUV, this.framePos, this.frameUV, this.frameColor, this.frameDark,
-    ])].filter(location => location >= 0);
+    this.binding = new ProgramBinding(gl, pipeline);
     this.maxSize = pipeline.maxSize;
     const common = {
-      gl, canvas: this.canvas, stats: this.stats, blend: this.blend,
+      gl, canvas: this.canvas, stats: this.stats, blend: this.binding.blend,
       textureFor: this.textureFor.bind(this), placePiece: this.placePiece.bind(this),
     };
     this.meshPass = { ...common, scale: this.uScale, origin: this.uOrigin, cleared: new Uint8Array(0) };
@@ -342,20 +317,18 @@ class MeshGlBlitter {
     }
     // Where each job's first piece went, for whoever reads the packing.
     const { packX, packY } = this;
-    // A tiled plan can omit an empty job. Leave a hole in that case.
     if (pieces !== this.meshPieces) packX.length = packY.length = 0;
     packX.length = packY.length = jobs.length;
     for (let k = pieces.length - 1; k >= 0; k--) {
       packX[pieces[k].job] = pieces[k].bx;
       packY[pieces[k].job] = pieces[k].by;
     }
-    this.bindMesh();
+    this.binding.bindMesh();
 
     if (!meshVertices(this.vertexData, jobs)) return this.bufferFallback();
     const { data, floats, firsts } = this.vertexData;
     if (!this.uploadVertices(data, floats)) return this.bufferFallback();
 
-    this.meshPass.stats = this.stats;
     const complete = meshPasses(this.meshPass, pieces, firsts, jobs);
     return complete ? null : this.bufferFallback();
   }
@@ -499,51 +472,13 @@ class MeshGlBlitter {
       pieces = planned;
     }
     const bufH = this.canvas.height;
-    this.bindFrame(job.stride);
+    this.binding.bindFrame(job.stride);
 
     const floats = frameFloats(job.data, job.stride, job.runs);
     if (floats < 0 || !this.uploadVertices(job.data, floats)) return this.bufferFallback();
 
-    this.framePass.stats = this.stats;
     const complete = framePasses(this.framePass, pieces, bufH, job);
     return complete ? null : this.bufferFallback();
-  }
-
-  /** The mesh tier's layout, [x, y, u, v], and its premultiplied source-over. */
-  private bindMesh(): void {
-    if (this.bound === 'mesh') return;
-    const gl = this.gl;
-    this.bound = null;
-    gl.useProgram(this.meshProgram);
-    this.disableAttributes();
-    gl.enableVertexAttribArray(this.meshPos);
-    gl.enableVertexAttribArray(this.meshUV);
-    gl.vertexAttribPointer(this.meshPos, 2, gl.FLOAT, false, 16, 0);
-    gl.vertexAttribPointer(this.meshUV, 2, gl.FLOAT, false, 16, 8);
-    // Frame runs can leave a different blend on the shared context.
-    if (this.blend.current !== 'Normal') {
-      this.blend.current = null;
-      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
-      this.blend.current = 'Normal';
-    }
-    this.bound = 'mesh';
-  }
-
-  /** The frame layout: [x, y, u, v, r, g, b, a], and [dr, dg, db] at stride 11. */
-  private bindFrame(stride: 8 | 11): void {
-    if (this.bound === stride) return;
-    const gl = this.gl;
-    const switchingProgram = this.bound === null || this.bound === 'mesh';
-    this.bound = null;
-    if (switchingProgram) gl.useProgram(this.frameProgram);
-    this.disableAttributes();
-    frameAttributes(gl, stride, this.framePos, this.frameUV, this.frameColor, this.frameDark);
-    this.bound = stride;
-  }
-
-  private disableAttributes(): void {
-    const gl = this.gl;
-    for (const location of this.attributes) gl.disableVertexAttribArray(location);
   }
 
   private link(vertex: string, fragment: string): WebGLProgram {
@@ -558,10 +493,7 @@ class MeshGlBlitter {
    * DomRenderer and CanvasRenderer each keep that ledger and settle it in dispose().
    */
   retain(page: HTMLImageElement): void {
-    if (this.lost) return;
-    const entry = this.textures.get(page);
-    if (entry) entry.users++;
-    else this.textures.set(page, { texture: null, users: 1, pma: false });
+    this.textureCache.retain(page, this.checkLost);
   }
 
   /**
@@ -572,13 +504,7 @@ class MeshGlBlitter {
    * unconditionally.
    */
   release(page: HTMLImageElement): void {
-    const entry = this.textures.get(page);
-    if (!entry || this.hasLostContext()) return;
-    if (--entry.users > 0) return;
-    this.textures.delete(page);
-    if (!entry.texture) return;
-    this.gl.deleteTexture(entry.texture);
-    this.liveTextureCount--;
+    this.textureCache.release(page, this.gl, this.checkLost);
   }
 
   /** @internal Check before choosing a backend, even when the raster may be reused. */
@@ -596,12 +522,14 @@ class MeshGlBlitter {
   private markLost(): void {
     if (this.lost) return;
     this.lost = true;
-    this.bound = null;
-    this.blend.current = null;
+    this.binding.reset();
     this.meshPrefix.view = undefined;
     this.vertexCapacityBytes = 0;
-    this.textures = new WeakMap();
-    this.liveTextureCount = 0;
+    this.textureCache.reset();
+    if (shared === this) {
+      unavailableReason = 'context-lost';
+      shared = null;
+    }
   }
 
   private compile(type: number, source: string): WebGLShader {
@@ -610,49 +538,14 @@ class MeshGlBlitter {
 
   /**
    * The page's GL texture, uploaded on demand.
-   *
-   * `pma` is a property of the page's *pixels*, so one image cannot honestly be
-   * both: two atlases naming the same image with different `pma:` lines are not
-   * a mixed page, one of them is simply wrong about the file. The cache is keyed
-   * by the image, so rather than trusting that, a flag that disagrees with the
-   * live upload re-uploads under the new one — the pathological case stays
-   * correct (at the price of re-uploading while it lasts) instead of silently
-   * drawing one of the two atlases wrong.
    */
   private textureFor(page: HTMLImageElement, pma: boolean): WebGLTexture | null {
-    let entry = this.textures.get(page);
-    const source = page.currentSrc || page.src;
-    const width = page.naturalWidth;
-    const height = page.naturalHeight;
-    if (entry?.texture) {
-      if (entry.pma === pma && entry.source === source
-        && entry.width === width && entry.height === height) return entry.texture;
-      this.gl.deleteTexture(entry.texture);
-      entry.texture = null;
-      this.liveTextureCount--;
-    }
-    const texture = uploadPage(this.gl, page, pma);
-    if (!texture) return null;
-    if (!entry) {
-      // Nobody retained this page — not a path this package takes, since the
-      // renderer retains as it queues each job. Cache it anyway so the batch
-      // does not re-upload per flush; with no users only a context loss (or
-      // the image being collected, which takes the weak entry with it) clears
-      // it, which is exactly the old behavior for a caller that opts out.
-      entry = { texture: null, users: 0, pma };
-      this.textures.set(page, entry);
-    }
-    entry.pma = pma;
-    entry.source = source;
-    entry.width = width;
-    entry.height = height;
-    entry.texture = texture;
-    this.liveTextureCount++;
-    return texture;
+    return this.textureCache.get(this.gl, page, pma, this.checkLost);
   }
 }
 
 let shared: MeshGlBlitter | null | undefined;
+let unavailableReason: 'creation-failed' | 'context-lost' = 'creation-failed';
 
 /**
  * The module-level blitter, created on first use. Returns null when WebGL is
@@ -664,6 +557,7 @@ export function getMeshGlBlitter(): MeshGlBlitter | null {
     try {
       shared = new MeshGlBlitter();
     } catch {
+      unavailableReason = 'creation-failed';
       shared = null;
     }
   }
@@ -672,5 +566,5 @@ export function getMeshGlBlitter(): MeshGlBlitter | null {
 
 /** The reason for a null result from getMeshGlBlitter(). */
 export function meshGlUnavailableReason(): 'creation-failed' | 'context-lost' {
-  return shared?.lost ? 'context-lost' : 'creation-failed';
+  return unavailableReason;
 }
