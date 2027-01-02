@@ -17,12 +17,14 @@ export function adjustLocals(player: PlayerState, locals: Locals, ctx: Parameter
 
 export function applyEase(player: PlayerState, easing: SetEase, locals: Locals): void {
   const drawn = player.drawnPose;
-  for (const bone of easing.bones.keys()) easing.clip.set(bone, locals.bone(bone).rotation);
   if (drawn !== null) {
     for (const [bone, rotation] of drawn) if (!easing.bones.has(bone)) locals.bone(bone).rotation = rotation;
   }
   for (const [bone, { from, to }] of easing.bones) {
-    locals.bone(bone).rotation = player.easedLocal(easing, from, to, easing.clip.get(bone) as number);
+    const local = locals.bone(bone);
+    const clip = local.rotation;
+    easing.clip.set(bone, clip);
+    local.rotation = player.easedLocal(easing, from, to, clip);
   }
 }
 

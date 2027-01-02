@@ -140,6 +140,8 @@ function withLiveClip(metadata: Omit<LiveAttachment, 'clip'>, template: PosedSlo
   return attachment;
 }
 
+const EMPTY_NUMBERS: readonly number[] = Object.freeze([]);
+
 /** @internal Copy the live buffers but keep the frozen UV and topology identities. */
 export function detachRow(slot: PosedSlot, z: number, clip?: PosedClip): PosedSlot {
   const copy = { ...slot, z, tint: slot.tint.slice() as typeof slot.tint };
@@ -167,6 +169,10 @@ export class RuntimeFrames {
   revision = 0;
   private readonly previousColor = new Float64Array(4).fill(Number.NaN);
   private previousDraws: ((slot: string) => boolean) | null = null;
+  private readonly prevClipped: Int32Array | null;
+  private readonly clipStamp: Int32Array | null;
+  private prevClippedCount = 0;
+  private clipWalkId = 0;
   private drawn = 0;
   private epoch = 0;
 
@@ -175,6 +181,8 @@ export class RuntimeFrames {
     this.pose = new RuntimePose(this.model);
     this.order = new Int32Array(this.model.slots.length);
     this.tint = new Float64Array(this.model.slots.length * 4);
+    this.prevClipped = this.pose.clipping === null ? null : new Int32Array(this.model.attachments.length);
+    this.clipStamp = this.pose.clipping === null ? null : new Int32Array(this.model.attachments.length);
     const colours: number[][] = [];
     const metadata: LiveAttachment[] = [];
     this.clips = this.model.attachments.map(attachment => attachment.clip === undefined ? null : {
@@ -207,7 +215,8 @@ export class RuntimeFrames {
         kind: template?.kind ?? 'none' as const, region: template?.kind === 'region' ? template.region : null,
         page: template?.page ?? null, pma: template?.pma ?? false, blend: slot.blend,
         offset: attachment.offset, count: attachment.count,
-        uvs: Object.freeze(template?.uvs ?? []), triangles: Object.freeze(template?.kind === 'mesh' ? template.triangles : []),
+        uvs: template?.uvs ? Object.freeze(template.uvs) : EMPTY_NUMBERS,
+        triangles: template?.kind === 'mesh' ? Object.freeze(template.triangles) : EMPTY_NUMBERS,
         dark: template?.dark ?? null,
       };
       // Keep data-only metadata for a model with no clips. Besides being
@@ -227,13 +236,16 @@ export class RuntimeFrames {
   }
 
   update(generation: number, color: readonly number[], draws: (slot: string) => boolean, poseChanged = true, reuseUnchanged = false): void {
+    // Snapshot caller-supplied colour once so getter reentrancy cannot split
+    // reuse checks, recorded previousColor, and per-slot tint math.
+    const c0 = color[0], c1 = color[1], c2 = color[2], c3 = color[3];
     if (reuseUnchanged && !poseChanged && this.epoch === generation && this.previousDraws === draws
-      && Object.is(this.previousColor[0], color[0]) && Object.is(this.previousColor[1], color[1])
-      && Object.is(this.previousColor[2], color[2]) && Object.is(this.previousColor[3], color[3])) return;
+      && Object.is(this.previousColor[0], c0) && Object.is(this.previousColor[1], c1)
+      && Object.is(this.previousColor[2], c2) && Object.is(this.previousColor[3], c3)) return;
 
     this.previousDraws = null;
     try {
-      this.walk(generation, color, draws, poseChanged);
+      this.walk(generation, c0, c1, c2, c3, draws, poseChanged);
     } catch (error) {
       // A predicate can complete a nested borrow before this walk fails.
       this.previousDraws = null;
@@ -242,14 +254,27 @@ export class RuntimeFrames {
     this.previousDraws = draws;
   }
 
-  private walk(generation: number, color: readonly number[], draws: (slot: string) => boolean, poseChanged: boolean): void {
+  private walk(
+    generation: number,
+    c0: number, c1: number, c2: number, c3: number,
+    draws: (slot: string) => boolean,
+    poseChanged: boolean,
+  ): void {
     if (poseChanged) this.pose.computeVertices();
-    let colorChanged = false;
-    for (let c = 0; c < 4; c++) {
-      if (!Object.is(this.previousColor[c], color[c])) colorChanged = true;
-      this.previousColor[c] = color[c];
+    const colorChanged = !Object.is(this.previousColor[0], c0) || !Object.is(this.previousColor[1], c1)
+      || !Object.is(this.previousColor[2], c2) || !Object.is(this.previousColor[3], c3);
+    const needsData = poseChanged || colorChanged || this.epoch !== generation;
+    if (colorChanged) {
+      this.previousColor[0] = c0;
+      this.previousColor[1] = c1;
+      this.previousColor[2] = c2;
+      this.previousColor[3] = c3;
+      this.revision++;
     }
-    if (colorChanged) this.revision++;
+    const prevClipped = this.prevClipped;
+    const clipStamp = this.clipStamp;
+    const walkId = prevClipped !== null ? ++this.clipWalkId : 0;
+    let clippedCount = 0;
     let count = 0;
     let clip: PosedClip | null = null;
     let end: string | null = null;
@@ -267,18 +292,41 @@ export class RuntimeFrames {
       }
       const template = ai < 0 ? null : this.templates[ai];
       if (template && this.model.active[slot.bone]) {
-        template.z = z;
-        if (clip === null) { if (template.clip !== undefined) delete template.clip; }
-        else template.clip = clip;
-        const offset = si * 4;
-        const colour = this.colours[ai];
-        for (let c = 0; c < 4; c++) this.tint[offset + c] = this.pose.light[offset + c] * colour[c] * color[c];
+        if (clip === null) {
+          if (template.clip !== undefined) delete template.clip;
+        } else {
+          template.clip = clip;
+          if (prevClipped !== null && clipStamp !== null) {
+            clipStamp[ai] = walkId;
+            prevClipped[clippedCount++] = ai;
+          }
+        }
+        if (needsData) {
+          template.z = z;
+          const offset = si * 4;
+          const colour = this.colours[ai];
+          this.tint[offset] = this.pose.light[offset] * colour[0] * c0;
+          this.tint[offset + 1] = this.pose.light[offset + 1] * colour[1] * c1;
+          this.tint[offset + 2] = this.pose.light[offset + 2] * colour[2] * c2;
+          this.tint[offset + 3] = this.pose.light[offset + 3] * colour[3] * c3;
+        }
         if (draws(template.slot)) {
           this.order[count] = ai;
           this.renderFrame.order[count++] = template;
         }
       }
       if (clip !== null && end === slot.name) clip = null;
+    }
+    // Clear stale clip references on attachments that became hidden or inactive.
+    if (prevClipped !== null && clipStamp !== null) {
+      for (let i = 0; i < this.prevClippedCount; i++) {
+        const ai = prevClipped[i];
+        if (clipStamp[ai] !== walkId) {
+          const template = this.templates[ai];
+          if (template && template.clip !== undefined) delete template.clip;
+        }
+      }
+      this.prevClippedCount = clippedCount;
     }
     this.renderFrame.order.length = count;
     this.drawn = count;
@@ -333,7 +381,7 @@ export function oracleLiveFrame(frame: PosedFrame, identities: ReadonlyMap<strin
     if (!identity) throw new Error(`LIVE_FRAME_IDENTITY: drawn slot "${slot.slot}" has no coherent identity`);
     const metadata: LiveAttachment = { slot: slot.slot, slotIndex, attachment: identity.attachment, skin: identity.skin, placeholder: null, kind: slot.kind,
       region: slot.kind === 'region' ? slot.region : null, page: slot.page, pma: slot.pma, blend: slot.blend, offset, count: points.length,
-      uvs: slot.uvs, triangles: slot.kind === 'mesh' ? slot.triangles : [], dark: slot.dark ?? null, clip: slot.clip ?? null };
+      uvs: slot.uvs, triangles: slot.kind === 'mesh' ? slot.triangles : EMPTY_NUMBERS, dark: slot.dark ?? null, clip: slot.clip ?? null };
     offset += points.length;
     return metadata;
   });

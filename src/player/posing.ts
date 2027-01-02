@@ -9,7 +9,16 @@ export function changeSkin(player: PlayerState, name: string | undefined): void 
   if (name === player.skinName) return;
   if (player.beyondBase) throw new Error('skin cannot change after a mix, another track, a queue or a clear: the player cannot replay those to the current time — set it before composing, or play again');
   const view = name === undefined ? underNoSkin(player.read.doc) : underSkin(player.read.doc, name);
-  player.oracle('skin change');
+  const wasRuntime = player.runtimeFrames !== null;
+  const savedTime = wasRuntime ? player.time : 0;
+  const savedAnimation = player.animation;
+  const savedAnimationTime = wasRuntime ? player.entry(0)?.animationTime ?? 0 : 0;
+  if (wasRuntime) {
+    player.runtimeFrames = null;
+    player.runtimeReadback = null;
+  } else {
+    player.oracle('skin change');
+  }
   player.view = view;
   player.source = frameSource(view, player.read.parsed);
   player.selectRuntime();
@@ -17,10 +26,10 @@ export function changeSkin(player: PlayerState, name: string | undefined): void 
   player.setup = null;
   player.easing = null;
   player.clearSeekCache();
-  if (player.animation !== null && (player.track !== null || player.tracks !== null)) {
-    const time = player.time;
-    const animation = player.animation;
-    const animationTime = player.entry(0)!.animationTime;
+  if (savedAnimation !== null && (wasRuntime || player.track !== null || player.tracks !== null)) {
+    const time = wasRuntime ? savedTime : player.time;
+    const animation = savedAnimation;
+    const animationTime = wasRuntime ? savedAnimationTime : player.entry(0)!.animationTime;
     if (player.tryRuntimePlay(animation, player.loop)) {
       const frames = player.runtimeFrames!;
       frames.pose.restore(animation, time, animationTime);

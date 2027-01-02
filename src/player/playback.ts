@@ -19,12 +19,14 @@ export function play(player: PlayerState, name: string, options: PlayOptions = {
     if (player.tryRuntimePlay(name, loop)) return;
     player.oracle('animation not supported by the runtime');
     // A plain play on track 0: the single live track, reopened at the
-    // animation's first pose with the physics reset there.
+    // animation's first pose with the physics reset there. Open first so an
+    // invalid animation name does not leave stale animation/loop metadata behind.
+    const nextTrack = openTrack(player.view, name, { loop, reset: 'animation', adjust: player.adjustHook, clock: player.clockHook });
     player.animation = name;
     player.loop = loop;
-    player.track = openTrack(player.view, name, { loop, reset: 'animation', adjust: player.adjustHook, clock: player.clockHook });
-    player.setRawPose(player.initializeSingle(player.track));
-    player.applyEnvironment(player.track);
+    player.track = nextTrack;
+    player.setRawPose(player.initializeSingle(nextTrack));
+    player.applyEnvironment(nextTrack);
     return;
   }
   const tracks = player.compose();
@@ -109,18 +111,27 @@ export function advance(player: PlayerState, dt: number): void {
     if (!Number.isFinite(step)) throw new Error(`advance step must be finite, got ${String(step)}`);
     // The runtime poser carries no physics constraint, so a held step has nothing to move.
     if (player.holding && player.heldPlant !== 'advance') return;
-    const before = player.runtimeFrames.pose.trackTime;
+    const frames = player.runtimeFrames;
+    const completionClock = player.runtimeCompletionClock;
+    const before = frames.pose.trackTime;
+    const prevLastStep = player.lastStep;
     const animation = player.animation as string;
     const loop = player.loop;
-    const duration = player.runtimeFrames.model.animations.get(animation)!.duration;
-    player.runtimeFrames.pose.trackTime += step;
+    frames.pose.trackTime += step;
     player.lastStep = step;
-    player.applyRuntimeTime();
-    const completionClock = player.runtimeCompletionClock;
-    if (player.listeners.event.size > 0 && player.runtimeFrames.pose.events.length > 0) {
-      dispatchRuntimeEvents(player.runtimeFrames.pose.events, player.listeners.event);
+    try {
+      player.applyRuntimeTime();
+    } catch (error) {
+      frames.pose.trackTime = before;
+      player.lastStep = prevLastStep;
+      throw error;
+    }
+    if (player.runtimeFrames !== frames || player.runtimeCompletionClock !== completionClock) return;
+    if (player.listeners.event.size > 0 && frames.pose.events.length > 0) {
+      dispatchRuntimeEvents(frames.pose.events, player.listeners.event);
     }
     if (player.listeners.complete.size > 0) {
+      const duration = frames.model.animations.get(animation)!.duration;
       // Retain this play entry, as dispatchSingle retains its LiveTrack.
       // seek/advance inside delivery changes its clock; play replaces it.
       dispatchCompletion(animation, 0, loop, duration, before, completionClock.trackTime, player.listeners.complete);
