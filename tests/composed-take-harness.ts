@@ -1,13 +1,11 @@
 import { mountComposedTake } from '../samples/composed-take.js';
-import { CanvasRenderer, RigPlayer, loadModel, type CanvasViewport, type PosedFrame, type PosedSlot } from '../src/index.js';
+import { CanvasRenderer, type CanvasViewport } from '../src/index.js';
 import { renderFrameOf } from '../src/liveFrameSource.js';
+import { alpha, compare, geometry, pixels, subset } from './composed-take/harness-pixels.js';
+import { createReferenceHelpers, makeOrdinary, type OrdinaryReference } from './composed-take/harness-reference.js';
+import type { Backend, MountOptions, Point, PointerKind, Take, TranslationDial } from './composed-take/harness-types.js';
 
-export type MountOptions = Parameters<typeof mountComposedTake>[1];
-export type TranslationDial = { bone: string; channel: 'x' | 'y' };
-type Take = Awaited<ReturnType<typeof mountComposedTake>>;
-type Backend = NonNullable<MountOptions['backend']>;
-type Point = { x: number; y: number };
-type PointerKind = 'mouse' | 'pen' | 'touch';
+export type { MountOptions, TranslationDial };
 
 const root = document.querySelector<HTMLElement>('#stage')!;
 const reading = document.querySelector<HTMLElement>('#reading')!;
@@ -33,7 +31,7 @@ function tick(ms: number): void {
 }
 
 let active: Take | undefined;
-let ordinary: Awaited<ReturnType<typeof makeOrdinary>> | undefined;
+let ordinary: OrdinaryReference | undefined;
 
 function take(): Take {
   if (!active) throw new Error('No composed take is mounted');
@@ -55,8 +53,6 @@ function dispose(): void {
 }
 
 function point(x: number, y: number, event: 'pointerenter' | 'pointermove' = 'pointermove', pointerType: PointerKind = 'mouse'): void {
-  // Bubble from the public canvas so the real listener works on the viewport
-  // or on the canvas. Coordinates can deliberately lie outside the box.
   const canvas = take().canvas;
   const box = canvas.getBoundingClientRect();
   const target = event === 'pointerenter' ? root : canvas;
@@ -96,29 +92,8 @@ function freeze(time: number): void {
   tick(0);
 }
 
-function coords(slot: PosedSlot): number[] {
-  return slot.kind === 'mesh' ? slot.vertices : slot.corners;
-}
-
-function geometry(frame: PosedFrame) {
-  const clips = new Map<object, number>();
-  return frame.order.map(slot => {
-    const clip = slot.clip;
-    if (clip && !clips.has(clip)) clips.set(clip, clips.size);
-    return {
-      slot: slot.slot, kind: slot.kind, z: slot.z, coords: [...coords(slot)],
-      triangles: slot.kind === 'mesh' ? slot.triangles.length / 3 : 2,
-      clip: clip ? { id: clips.get(clip), polygon: [...clip.polygon], inverse: clip.inverse } : null,
-    };
-  });
-}
-
 function sourceGeometry() {
   return geometry(take().player.posedFrame());
-}
-
-function pixels(canvas: HTMLCanvasElement): ImageData {
-  return canvas.getContext('2d')!.getImageData(0, 0, canvas.width, canvas.height);
 }
 
 function renderedPixels(): string {
@@ -128,39 +103,6 @@ function renderedPixels(): string {
   return btoa(bytes);
 }
 
-function alpha({ data, width, height }: ImageData) {
-  let nonOpaque = 0;
-  let transparent = 0;
-  for (let i = 3; i < data.length; i += 4) {
-    nonOpaque += Number(data[i] < 255);
-    transparent += Number(data[i] === 0);
-  }
-  const corners = [0, width - 1, width * (height - 1), width * height - 1].map(i => data[i * 4 + 3]);
-  return { width, height, nonOpaque, transparent, corners };
-}
-
-function compare(actual: ImageData, expected: ImageData) {
-  if (actual.width !== expected.width || actual.height !== expected.height) {
-    throw new Error(`Different backing sizes: ${actual.width}x${actual.height} vs ${expected.width}x${expected.height}`);
-  }
-  let changed = 0;
-  let alphaChanged = 0;
-  let maxChannelDelta = 0;
-  for (let i = 0; i < actual.data.length; i += 4) {
-    const delta = Math.max(...[0, 1, 2, 3].map(c => Math.abs(actual.data[i + c] - expected.data[i + c])));
-    changed += Number(delta > 0);
-    alphaChanged += Number(actual.data[i + 3] !== expected.data[i + 3]);
-    maxChannelDelta = Math.max(maxChannelDelta, delta);
-  }
-  return { changed, alphaChanged, maxChannelDelta };
-}
-
-function subset(frame: PosedFrame, slots: readonly string[]): PosedFrame {
-  return { order: frame.order.filter(slot => slots.includes(slot.slot)) };
-}
-
-// Inspect the input at the actual renderer boundary. For a backdrop or figure
-// isolation, filter that same input only on the production output canvas.
 function rendered(ms = 0, isolate?: readonly string[]) {
   const canvas = take().canvas;
   const realRender = CanvasRenderer.prototype.render;
@@ -212,126 +154,17 @@ function compareWithout(slot: string) {
   }
 }
 
-async function makeOrdinary(modelUrl: string, animation: string, backend: Backend) {
-  const assets = await loadModel({ modelUrl, regions: 'none', setsUrl: null, crossOrigin: 'anonymous' });
-  if (!assets.stage) throw new Error('Reference control has no stage');
-  const stage = assets.stage;
-  const player = new RigPlayer(document.createElement('div'), assets, { mode: 'canvas' });
-  const renderer = player.renderer as CanvasRenderer;
-  renderer.backend = backend;
-  renderer.pixelRatio = 1;
-  renderer.viewport = stage;
-  player.play(animation, { loop: true });
-
-  return {
-    assets, player, renderer, stage,
-    dispose() {
-      player.dispose();
-      assets.dispose();
-    },
-  };
-}
-
 async function openReference(modelUrl: string, animation: string, backend: Backend) {
   ordinary?.dispose();
   ordinary = await makeOrdinary(modelUrl, animation, backend);
 }
 
-function referenceGeometry(time: number) {
-  if (!ordinary) throw new Error('Open the reference first');
-  ordinary.player.seek(time);
-  return geometry(ordinary.player.posedFrame());
-}
-
 function dialLocals(dials: readonly TranslationDial[]) {
-  // Synthetic drivers are direct children of the identity root. These world
-  // axes therefore read the stored local translations without changing adjust.
   return dials.map(({ bone, channel }) => take().player.bone(bone)[channel]);
 }
 
 function turnReadouts() {
   return take().turnReadouts;
-}
-
-function dialReference(time: number, dials: readonly (TranslationDial & { value: number })[]) {
-  if (!ordinary) throw new Error('Open the reference first');
-  const { player } = ordinary;
-  player.adjust = locals => {
-    for (const { bone, channel, value } of dials) locals.bone(bone)[channel] = value;
-  };
-  player.seek(time);
-  return geometry(player.posedFrame());
-}
-
-function fixedReference(time: number) {
-  if (!ordinary) throw new Error('Open the reference first');
-  ordinary.player.seek(time);
-  ordinary.player.draw();
-  return {
-    ...compare(pixels(take().canvas), pixels(ordinary.renderer.canvas)),
-    backend: ordinary.renderer.backendActive,
-  };
-}
-
-function stockClipReference(time: number, figure: readonly string[]) {
-  if (!ordinary) throw new Error('Open the reference first');
-  const { player, renderer: stock } = ordinary;
-  const composed = take().player.renderer as CanvasRenderer;
-  player.seek(time);
-  const source = player.posedFrame();
-  // Draw the figure first so both it and the subsequent whole scene miss the
-  // renderer's frame cache and exercise clipping on each canvas.
-  return ([['figure', figure], ['scene', undefined]] as const).map(([view, slots]) => {
-    stock.render(slots ? subset(source, slots) : source);
-    const actual = rendered(0, slots);
-    const expected = pixels(stock.canvas);
-    return {
-      view, viewport: actual.viewport,
-      backends: [actual.backend, stock.backendActive],
-      clipCounts: [actual.clipCount, stock.clipCount],
-      reused: [composed.framesReused, stock.framesReused],
-      ...compare(actual.pixels, expected),
-      ...alpha(expected),
-    };
-  });
-}
-
-function livePose(bones: readonly string[], player = take().player) {
-  return {
-    trackTime: player.time, animationTime: player.entry(0)?.animationTime,
-    bytes: poseBytes(player), bones: bones.map(name => player.bone(name)),
-  };
-}
-
-function liveReference(frames: number, ms: number, bones: readonly string[]) {
-  if (!ordinary) throw new Error('Open the reference first');
-  const { player } = ordinary;
-  for (let i = 0; i < frames; i++) player.advance(ms / 1000);
-  return livePose(bones, player);
-}
-
-function planeReferences(time: number, planes: readonly { slots: readonly string[]; shift: Point }[]) {
-  if (!ordinary) throw new Error('Open the reference first');
-  const { player, renderer, stage } = ordinary;
-  player.seek(time);
-  const frame = player.posedFrame();
-  try {
-    return planes.map(({ slots, shift }) => {
-      // Keep the stock geometry untouched and move its viewport. The test
-      // supplies screen-space shifts independently of the compositor readout.
-      renderer.viewport = { ...stage, x: stage.x - shift.x, y: stage.y + shift.y };
-      renderer.render(subset(frame, slots));
-      const actual = rendered(0, slots);
-      return {
-        slots, shift, actualBackend: actual.backend, referenceBackend: renderer.backendActive,
-        ...compare(actual.pixels, pixels(renderer.canvas)),
-        ...alpha(actual.pixels),
-      };
-    });
-  } finally {
-    renderer.viewport = stage;
-    tick(0);
-  }
 }
 
 let fixedFigure: ImageData | undefined;
@@ -346,69 +179,6 @@ function compareFigure(slots: readonly string[]) {
   return { ...compare(current, fixedFigure), ...alpha(current) };
 }
 
-function cropComparison(actual: ReturnType<typeof rendered>, wide: ImageData, wideBackend: Backend, stage?: ImageData) {
-  return {
-    ...compare(actual.pixels, wide),
-    stage: stage ? compare(actual.pixels, stage) : null,
-    actualBackend: actual.backend,
-    wideBackend,
-  };
-}
-
-function cropReference(time: number, shift: Point, figure: readonly string[]) {
-  if (!ordinary) throw new Error('Open the reference first');
-  ordinary.player.seek(time);
-  const original = ordinary.player.posedFrame();
-  const { stage } = ordinary;
-  const pad = 32;
-  const wide = new CanvasRenderer(document.createElement('div'), ordinary.assets.pageImages);
-  try {
-    // Keep the source pose untouched. Move only the reference camera origin.
-    const view = { ...stage, x: stage.x - shift.x, y: stage.y + shift.y };
-    wide.viewport = {
-      x: view.x - pad, y: view.y - pad,
-      width: view.width + 2 * pad, height: view.height + 2 * pad,
-    };
-    wide.pixelRatio = 1;
-    wide.backend = ordinary.renderer.backend;
-    const slice = () => wide.canvas.getContext('2d')!.getImageData(pad, pad, stage.width, stage.height);
-    const stageControl = (frame: PosedFrame) => {
-      if (wide.backend !== 'canvas2d') return undefined;
-      // Match the output backing size while moving the stock camera over the untouched pose.
-      ordinary!.renderer.viewport = view;
-      ordinary!.renderer.render(frame);
-      return pixels(ordinary!.renderer.canvas);
-    };
-    wide.render(original);
-    const full = slice();
-    const actual = rendered();
-    showCropReference(full);
-    const scene = cropComparison(actual, full, wide.backendActive, stageControl(original));
-    const isolated = rendered(0, figure);
-    const sourceFigure = subset(original, figure);
-    wide.render(sourceFigure);
-    const fullFigure = slice();
-    const actor = cropComparison(isolated, fullFigure, wide.backendActive, stageControl(sourceFigure));
-
-    // The same source raster under a stage-space mask moved with the figure.
-    // This represents clipping to the old stage before the new translation.
-    const early = new ImageData(new Uint8ClampedArray(fullFigure.data), fullFigure.width, fullFigure.height);
-    for (let y = 0; y < early.height; y++) {
-      for (let x = 0; x < early.width; x++) {
-        if (x >= shift.x && x < shift.x + early.width && y >= shift.y && y < shift.y + early.height) continue;
-        const start = (y * early.width + x) * 4;
-        early.data.fill(0, start, start + 4);
-      }
-    }
-    const earlyCrop = compare(early, fullFigure);
-    tick(0); // Restore the composited stage after observing isolated pixels.
-    return { scene, actor, earlyCrop, source: geometry(original), alpha: alpha(fullFigure) };
-  } finally {
-    ordinary.renderer.viewport = stage;
-    wide.dispose();
-  }
-}
-
 function showCropReference(image: ImageData): void {
   const reference = referencePanel.querySelector('canvas') ?? referencePanel.appendChild(document.createElement('canvas'));
   reference.width = image.width;
@@ -421,6 +191,11 @@ function showReading(lines: string[], showReference = false): void {
   reading.textContent = lines.join('\n');
   referencePanel.hidden = !showReference;
 }
+
+const {
+  referenceGeometry, dialReference, fixedReference, stockClipReference,
+  livePose, liveReference, planeReferences, cropReference,
+} = createReferenceHelpers({ take, rendered, tick, showCropReference, poseBytes }, () => ordinary);
 
 Object.assign(window, {
   composedTest: {

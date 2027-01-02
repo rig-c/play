@@ -23,9 +23,19 @@ export function takeAdmission(ComposedTakeError: AdmissionError,
   }
 
   function checkOptions(options: Options) {
-    const initial = options.camera ?? 'fixed';
+    if (!options || typeof options !== 'object' || Array.isArray(options)) {
+      throw new ComposedTakeError('COMPOSED_INVALID_CAMERA', 'composed take options must be an object');
+    }
+    const own = <K extends keyof Options>(key: K): Options[K] | undefined =>
+      Object.hasOwn(options, key) ? options[key] : undefined;
+    const rawCamera = own('camera');
+    const initial = rawCamera === undefined ? 'fixed' : rawCamera;
     checkMode(initial);
-    const { hoverHold, pointerScenePhase } = options;
+    const hoverHold = own('hoverHold');
+    if (hoverHold !== undefined && typeof hoverHold !== 'boolean') {
+      throw new ComposedTakeError('COMPOSED_INVALID_CAMERA', `hoverHold must be a boolean, got ${String(hoverHold)}`);
+    }
+    const pointerScenePhase = own('pointerScenePhase');
     const phaseEnabled = pointerScenePhase !== undefined;
     function phaseUnavailable(reason: string): never {
       throw new ComposedTakeError('COMPOSED_POINTER_SCENE_PHASE_UNAVAILABLE', reason);
@@ -39,7 +49,7 @@ export function takeAdmission(ComposedTakeError: AdmissionError,
     if (phaseEnabled && hoverHold === true) {
       throw new ComposedTakeError('COMPOSED_POINTER_SCENE_PHASE_CONFLICT', 'pointerScenePhase and hoverHold cannot both control the scene phase');
     }
-    if (phaseEnabled && (pointerScenePhase !== 'horizontal' || options.planes === undefined)) {
+    if (phaseEnabled && (pointerScenePhase !== 'horizontal' || own('planes') === undefined)) {
       phaseUnavailable('pointerScenePhase requires horizontal selection on a named-plane take');
     }
     function checkHoverHoldMode(mode: CameraMode): void {
@@ -48,7 +58,8 @@ export function takeAdmission(ComposedTakeError: AdmissionError,
       }
     }
     checkHoverHoldMode(initial);
-    const { loop, sceneReportUrl } = options;
+    const loop = own('loop') as boolean;
+    const sceneReportUrl = own('sceneReportUrl');
     if (phaseEnabled && (loop !== true || sceneReportUrl === undefined)) {
       phaseUnavailable('pointerScenePhase requires a looping digest-bound keyed take');
     }

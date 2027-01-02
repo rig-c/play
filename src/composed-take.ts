@@ -196,10 +196,27 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
       throw new ComposedTakeError('COMPOSED_INVALID_DISPLACEMENT', 'x and y must be explicit finite nonnegative CSS pixel excursions');
     }
   }
+  const backendOption = Object.hasOwn(options, 'backend') ? options.backend : undefined;
+  if (backendOption !== undefined && backendOption !== 'webgl' && backendOption !== 'canvas2d') {
+    throw new ComposedTakeError('COMPOSED_INVALID_CAMERA', `unknown backend ${String(backendOption)}`);
+  }
+  if (Object.hasOwn(options, 'pointerTurn') && options.pointerTurn !== undefined && typeof options.pointerTurn !== 'boolean') {
+    throw new ComposedTakeError('COMPOSED_INVALID_CAMERA', `pointerTurn must be a boolean, got ${String(options.pointerTurn)}`);
+  }
+  if (Object.hasOwn(options, 'autoStart') && options.autoStart !== undefined && typeof options.autoStart !== 'boolean') {
+    throw new ComposedTakeError('COMPOSED_INVALID_CAMERA', `autoStart must be a boolean, got ${String(options.autoStart)}`);
+  }
+  if (!Object.hasOwn(options, 'animation') || typeof options.animation !== 'string') {
+    throw new ComposedTakeError('COMPOSED_LOOP_REQUIRED', `animation must be a string, got ${String(options.animation)}`);
+  }
   const report = sceneReportUrl === undefined ? undefined : await fetchSceneReport(sceneReportUrl, phaseEnabled, refuseSceneCamera, error => error instanceof ComposedTakeError);
   const digest = sceneReportUrl === undefined ? null : sceneCameraModelDigest(report, refuseSceneCamera);
   if (digest === null && loop !== true) throw new ComposedTakeError('COMPOSED_LOOP_REQUIRED', 'declare the existing take as loop: true');
-  const { assets, sha256 } = await loadTake(options.modelUrl, digest);
+  const modelUrl = Object.hasOwn(options, 'modelUrl') ? options.modelUrl : undefined;
+  if (typeof modelUrl !== 'string' || !modelUrl.trim()) {
+    throw new ComposedTakeError('COMPOSED_STAGE_REQUIRED', 'modelUrl must be a non-empty string');
+  }
+  const { assets, sha256 } = await loadTake(modelUrl, digest);
   let mountedSurface: HTMLElement | undefined;
   let player: RigPlayer | undefined;
   let audit: CanvasRenderer | undefined;
@@ -227,6 +244,9 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     }
   }
   try {
+    if (!root || typeof root !== 'object' || !root.ownerDocument) {
+      throw new ComposedTakeError('COMPOSED_INVALID_CAMERA', 'root element has no ownerDocument');
+    }
     const doc = root.ownerDocument;
     const surface = mountedSurface = doc.createElement('div');
     const { bound, driftEvidence, cameraFor } = bindCamera(report, digest, assets, sha256, phaseEnabled, phaseUnavailable);
@@ -260,7 +280,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     const poser = player = new RigPlayer(surface, assets, { mode: 'canvas', adjust });
     const syncPose = attach(poser);
     const renderer = poser.renderer as CanvasRenderer;
-    const backend = options.backend ?? 'webgl';
+    const backend = backendOption ?? 'webgl';
     renderer.backend = backend;
     let coverageChecks: ReturnType<typeof createCoverageChecks> | undefined;
     function createCoverageChecks() {
@@ -277,7 +297,7 @@ export async function mountComposedTake(root: HTMLElement, options: RuntimeTakeO
     let camera = NEUTRAL;
     let target = NEUTRAL;
     let layout: Layout;
-    const keyed = keyedDrawing(renderer, planes, backdropPlane, driftEvidence, sweepLimit, plateCoverageError, drawSceneCamera, BACKDROP_GAIN);
+    const keyed = keyedDrawing(renderer, planes, backdropPlane, driftEvidence, sweepLimit, plateCoverageError, drawSceneCamera, BACKDROP_GAIN, refuseSceneCamera);
     let legacyLayoutPending = true;
     let drawingKeyed = initialView !== null;
     let refusal: ComposedTakeError | null = null;

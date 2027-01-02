@@ -25,7 +25,9 @@ export function cameraDrawing(
   ): void {
     const { origin, zoom, width, height } = sceneCameraTransform(frame, refuseSceneCamera);
     const pixels = backing === undefined ? { width: Math.ceil(width), height: Math.ceil(height) } : backing;
-    if (!pixels || !backingDimension(pixels.width) || !backingDimension(pixels.height)) {
+    if (!pixels || typeof pixels !== 'object' || Array.isArray(pixels)
+      || !Object.hasOwn(pixels, 'width') || !Object.hasOwn(pixels, 'height')
+      || !backingDimension(pixels.width) || !backingDimension(pixels.height)) {
       refuseSceneCamera('SCENE_CAMERA_VIEW_INVALID', 'the backing needs positive integer canvas dimensions');
     }
     const scale = { x: zoom * (pixels.width / width), y: zoom * (pixels.height / height) };
@@ -52,6 +54,7 @@ export function keyedDrawing(
   driftEvidence: ReturnType<typeof sceneCameraDriftEvidence> | null, sweepLimit: Point,
   plateCoverageError: (id: string, mode: CameraMode, detail: string) => Error,
   drawSceneCamera: ReturnType<typeof cameraDrawing>, backdropDefault: number,
+  refuseSceneCamera: (code: SceneCameraRefusal, detail: string) => never,
 ) {
   let keyedAdmission: { animation: string; layout: Layout; mode: CameraMode } | undefined;
   function requireKeyedCoverage(view: SceneCameraFrame, next: CameraMode, excursion: Point,
@@ -101,7 +104,7 @@ export function keyedDrawing(
     const worldX = view.output.width / layout.cssWidth / view.zoom;
     const worldY = view.output.height / layout.cssHeight / view.zoom;
     if (!Number.isFinite(worldX) || !Number.isFinite(worldY)) {
-      throw new Error('SCENE_CAMERA_VIEW_INVALID: nonfinite world-to-CSS projection scale');
+      refuseSceneCamera('SCENE_CAMERA_VIEW_INVALID', 'nonfinite world-to-CSS projection scale');
     }
     let previous: Point | undefined;
     let shift = NEUTRAL;

@@ -327,3 +327,66 @@ test('dispose continues cleaning up remaining resources when player.dispose thro
     assert.equal(frames.size, 0);
   });
 });
+
+test('keyedDrawing throws ComposedTakeError on nonfinite world-to-CSS scale', async () => {
+  const { keyedDrawing, cameraDrawing } = await import('../src/composed-take/projection.js');
+  const { ComposedTakeError } = await import('../src/composed-take.js');
+  const refuse = (code: string, detail: string): never => { throw new ComposedTakeError(code as never, detail); };
+  const drawCamera = cameraDrawing(pose => pose, refuse);
+  const keyed = keyedDrawing(
+    {} as never,
+    new Map([['slot', 'figure']]),
+    'backdrop',
+    null,
+    { x: 0, y: 0 },
+    (id, mode, detail) => new Error(`${id}:${mode}:${detail}`),
+    drawCamera,
+    -0.55,
+    refuse,
+  );
+  assert.throws(
+    () => keyed.draw(
+      { order: [] },
+      'parallax',
+      { x: 0, y: 0 },
+      { animation: 'idle', zoom: 0, output: { width: 128, height: 128 } } as never,
+      { cssWidth: 128, cssHeight: 128, width: 128, height: 128, dpr: 1, excursion: { x: 0, y: 0 }, native: true },
+      { x: 0, y: 0 },
+      undefined,
+      () => ({ active: false, phase: 0, sweep: { x: 0, y: 0 }, target: { x: 0, y: 0 }, camera: { x: 0, y: 0 } }) as never,
+    ),
+    error => error instanceof ComposedTakeError && error.code === 'SCENE_CAMERA_VIEW_INVALID',
+  );
+});
+
+test('mountComposedTake and displacementLimits reject malformed, null, and inherited options', async () => {
+  const { displacementLimits } = await import('../src/composed-take/layout.js');
+  const { ComposedTakeError } = await import('../src/composed-take.js');
+  const invalid = (detail: string) => new Error(`INVALID:${detail}`);
+  const inheritedLimit = Object.create({ x: 1, y: 2 });
+  assert.throws(() => displacementLimits({ maxDisplacement: inheritedLimit }, invalid), /INVALID:/);
+  assert.throws(() => displacementLimits({ autoSweep: Object.create({ periodSeconds: 2, maxDisplacement: { x: 1, y: 1 } }) }, invalid), /INVALID:/);
+  assert.throws(() => displacementLimits({ transitionMs: Object.create(null) as never }, invalid), /INVALID:/);
+
+  const root = {} as HTMLElement;
+  await assert.rejects(
+    mountComposedTake(root, null as never),
+    error => error instanceof ComposedTakeError && error.code === 'COMPOSED_INVALID_CAMERA',
+  );
+  await assert.rejects(
+    mountComposedTake(root, { ...mountOptions(), camera: null as never }),
+    error => error instanceof ComposedTakeError && error.code === 'COMPOSED_INVALID_CAMERA',
+  );
+  await assert.rejects(
+    mountComposedTake(root, { ...mountOptions(), hoverHold: 'yes' as never }),
+    error => error instanceof ComposedTakeError && error.code === 'COMPOSED_INVALID_CAMERA',
+  );
+  await assert.rejects(
+    mountComposedTake(root, { ...mountOptions(), backend: null as never }),
+    error => error instanceof ComposedTakeError && error.code === 'COMPOSED_INVALID_CAMERA',
+  );
+  await assert.rejects(
+    mountComposedTake(root, { ...mountOptions(), modelUrl: '   ' }),
+    error => error instanceof ComposedTakeError && error.code === 'COMPOSED_STAGE_REQUIRED',
+  );
+});
