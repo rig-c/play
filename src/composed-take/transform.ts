@@ -59,7 +59,11 @@ function clipProjection(origin: Point, scale: Point, clipInStockSpace: boolean) 
       : (value - delta.y - origin.y) * scale.y);
     if (!unchanged) {
       const source = slot.clip!;
-      const variants = clips.get(source) ?? [];
+      let variants = clips.get(source);
+      if (!variants) {
+        variants = [];
+        clips.set(source, variants);
+      }
       let clip: PosedClip | undefined;
       for (const entry of variants) {
         if (entry.shift.x === shift.x && entry.shift.y === shift.y) {
@@ -70,16 +74,20 @@ function clipProjection(origin: Point, scale: Point, clipInStockSpace: boolean) 
       if (!clip) {
         clip = { ...source, polygon: transform(source.polygon) };
         variants.push({ shift, clip });
-        clips.set(source, variants);
       }
       positioned.clip = clip;
     }
     if (!clipInStockSpace) return positioned;
     // Centering pins the quad to setup while the polygon still follows the plane.
     // Undo the plane shift on those corners so both inputs share the original clip space.
-    const stock: PosedSlot = slot.kind === 'region' && setup
-      ? { ...slot, corners: setup.corners.map((value, i) => i % 2 === 0 ? value - shift.x : value + shift.y) }
-      : slot;
+    let stock: PosedSlot = slot;
+    if (slot.kind === 'region' && setup) {
+      const corners = new Array<number>(setup.corners.length);
+      for (let i = 0; i < setup.corners.length; i++) {
+        corners[i] = i % 2 === 0 ? setup.corners[i] - shift.x : setup.corners[i] + shift.y;
+      }
+      stock = { ...slot, corners };
+    }
     return rememberComposedClip(positioned, stock, shift, origin, scale);
   };
 }

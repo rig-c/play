@@ -88,7 +88,8 @@ export function planeBindings(ComposedTakeError: PlaneError, backdropDefault: nu
           || ('gain' in plane && !Object.hasOwn(plane, 'gain')) || ('baked' in plane && !Object.hasOwn(plane, 'baked'))) {
           throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `${JSON.stringify(id)} needs an explicit plane record`);
         }
-        if (plane.baked !== undefined && (!plane.baked || !Object.hasOwn(plane.baked, 'bone') || typeof plane.baked.bone !== 'string')) {
+        if (plane.baked !== undefined && (!plane.baked || typeof plane.baked !== 'object' || Array.isArray(plane.baked)
+          || !Object.hasOwn(plane.baked, 'bone') || typeof plane.baked.bone !== 'string')) {
           throw trackError(id, 'needs an explicit baked bone');
         }
         if (plane.role === 'backdrop') backdrops++;
@@ -246,39 +247,45 @@ export function planeBindings(ComposedTakeError: PlaneError, backdropDefault: nu
     return planes;
   }
 
+  const seenSlots = new Set<string>();
+  const clipPlanes = new Map<PosedClip, string>();
+
   function checkFrame(frame: PosedFrame, planes?: ReadonlyMap<string, string>, backdropPlane = 'background', allowSharedClip = false): PosedSlot[] {
     if (!frame || typeof frame !== 'object' || Array.isArray(frame) || !Object.hasOwn(frame, 'order') || !Array.isArray(frame.order)) {
       throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', 'expected a posed frame with a draw order');
     }
-    const seen = frame.order.length > 1 ? new Set<string>() : undefined;
-    let clipPlanes: Map<PosedClip, string> | undefined;
+    const checkDup = frame.order.length > 1;
     const backdrop: PosedSlot[] = [];
-    for (let i = 0; i < frame.order.length; i++) {
-      if (!Object.hasOwn(frame.order, i) || !validLayer(frame.order[i])) {
-        throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `invalid posed layer at draw index ${i}`);
-      }
-      const slot = frame.order[i];
-      const plane = planes ? planes.get(slot.slot) : '';
-      if (plane === undefined || seen?.has(slot.slot)) {
-        throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `unbound or repeated posed slot ${JSON.stringify(slot.slot)}`);
-      }
-      seen?.add(slot.slot);
-      if (slot.clip !== undefined) {
-        clipPlanes ??= new Map();
-        const owner = clipPlanes.get(slot.clip);
-        if (owner === undefined) {
-          if (!validClip(slot.clip)) {
-            throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `invalid clip at ${JSON.stringify(slot.slot)}`);
-          }
-          clipPlanes.set(slot.clip, plane);
+    try {
+      for (let i = 0; i < frame.order.length; i++) {
+        if (!Object.hasOwn(frame.order, i) || !validLayer(frame.order[i])) {
+          throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `invalid posed layer at draw index ${i}`);
         }
-        if (!allowSharedClip) {
-          if (owner !== undefined && owner !== plane) {
-            throw new ComposedTakeError('COMPOSED_CROSS_PLANE_CLIP', `one clip covers ${owner} and ${plane} at ${JSON.stringify(slot.slot)}`);
+        const slot = frame.order[i];
+        const plane = planes ? planes.get(slot.slot) : '';
+        if (plane === undefined || (checkDup && seenSlots.has(slot.slot))) {
+          throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `unbound or repeated posed slot ${JSON.stringify(slot.slot)}`);
+        }
+        if (checkDup) seenSlots.add(slot.slot);
+        if (slot.clip !== undefined) {
+          const owner = clipPlanes.get(slot.clip);
+          if (owner === undefined) {
+            if (!validClip(slot.clip)) {
+              throw new ComposedTakeError('COMPOSED_SLOT_PARTITION', `invalid clip at ${JSON.stringify(slot.slot)}`);
+            }
+            clipPlanes.set(slot.clip, plane);
+          }
+          if (!allowSharedClip) {
+            if (owner !== undefined && owner !== plane) {
+              throw new ComposedTakeError('COMPOSED_CROSS_PLANE_CLIP', `one clip covers ${owner} and ${plane} at ${JSON.stringify(slot.slot)}`);
+            }
           }
         }
+        if (plane === backdropPlane) backdrop.push(slot);
       }
-      if (plane === backdropPlane) backdrop.push(slot);
+    } finally {
+      if (seenSlots.size) seenSlots.clear();
+      if (clipPlanes.size) clipPlanes.clear();
     }
     return backdrop;
   }

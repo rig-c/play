@@ -100,10 +100,14 @@ export function keyedDrawing(
     // projection. The reciprocal zoom cancels the projection's zoom.
     const worldX = view.output.width / layout.cssWidth / view.zoom;
     const worldY = view.output.height / layout.cssHeight / view.zoom;
+    if (!Number.isFinite(worldX) || !Number.isFinite(worldY)) {
+      throw new Error('SCENE_CAMERA_VIEW_INVALID: nonfinite world-to-CSS projection scale');
+    }
     let previous: Point | undefined;
     let shift = NEUTRAL;
     drawSceneCamera(renderer, frame, view, layout, slot => {
-      const point = displayed[planes.get(slot.slot)!];
+      const plane = planes.get(slot.slot)!;
+      const point = Object.hasOwn(displayed, plane) ? displayed[plane] : NEUTRAL;
       if (point !== previous) {
         previous = point;
         const { x, y } = point;

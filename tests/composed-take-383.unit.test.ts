@@ -300,6 +300,18 @@ test('measureLayout, sweepAt, and pointerTarget tolerate invalid numeric inputs'
   assert.deepEqual(target, { x: 0, y: 0 });
 });
 
+test('keyedMotion preserves __proto__ as an own property and ignores non-positive sweep periods', async () => {
+  const { keyedMotion, motionInput } = await import('../src/composed-take/motion.js');
+  const { createCameraHandoff } = await import('../src/composed-camera.js');
+  const gains = new Map([['__proto__', -0.5], ['front', 0.5]]);
+  const input = motionInput('parallax', 'parallax', { x: 0, y: 0 }, { x: 10, y: 10 }, createCameraHandoff(0.12), 1, 0, { x: 5, y: 5 });
+  assert.deepEqual(input.sweep, { x: 0, y: 0 });
+  const offsets = keyedMotion(gains, 'fixed', input);
+  assert.equal(Object.hasOwn(offsets, '__proto__'), true);
+  assert.deepEqual(offsets.__proto__, { x: 0, y: 0 });
+  assert.deepEqual(offsets.front, { x: 0, y: 0 });
+});
+
 test('dispose continues cleaning up remaining resources when player.dispose throws', async () => {
   await withMountEnvironment(async ({ root, children, listenerCount, observed, frames }) => {
     const take = await mountComposedTake(root, mountOptions());

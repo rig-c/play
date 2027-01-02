@@ -9,6 +9,7 @@ import { transformFrame } from './transform.js';
 
 type Point = { readonly x: number; readonly y: number };
 const NEUTRAL = { x: 0, y: 0 };
+const neutralShift = () => NEUTRAL;
 
 export function backdropChecks<E extends Error>(ComposedTakeError: new (code: 'COMPOSED_BACKDROP_COVERAGE', detail: string) => E) {
   function backdropGuard(audit: ReturnType<typeof backdropAlphaAudit>, stage: CanvasViewport) {
@@ -27,9 +28,18 @@ export function backdropChecks<E extends Error>(ComposedTakeError: new (code: 'C
       // The coverage probe cuts in the projected envelope's coordinates.
       const width = Math.ceil(layout.width + 2 * x * layout.width / stage.width);
       const height = Math.ceil(layout.height + 2 * y * layout.height / stage.height);
-      const envelope = transformFrame({ order }, () => NEUTRAL, {
+      const spanX = bounds.right - bounds.left;
+      const spanY = bounds.top - bounds.bottom;
+      const scaleX = width / spanX;
+      const scaleY = height / spanY;
+      if (!Number.isFinite(width) || width <= 0 || width > 0xffffffff
+        || !Number.isFinite(height) || height <= 0 || height > 0xffffffff
+        || !Number.isFinite(scaleX) || scaleX <= 0 || !Number.isFinite(scaleY) || scaleY <= 0) {
+        throw fail('invalid backdrop envelope dimensions');
+      }
+      const envelope = transformFrame({ order }, neutralShift, {
         origin: { x: bounds.left, y: bounds.top },
-        scale: { x: width / (bounds.right - bounds.left), y: height / (bounds.top - bounds.bottom) },
+        scale: { x: scaleX, y: scaleY },
       });
       let lastNonOpaque: number;
       try {
