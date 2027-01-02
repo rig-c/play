@@ -67,7 +67,7 @@ export function drawMesh<T extends MeshState>(
   // CSS-space polygon minus that translate. The clip never reaches the
   // raster: it is not part of the dirty signature, and a mesh whose vertices
   // held still reuses its raster under a moving clip.
-  clip.call(state, view, 1, 0, 0, 1, minX, minY, view.canvasW / ratio, view.canvasH / ratio);
+  clip.call(state, view, 1, 0, 0, 1, minX, minY, view.cssW, view.cssH);
 
   if (!dirty) {
     state.meshReuseCount++;

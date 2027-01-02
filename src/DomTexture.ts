@@ -195,6 +195,9 @@ function cutRegion(
     const url = URL.createObjectURL(blob);
     owned.add(url);
     return { url, width, height };
+  }).finally(() => {
+    canvas.width = 0;
+    canvas.height = 0;
   });
 }
 

@@ -83,6 +83,8 @@ function unpremultiply(page: HTMLImageElement, width: number, height: number): S
     pixels = ctx.getImageData(0, 0, width, height);
   } catch {
     // Tainted canvas (cross-origin page image, no CORS).
+    canvas.width = 0;
+    canvas.height = 0;
     return page;
   }
   const data = pixels.data;

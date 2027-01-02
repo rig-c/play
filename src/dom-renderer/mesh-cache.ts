@@ -57,8 +57,12 @@ export function resizeMeshBacking(
     view.meshRatio = -1;
     canvas.width = view.canvasW;
     canvas.height = view.canvasH;
-    canvas.style.width = `${view.canvasW / ratio}px`;
-    canvas.style.height = `${view.canvasH / ratio}px`;
+    const cssW = view.canvasW / ratio;
+    const cssH = view.canvasH / ratio;
+    canvas.style.width = `${cssW}px`;
+    canvas.style.height = `${cssH}px`;
+    view.cssW = cssW;
+    view.cssH = cssH;
     view.meshRatio = ratio;
     return true;
   }

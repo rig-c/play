@@ -282,3 +282,23 @@ for (const [state, complete] of [['pending', false], ['failed', true]] as const)
     });
   });
 }
+
+test('unpremultiply zeroes its scratch canvas when getImageData throws', async () => {
+  const source = image();
+  let created: ReturnType<typeof surface> | null = null;
+  await withCanvases(() => {
+    const s = surface();
+    created = s;
+    const orig = s.canvas.getContext.bind(s.canvas);
+    s.canvas.getContext = ((type: string) => {
+      const ctx = orig(type) as unknown as { getImageData: () => never } | null;
+      if (ctx) ctx.getImageData = () => { throw new Error('tainted'); };
+      return ctx;
+    }) as typeof s.canvas.getContext;
+    return s.canvas;
+  }, async () => {
+    assert.equal(straightAlphaSource(source as HTMLImageElement, true), source);
+    assert.ok(created);
+    assert.deepEqual([created.canvas.width, created.canvas.height], [0, 0]);
+  });
+});

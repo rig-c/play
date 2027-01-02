@@ -325,3 +325,44 @@ test('a clip that overflows Float32 clears the root mask and counts as skipped',
   assert.equal(renderer.clipSkipCount, 1);
   assert.equal(root.style.clipPath, '');
 });
+
+test('dispose zeroes detached canvas backing and shared pages read metadata once per frame', t => {
+  const { renderer, root, page } = harness(t, true);
+  const input = { order: [region, { ...region, slot: 'second', z: 1 }] };
+  renderer.render(input);
+
+  let widthReads = 0;
+  let heightReads = 0;
+  let currentSrcReads = 0;
+  const rawW = page.naturalWidth;
+  const rawH = page.naturalHeight;
+  const rawSrc = page.currentSrc;
+  Object.defineProperties(page, {
+    naturalWidth: { configurable: true, get: () => { widthReads++; return rawW; } },
+    naturalHeight: { configurable: true, get: () => { heightReads++; return rawH; } },
+    currentSrc: { configurable: true, get: () => { currentSrcReads++; return rawSrc; } },
+  });
+  renderer.render(input);
+  assert.deepEqual([widthReads, heightReads, currentSrcReads], [1, 1, 1]);
+
+  const firstCanvas = root.children[0] as unknown as TestCanvas;
+  const secondCanvas = root.children[1] as unknown as TestCanvas;
+  assert.ok(firstCanvas.width > 0 && secondCanvas.width > 0);
+  renderer.dispose();
+  assert.deepEqual([firstCanvas.width, firstCanvas.height, secondCanvas.width, secondCanvas.height], [0, 0, 0, 0]);
+});
+
+test('toggling a tint off and back to the same rgb reuses feColorMatrix values', t => {
+  const { renderer, root } = harness(t);
+  renderer.render({ order: [{ ...region, tint: [0.5, 0.25, 0.75, 1] }] });
+  const matrix = (root.children[1] as unknown as { children: Array<{ children: Array<{ setAttribute: (k: string, v: string) => void }> }> }).children[0].children[0];
+  const writes: string[] = [];
+  const orig = matrix.setAttribute.bind(matrix);
+  matrix.setAttribute = (k: string, v: string) => { if (k === 'values') writes.push(v); orig(k, v); };
+
+  renderer.render({ order: [{ ...region, tint: [1, 1, 1, 1] }] });
+  renderer.render({ order: [{ ...region, tint: [0.5, 0.25, 0.75, 1] }] });
+  assert.deepEqual(writes, []);
+  renderer.render({ order: [{ ...region, tint: [0.2, 0.25, 0.75, 1] }] });
+  assert.deepEqual(writes, ['0.2 0 0 0 0 0 0.25 0 0 0 0 0 0.75 0 0 0 0 0 1 0']);
+});

@@ -96,7 +96,7 @@ export class ClipState {
     }
     // A transform change or a clear invalidates the local path. The inverse
     // ring also depends on the box, which can resize without any motion.
-    if (view.clipRevision === this.revision && view.clipW === boxW && view.clipH === boxH) return;
+    if (view.clipRevision === this.revision && (!this.inverse || (view.clipW === boxW && view.clipH === boxH))) return;
     const path = localClipPath(this.polygon, this.polygonLength, this.inverse, a, b, c, d, e, f, boxW, boxH);
     if (path === undefined) return;
     this.setPath(host, view, path);

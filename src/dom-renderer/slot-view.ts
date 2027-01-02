@@ -39,12 +39,17 @@ export interface SlotView {
   tintR: number;
   tintG: number;
   tintB: number;
+  /** Last feColorMatrix values written, to skip reformatting on white->same-tint toggles. */
+  tintValues: string;
   /** Lazily created SVG reference filter for non-white tints. */
   tintId: string;
   tintMatrix: SVGFEColorMatrixElement | null;
   /** Canvas kind: allocated backing-store size (grow-only, quantized). */
   canvasW: number;
   canvasH: number;
+  /** Canvas kind: cached CSS logical backing size (`canvasW / ratio`, `canvasH / ratio`). */
+  cssW: number;
+  cssH: number;
   /** Canvas kind: pixelRatio the backing/CSS sizing was computed with. */
   meshRatio: number;
   /**
@@ -80,10 +85,7 @@ export interface SlotView {
 }
 
 /** @internal Refreshes the decoded backing signature without allocating on a steady frame. */
-export function pagePixelsChanged(view: SlotView, page: HTMLImageElement): boolean {
-  const url = page.currentSrc || page.src;
-  const width = page.naturalWidth;
-  const height = page.naturalHeight;
+export function pagePixelsChanged(view: SlotView, url: string, width: number, height: number): boolean {
   if (view.rasterUrl === url && view.rasterWidth === width && view.rasterHeight === height) return false;
   view.rasterUrl = url;
   view.rasterWidth = width;
@@ -124,10 +126,14 @@ export function applySlotStyle<Renderer>(
     if (r === 1 && g === 1 && b === 1) {
       view.el.style.filter = '';
     } else {
-      tintMatrixFor.call(renderer, view).setAttribute(
-        'values',
-        `${r} 0 0 0 0 0 ${g} 0 0 0 0 0 ${b} 0 0 0 0 0 1 0`,
-      );
+      const matrix = tintMatrixFor.call(renderer, view);
+      if (view.tintValues === '' || view.tintR !== r || view.tintG !== g || view.tintB !== b) {
+        const nextValues = `${r} 0 0 0 0 0 ${g} 0 0 0 0 0 ${b} 0 0 0 0 0 1 0`;
+        if (view.tintValues !== nextValues) {
+          matrix.setAttribute('values', nextValues);
+          view.tintValues = nextValues;
+        }
+      }
       // The filter reference stays fixed while its matrix animates.
       if (view.tintR === 1 && view.tintG === 1 && view.tintB === 1) {
         view.el.style.filter = `url(#${view.tintId})`;
@@ -173,10 +179,19 @@ export function appendTintMatrix(defs: SVGSVGElement, view: SlotView): SVGFEColo
   return matrix;
 }
 
+export function releaseSlotElement(view: SlotView): void {
+  view.el.remove();
+  if (view.kind !== 'image') {
+    const canvas = view.el as HTMLCanvasElement;
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}
+
 export function slotView(root: HTMLElement, views: Map<string, SlotView>, slot: string, kind: SlotKind): SlotView {
   let view = views.get(slot);
   if (view && view.kind !== kind) {
-    view.el.remove();
+    releaseSlotElement(view);
     view.tintMatrix?.parentElement?.remove();
     view = undefined;
   }
@@ -214,10 +229,13 @@ export function slotView(root: HTMLElement, views: Map<string, SlotView>, slot: 
       tintR: 1,
       tintG: 1,
       tintB: 1,
+      tintValues: '',
       tintId: '',
       tintMatrix: null,
       canvasW: 0,
       canvasH: 0,
+      cssW: 0,
+      cssH: 0,
       meshRatio: -1,
       meshUvs: null,
       meshTriangles: null,
