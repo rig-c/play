@@ -212,3 +212,19 @@ test('a snapshot before wrap preserves reset key crossing and continuation', () 
   assert.deepEqual(track.step(0.125), wrapped);
   assert.deepEqual(track.step(0.0625), next);
 });
+
+test('resolveMotion formats null-prototype values safely and bounds parent cycles', () => {
+  const nullProto = Object.create(null);
+  assert.throws(
+    () => resolveMotion(model, { bone: model.bones[0].name }, { translation: { x: nullProto, y: 0 } }),
+    /physicsMoved: translation\.x must be a finite number, got \[object null\]/,
+  );
+  const cyclic = {
+    ...model,
+    bones: [
+      { ...model.bones[0], name: 'a', parent: 'b' },
+      { ...model.bones[0], name: 'b', parent: 'a' },
+    ],
+  };
+  assert.equal(resolveMotion(cyclic, { subtree: 'a' }, { translation: { x: 1, y: 0 } }), null);
+});

@@ -278,16 +278,31 @@ function copyMixer(mixer: TracksInternal['mixer']): TracksInternal['mixer'] {
     }
     return copy;
   };
-  const tracks = mixer.tracks.map(copyEntry);
+  const tracks: Array<MixerEntryInternal | null> = new Array(mixer.tracks.length);
+  for (let i = 0; i < mixer.tracks.length; i++) tracks[i] = copyEntry(mixer.tracks[i]);
   // The map iterator also visits entries discovered through queues and mixes.
   for (const [entry, copy] of entries) {
     copy.previous = copyEntry(entry.previous);
     copy.next = copyEntry(entry.next);
     copy.mixingFrom = copyEntry(entry.mixingFrom);
     copy.mixingTo = copyEntry(entry.mixingTo);
-    copy.timelineHoldMix = entry.timelineHoldMix.map(held => held === null || held === undefined ? held : copyEntry(held as MixerEntryInternal));
+    const holdMix = entry.timelineHoldMix;
+    if (holdMix.length === 0) {
+      copy.timelineHoldMix = [];
+    } else {
+      const copied = new Array(holdMix.length);
+      for (let i = 0; i < holdMix.length; i++) {
+        const held = holdMix[i];
+        copied[i] = held === null || held === undefined ? held : copyEntry(held as MixerEntryInternal);
+      }
+      copy.timelineHoldMix = copied;
+    }
   }
   return copyCoreObject(mixer, { tracks, propertyIds: new Map(mixer.propertyIds) });
+}
+
+function isSingleTrack(live: TrackInternal | TracksInternal): live is TrackInternal {
+  return Object.hasOwn(live, 'first');
 }
 
 /** Isolate the speculative pose from the live track, including during user adjustment. */
@@ -296,7 +311,7 @@ function carryTrial(stepper: LiveTrack | LiveTracks): RawPose {
   const source = physicsContextOf(stepper);
   const parameters = copyCoreObject(live.parameters, { evaluated: new Map(live.parameters.evaluated) });
   const ctx = { ...source, parameters, states: copyPhysicsStates(source.states) };
-  if ('first' in live) {
+  if (isSingleTrack(live)) {
     const track = copyCoreObject(live, { parameters, track: { ...live.track, ctx } });
     return (track as unknown as LiveTrack).step(0);
   }
@@ -306,61 +321,103 @@ function carryTrial(stepper: LiveTrack | LiveTracks): RawPose {
   return (tracks as unknown as LiveTracks).step(0);
 }
 
+const SCOPE_FIELDS = ['bone', 'subtree', 'constraints'] as const;
+const MOTION_FIELDS = ['translation', 'rotation'] as const;
+const TRANSLATION_FIELDS = ['x', 'y'] as const;
+const ROTATION_FIELDS = ['degrees', 'pivot'] as const;
+
+function safeText(value: unknown): string {
+  if (typeof value === 'symbol') return value.toString();
+  try {
+    return String(value);
+  } catch {
+    return '[object null]';
+  }
+}
+
+function assertMotionObject(value: unknown, fields: readonly string[], where: string): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error(`physicsMoved: ${where} must be an object`);
+  for (const key of Reflect.ownKeys(value)) {
+    if (typeof key !== 'string' || !fields.includes(key)) throw new Error(`physicsMoved: unknown ${where} field ${safeText(key)}`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function assertFiniteNumber(value: unknown, field: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`physicsMoved: ${field} must be a finite number, got ${safeText(value)}`);
+  return value;
+}
+
+function ownProperty(value: object, key: PropertyKey): unknown {
+  return Object.hasOwn(value, key) ? Reflect.get(value, key) : undefined;
+}
+
 export function resolveMotion(view: CompiledDocument, scope: unknown, motion: unknown) {
-  const object = (value: unknown, fields: readonly string[], where: string): Record<string, unknown> => {
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error(`physicsMoved: ${where} must be an object`);
-    for (const key of Reflect.ownKeys(value)) if (typeof key !== 'string' || !fields.includes(key)) throw new Error(`physicsMoved: unknown ${where} field ${String(key)}`);
-    return value as Record<string, unknown>;
-  };
-  const finite = (value: unknown, field: string): number => {
-    if (typeof value !== 'number' || !Number.isFinite(value)) throw new Error(`physicsMoved: ${field} must be a finite number, got ${String(value)}`);
-    return value;
-  };
-  const own = (value: object, key: PropertyKey): unknown => Object.hasOwn(value, key) ? Reflect.get(value, key) : undefined;
-  const selection = object(scope, ['bone', 'subtree', 'constraints'], 'scope');
+  const selection = assertMotionObject(scope, SCOPE_FIELDS, 'scope');
   const keys = Object.getOwnPropertyNames(selection);
   if (keys.length !== 1) throw new Error('physicsMoved: scope must name exactly one of bone, subtree, constraints');
   const kind = keys[0];
   let names: string[];
   if (kind === 'constraints') {
-    const constraints = selection.constraints;
+    const constraints = ownProperty(selection, 'constraints');
     if (!Array.isArray(constraints)) throw new Error('physicsMoved: constraints must be an array of exact physics names');
+    const seen = new Set<string>();
     names = [];
     for (let index = 0, length = constraints.length; index < length; index++) {
-      const name = own(constraints, index);
-      if (typeof name !== 'string') throw new Error(`physicsMoved: constraint name ${String(name)} must be a string`);
-      const c = view.constraints.find((c) => c.kind === 'physics' && c.name === name)
-        ?? view.constraints.find((c) => c.name === name);
-      if (c === undefined) throw new Error(`physicsMoved: no constraint ${JSON.stringify(name)}`);
-      if (c.kind !== 'physics') throw new Error(`physicsMoved: constraint ${JSON.stringify(name)} is ${c.kind}, not physics`);
-      if (!names.includes(name)) names.push(name);
+      const name = ownProperty(constraints, index);
+      if (typeof name !== 'string') throw new Error(`physicsMoved: constraint name ${safeText(name)} must be a string`);
+      if (seen.has(name)) continue;
+      let matched = view.constraints.find((c) => c.kind === 'physics' && c.name === name);
+      if (matched === undefined) matched = view.constraints.find((c) => c.name === name);
+      if (matched === undefined) throw new Error(`physicsMoved: no constraint ${JSON.stringify(name)}`);
+      if (matched.kind !== 'physics') throw new Error(`physicsMoved: constraint ${JSON.stringify(name)} is ${matched.kind}, not physics`);
+      seen.add(name);
+      names.push(name);
     }
   } else {
-    const name = selection[kind];
-    if (typeof name !== 'string' || !view.bones.some((b) => b.name === name)) throw new Error(`physicsMoved: no bone ${JSON.stringify(name)}`);
-    const parents = new Map(view.bones.map((b) => [b.name, b.parent]));
-    const includes = (bone: string | undefined): boolean => {
-      if (kind === 'bone') return bone === name;
-      for (let at = bone; at !== undefined; at = parents.get(at)) if (at === name) return true;
-      return false;
-    };
-    names = view.constraints.filter((c) => c.kind === 'physics' && includes((c.record as { bone?: string } | undefined)?.bone)).map((c) => c.name);
+    const name = ownProperty(selection, kind);
+    const parents = new Map<string, string | undefined>();
+    for (let i = 0; i < view.bones.length; i++) {
+      const bone = view.bones[i];
+      parents.set(bone.name, bone.parent);
+    }
+    if (typeof name !== 'string' || !parents.has(name)) throw new Error(`physicsMoved: no bone ${JSON.stringify(name)}`);
+    const maxDepth = view.bones.length;
+    names = [];
+    for (let i = 0; i < view.constraints.length; i++) {
+      const c = view.constraints[i];
+      if (c.kind !== 'physics') continue;
+      const bone = (c.record as { bone?: string } | undefined)?.bone;
+      let match = false;
+      if (kind === 'bone') {
+        match = bone === name;
+      } else {
+        let steps = 0;
+        for (let at = bone; at !== undefined && steps <= maxDepth; at = parents.get(at), steps++) {
+          if (at === name) {
+            match = true;
+            break;
+          }
+        }
+      }
+      if (match) names.push(c.name);
+    }
   }
-  const input = object(motion, ['translation', 'rotation'], 'motion');
+  const input = assertMotionObject(motion, MOTION_FIELDS, 'motion');
   const motionKeys = Object.getOwnPropertyNames(input);
   if (motionKeys.length !== 1) throw new Error('physicsMoved: motion must name exactly one of translation, rotation');
   let x: number, y: number, degrees: number | undefined;
   if (motionKeys[0] === 'translation') {
-    const t = object(input.translation, ['x', 'y'], 'translation');
-    x = finite(own(t, 'x'), 'translation.x');
-    y = finite(own(t, 'y'), 'translation.y');
+    const t = assertMotionObject(ownProperty(input, 'translation'), TRANSLATION_FIELDS, 'translation');
+    x = assertFiniteNumber(ownProperty(t, 'x'), 'translation.x');
+    y = assertFiniteNumber(ownProperty(t, 'y'), 'translation.y');
   } else {
-    const r = object(input.rotation, ['degrees', 'pivot'], 'rotation');
-    degrees = finite(own(r, 'degrees'), 'rotation.degrees');
-    const pivot = own(r, 'pivot');
+    const r = assertMotionObject(ownProperty(input, 'rotation'), ROTATION_FIELDS, 'rotation');
+    degrees = assertFiniteNumber(ownProperty(r, 'degrees'), 'rotation.degrees');
+    const pivot = ownProperty(r, 'pivot');
     if (!Array.isArray(pivot) || pivot.length !== 2) throw new Error('physicsMoved: rotation.pivot must be two finite world coordinates');
-    x = finite(own(pivot, 0), 'rotation.pivot[0]');
-    y = finite(own(pivot, 1), 'rotation.pivot[1]');
+    x = assertFiniteNumber(ownProperty(pivot, 0), 'rotation.pivot[0]');
+    y = assertFiniteNumber(ownProperty(pivot, 1), 'rotation.pivot[1]');
   }
   // Validate even zero/before-play calls, then preserve the exact no-op path.
   if (names.length === 0 || (degrees === undefined ? x === 0 && y === 0 : degrees === 0)) return null;
@@ -372,10 +429,18 @@ export function transferPhysics(
   changed: ReadonlySet<string>, mode: 'carry' | 'reset', carryPlant: boolean,
 ): void {
   if (changed.size === 0) return;
-  const parentOf = new Map(view.bones.map((b) => [b.name, b.parent]));
+  const parentOf = new Map<string, string | undefined>();
+  for (let i = 0; i < view.bones.length; i++) {
+    const bone = view.bones[i];
+    parentOf.set(bone.name, bone.parent);
+  }
+  const maxDepth = view.bones.length;
   /** The deepest changed bone on the way from `bone` to the root (itself included). */
   const anchorOf = (bone: string): string | undefined => {
-    for (let b: string | undefined = bone; b !== undefined; b = parentOf.get(b)) if (changed.has(b)) return b;
+    let steps = 0;
+    for (let b: string | undefined = bone; b !== undefined && steps <= maxDepth; b = parentOf.get(b), steps++) {
+      if (changed.has(b)) return b;
+    }
     return undefined;
   };
   const ctx = physicsContextOf(stepper);
@@ -404,19 +469,24 @@ export function transferPhysics(
     return;
   }
   // Carry compares the held pose with a trial step(0) under the new drawn rotations.
-  const anchors = new Set(affected.map((a) => a.anchor));
-  const worlds = (pose: RawPose): Map<string, RawPose['bones'][number]> => {
-    const out = new Map<string, RawPose['bones'][number]>();
-    for (const b of pose.bones) if (anchors.has(b.name)) out.set(b.name, b);
-    return out;
-  };
-  const old = worlds(rawPose);
+  const anchors = new Set<string>();
+  for (let i = 0; i < affected.length; i++) anchors.add(affected[i].anchor);
+  const old = new Map<string, RawPose['bones'][number]>();
+  for (let i = 0; i < rawPose.bones.length; i++) {
+    const b = rawPose.bones[i];
+    if (anchors.has(b.name)) old.set(b.name, b);
+  }
   const live = stepper as unknown as TrackInternal | TracksInternal;
   const { steps, refused } = live;
-  const now = worlds(carryTrial(stepper));
+  const trialPose = carryTrial(stepper);
   // An adjustment callback may itself step the live track. Its new state
   // belongs to the new pose, so the held pose is no longer a carry source.
   if (live.steps !== steps || live.refused !== refused) return;
+  const now = new Map<string, RawPose['bones'][number]>();
+  for (let i = 0; i < trialPose.bones.length; i++) {
+    const b = trialPose.bones[i];
+    if (anchors.has(b.name)) now.set(b.name, b);
+  }
   const maps = new Map<string, readonly [number, number, number, number, number, number]>();
   for (const anchor of anchors) {
     const o = old.get(anchor);
@@ -438,22 +508,32 @@ export function transferPhysics(
     const b = n.a * ib + n.b * id;
     const c = n.c * ia + n.d * ic;
     const d = n.c * ib + n.d * id;
-    const map = [a, b, c, d, n.worldX - (a * o.worldX + b * o.worldY), n.worldY - (c * o.worldX + d * o.worldY)] as const;
-    if (map.every(Number.isFinite)) maps.set(anchor, map);
+    const tx = n.worldX - (a * o.worldX + b * o.worldY);
+    const ty = n.worldY - (c * o.worldX + d * o.worldY);
+    if (Number.isFinite(a) && Number.isFinite(b) && Number.isFinite(c)
+      && Number.isFinite(d) && Number.isFinite(tx) && Number.isFinite(ty)) {
+      maps.set(anchor, [a, b, c, d, tx, ty]);
+    }
   }
   for (const { name, anchor, state: s } of affected) {
     const m = maps.get(anchor);
     if (m === undefined || ctx.states.get(name) !== s || s.pending) continue;
-    const [a, b, c, d, x, y] = m;
-    const carried = {
-      ux: a * s.ux + b * s.uy + x,
-      uy: c * s.ux + d * s.uy + y,
-      cx: a * s.cx + b * s.cy + x,
-      cy: c * s.cx + d * s.cy + y,
-      tx: a * s.tx + b * s.ty,
-      ty: c * s.tx + d * s.ty,
-    };
+    const a = m[0], b = m[1], c = m[2], d = m[3], x = m[4], y = m[5];
+    const ux = a * s.ux + b * s.uy + x;
+    const uy = c * s.ux + d * s.uy + y;
+    const cx = a * s.cx + b * s.cy + x;
+    const cy = c * s.cx + d * s.cy + y;
+    const tx = a * s.tx + b * s.ty;
+    const ty = c * s.tx + d * s.ty;
     // Publish the three transformed vectors together after checking their coordinates.
-    if (Object.values(carried).every(Number.isFinite)) Object.assign(s, carried);
+    if (Number.isFinite(ux) && Number.isFinite(uy) && Number.isFinite(cx)
+      && Number.isFinite(cy) && Number.isFinite(tx) && Number.isFinite(ty)) {
+      s.ux = ux;
+      s.uy = uy;
+      s.cx = cx;
+      s.cy = cy;
+      s.tx = tx;
+      s.ty = ty;
+    }
   }
 }
