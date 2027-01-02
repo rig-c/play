@@ -36,19 +36,19 @@ type StateFields = Pick<RigPlayer, keyof RigPlayer & keyof PlayerState> & {
   runtimeCompletionClock: RigPlayer['runtimeCompletionClock']; poserLabel: RigPlayer['poserLabel']; oracleOnly: RigPlayer['oracleOnly'];
   liveChecks: RigPlayer['liveChecks']; liveDisposed: RigPlayer['liveDisposed']; cachedIdentity: RigPlayer['cachedIdentity'];
   cachedIdentityGen: RigPlayer['cachedIdentityGen']; setList: RigPlayer['setList']; setsByName: RigPlayer['setsByName'];
-  activeList: RigPlayer['activeList']; activeSet: RigPlayer['activeSet']; touchedSets: RigPlayer['touchedSets'];
-  drawnPose: RigPlayer['drawnPose']; easing: RigPlayer['easing']; lastStep: RigPlayer['lastStep']; easePlant: RigPlayer['easePlant'];
+  activeList: RigPlayer['activeList']; activeSetNames: RigPlayer['activeSetNames']; activeSet: RigPlayer['activeSet']; touchedSets: RigPlayer['touchedSets'];
+  drawnPose: RigPlayer['drawnPose']; easing: RigPlayer['easing']; lastStep: RigPlayer['lastStep']; carryPlant: RigPlayer['carryPlant']; easePlant: RigPlayer['easePlant'];
   adjustFn: RigPlayer['adjustFn']; physicsPatches: RigPlayer['physicsPatches']; heldParameters: RigPlayer['heldParameters'];
   slotFilter: RigPlayer['slotFilter']; draws: RigPlayer['draws']; adjustHook: RigPlayer['adjustHook']; adjustLocals: RigPlayer['adjustLocals'];
   applyEase: RigPlayer['applyEase']; listeners: RigPlayer['listeners']; compose: RigPlayer['compose']; setRawPose: RigPlayer['setRawPose'];
-  requirePhysicsTrack: RigPlayer['requirePhysicsTrack']; readParameters: RigPlayer['readParameters'];
+  readParameters: RigPlayer['readParameters'];
   applyPhysicsParameters: RigPlayer['applyPhysicsParameters']; initializeSingle: RigPlayer['initializeSingle']; heldStep: RigPlayer['heldStep'];
   seekWithEnvironment: RigPlayer['seekWithEnvironment']; clearSeekCache: RigPlayer['clearSeekCache'];
   ensureSeekCache: RigPlayer['ensureSeekCache']; openReplay: RigPlayer['openReplay']; reopen: RigPlayer['reopen'];
   stepper: RigPlayer['stepper']; applyEnvironment: RigPlayer['applyEnvironment']; stepTo: RigPlayer['stepTo'];
-  replaySteps: RigPlayer['replaySteps']; namedSet: RigPlayer['namedSet']; reposeDrawn: RigPlayer['reposeDrawn'];
-  drawnSetup: RigPlayer['drawnSetup']; touched: RigPlayer['touched']; handOverPhysics: RigPlayer['handOverPhysics'];
-  shownSet: RigPlayer['shownSet']; easedLocal: RigPlayer['easedLocal']; startEase: RigPlayer['startEase']; swapsNow: RigPlayer['swapsNow'];
+  replaySteps: RigPlayer['replaySteps'];
+  drawnSetup: RigPlayer['drawnSetup'];
+  shownSet: RigPlayer['shownSet']; easedLocal: RigPlayer['easedLocal']; swapsNow: RigPlayer['swapsNow'];
   advanceEase: RigPlayer['advanceEase']; activate: RigPlayer['activate']; posed: RigPlayer['posed']; selectRuntime: RigPlayer['selectRuntime'];
   tryRuntimePlay: RigPlayer['tryRuntimePlay']; applyRuntimeTime: RigPlayer['applyRuntimeTime']; oracle: RigPlayer['oracle'];
   checkedFrame: RigPlayer['checkedFrame']; isSlotKeyedNullByTimeline: RigPlayer['isSlotKeyedNullByTimeline'];
@@ -472,6 +472,7 @@ export class RigPlayer {
   private readonly setsByName: ReadonlyMap<string, RigSet>;
   /** The active sets in declaration order (#168); `activeSet` is their composition. */
   private activeList: readonly RigSet[] = [];
+  private activeSetNames: readonly string[] = Object.freeze([]);
   private activeSet: RigSet | null = null;
   private readonly touchedSets = new Map<string, ReadonlySet<string>>();
   /** The active sets' drawn bones as local rotations, applied before `adjust` on every pose (#170); null when none draws. */
@@ -607,7 +608,6 @@ export class RigPlayer {
   readPhysicsParameters(name: string): PhysicsParameterRead { return physics.readPhysicsParameters(state(this), name); }
   /** Removes only the patch; authored values resume next evaluation. Physics history is retained. */
   clearPhysicsParameters(name: string): void { physics.clearPhysicsParameters(state(this), name); }
-  private requirePhysicsTrack(operation: string, name: string): LiveTrack | LiveTracks { return physics.requirePhysicsTrack(state(this), operation, name); }
   /** No private parameter state is copied into the core's seek snapshots. */
   private readParameters(live: LiveTrack | LiveTracks): ReadonlyMap<string, PhysicsParameterRead> { return settings.readParameters(state(this), live); }
   private applyPhysicsParameters(live: LiveTrack | LiveTracks): void { settings.applyPhysicsParameters(state(this), live); }
@@ -761,7 +761,7 @@ export class RigPlayer {
    */
   get set(): string | null { return this.activeList.length === 1 ? this.activeList[0].name : null; }
   /** Every active attachment set's name, in `sets.json` declaration order (`[]` when none). */
-  get activeSets(): readonly string[] { return this.activeList.map((s) => s.name); }
+  get activeSets(): readonly string[] { return this.activeSetNames; }
 
   /**
    * Switches the active attachment set (#134): every slot the set covers takes
@@ -843,30 +843,8 @@ export class RigPlayer {
    * throws by name; a set that is not active is left as it is.
    */
   removeSet(name: string, options?: SetActivationOptions): void { activation.removeSet(state(this), name, options); }
-  /** The declared set named `name`, or a throw naming it and the available sets. */
-  private namedSet(name: string): RigSet { return activation.namedSet(state(this), name); }
-
-  /**
-   * Poses again after the drawn bones changed (#170): through the tracks at
-   * the same time when the player has played, else the setup pose with the
-   * drawn bones at their rotations.
-   */
-  private reposeDrawn(): void { activation.reposeDrawn(state(this)); }
   /** The setup pose with the active sets' drawn bones at their rotations (#170); the plain setup pose when none draws. */
   private drawnSetup(): RawPose { return activation.drawnSetup(state(this)); }
-  /** The slots `set` touches, computed once per set. */
-  private touched(set: RigSet): ReadonlySet<string> { return activation.touched(state(this), set); }
-
-  /**
-   * The physics under the bones a set switch re-poses (#173), before the
-   * repose step: the `changed` bones' rotations went from what the held pose
-   * shows to what the player now applies (`drawnPose`, or an ease's next
-   * blend, #174), and every physics constraint whose bone is one of the
-   * changed bones or a descendant of one is carried or reset. Nothing to do
-   * before `play` (the setup pose carries no physics state) or when no
-   * constraint hangs under a changed bone.
-   */
-  private handOverPhysics(changed: ReadonlySet<string>, mode: 'carry' | 'reset'): void { activation.handOverPhysics(state(this), changed, mode, this.carryPlant); }
 
   /**
    * The composition the held pose draws: `activeSet`, except before an ease's
@@ -882,17 +860,6 @@ export class RigPlayer {
    * the clip's local (what the timelines left) and then takes its blend.
    */
   private applyEase(easing: SetEase, locals: Parameters<CoreLocalAdjust>[0]): void { adjustment.applyEase(state(this), easing, locals); }
-
-  /**
-   * Starts an eased switch (#174) to the sets already made active, from what
-   * the held pose shows: an eased bone's start is the local it shows (fixed),
-   * or the clip's value for a bone that showed the clip's; its end is the new
-   * drawn local, or the clip's value for a bone whose set went. Returns false,
-   * changing nothing, when there is nothing to ease — before `play` (no step
-   * to ease over) or when no bone's rotation changes — and the call is then
-   * an instant one.
-   */
-  private startEase(duration: number, shownBefore: RigSet | null, drawn: Readonly<Record<string, number>> | undefined, physics: 'carry' | 'reset' | undefined): boolean { return activation.startEase(state(this), duration, shownBefore, drawn, physics); }
 
   /**
    * Whether the frame at progress `u` is the one nearest ½, the next frame

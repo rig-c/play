@@ -6,7 +6,7 @@ import type { PlayerState, PhysicsMotionScope, PhysicsMotion, PhysicsParameterPa
 const DEFAULT_ENVIRONMENT: RigEnvironment = Object.freeze({ wind: Object.freeze([1, 0] as const), gravity: Object.freeze([0, 1] as const) });
 
 export function setPhysicsParameters(player: PlayerState, name: string, patch: PhysicsParameterPatch): void {
-  const live = player.requirePhysicsTrack('setPhysicsParameters', name);
+  const live = requirePhysicsTrack(player, 'setPhysicsParameters', name);
   live.setPhysicsParameters(name, patch);
   const standing = live.readPhysicsParameters(name).override;
   if (standing !== null) player.physicsPatches.set(name, standing);
@@ -14,14 +14,14 @@ export function setPhysicsParameters(player: PlayerState, name: string, patch: P
 }
 
 export function readPhysicsParameters(player: PlayerState, name: string): PhysicsParameterRead {
-  const read = player.requirePhysicsTrack('readPhysicsParameters', name).readPhysicsParameters(name);
+  const read = requirePhysicsTrack(player, 'readPhysicsParameters', name).readPhysicsParameters(name);
   if (player.heldParameters === null) return read;
   const effective = player.heldParameters.get(name)?.effective ?? null;
   return { override: read.override, effective: effective === null ? null : { ...effective } };
 }
 
 export function clearPhysicsParameters(player: PlayerState, name: string): void {
-  player.requirePhysicsTrack('clearPhysicsParameters', name).clearPhysicsParameters(name);
+  requirePhysicsTrack(player, 'clearPhysicsParameters', name).clearPhysicsParameters(name);
   player.physicsPatches.delete(name);
   player.clearSeekCache();
 }
@@ -47,18 +47,22 @@ export function environment(player: PlayerState, environment?: Partial<RigEnviro
       const base = player.env ?? DEFAULT_ENVIRONMENT;
       player.env = { wind: environment.wind ?? base.wind, gravity: environment.gravity ?? base.gravity };
     }
+  } else if (player.runtimeFrames !== null) {
+    // A read-only query must not demote a runtime player onto the oracle.
+    return player.env ?? DEFAULT_ENVIRONMENT;
   }
   return player.stepper()?.environment ?? player.env ?? DEFAULT_ENVIRONMENT;
 }
 
 export function moved(player: PlayerState, motion: { x?: number; y?: number; rotation?: number }): void {
-  if (player.runtimeFrames !== null && Number.isFinite(motion.x ?? 0) && Number.isFinite(motion.y ?? 0) && Number.isFinite(motion.rotation ?? 0)) return;
-  const live = player.stepper();
-  if (!live) return;
   const x = motion.x ?? 0;
   const y = motion.y ?? 0;
+  const rotation = motion.rotation ?? 0;
+  if (player.runtimeFrames !== null && Number.isFinite(x) && Number.isFinite(y) && Number.isFinite(rotation)) return;
+  const live = player.stepper();
+  if (!live) return;
   if (x !== 0 || y !== 0) live.physicsTranslate(x, y);
-  if (motion.rotation) live.physicsRotate(0, 0, motion.rotation);
+  if (rotation) live.physicsRotate(0, 0, rotation);
 }
 
 export function physicsMoved(player: PlayerState, scope: PhysicsMotionScope, motion: PhysicsMotion): void {

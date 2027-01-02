@@ -88,8 +88,10 @@ export function dispatchTrackEvents(
     if (a !== null && a.animation !== null) {
       const keys = view.animations.find((anim) => anim.name === a.animation)?.timelines.events ?? [];
       if (keys.length > 0) {
-        const last = sameEntry(b, a) ? (b as TrackEntryView).animationTime : -1;
-        n = eventsFired(keys, last, a.animationTime, undefined, a.animationTime < last).length;
+        const continued = sameEntry(b, a);
+        const last = continued ? (b as TrackEntryView).animationTime : -1;
+        const wrapped = continued && (a.animationTime < last || (a.animationTime === last && a.trackTime > (b as TrackEntryView).trackTime));
+        n = eventsFired(keys, last, a.animationTime, undefined, wrapped).length;
       }
     }
     counts.push(n);
