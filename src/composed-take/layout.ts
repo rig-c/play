@@ -36,23 +36,29 @@ export function displacementLimits(options: {
   autoSweep?: { periodSeconds: number; maxDisplacement: Point };
   transitionMs?: number;
 }, invalid: (detail: string) => Error) {
-  const override = options.maxDisplacement;
-  const validLimit = (limit: Point) => limit && Number.isFinite(limit.x) && limit.x >= 0
-    && Number.isFinite(limit.y) && limit.y >= 0;
+  const override = Object.hasOwn(options, 'maxDisplacement') ? options.maxDisplacement : undefined;
+  const validLimit = (limit: unknown): limit is Point => !!limit && typeof limit === 'object' && !Array.isArray(limit)
+    && Object.hasOwn(limit, 'x') && Object.hasOwn(limit, 'y')
+    && typeof (limit as Point).x === 'number' && Number.isFinite((limit as Point).x) && (limit as Point).x >= 0
+    && typeof (limit as Point).y === 'number' && Number.isFinite((limit as Point).y) && (limit as Point).y >= 0;
   if (override !== undefined && !validLimit(override)) {
     throw invalid('x and y must both be finite nonnegative CSS pixel excursions');
   }
-  const explicit = override && { ...override };
-  const sweep = options.autoSweep;
-  if (sweep !== undefined && (!sweep || !Number.isFinite(sweep.periodSeconds) || sweep.periodSeconds <= 0
+  const explicit = override && { x: override.x, y: override.y };
+  const sweep = Object.hasOwn(options, 'autoSweep') ? options.autoSweep : undefined;
+  if (sweep !== undefined && (!sweep || typeof sweep !== 'object' || Array.isArray(sweep)
+    || !Object.hasOwn(sweep, 'periodSeconds') || !Object.hasOwn(sweep, 'maxDisplacement')
+    || typeof sweep.periodSeconds !== 'number' || !Number.isFinite(sweep.periodSeconds) || sweep.periodSeconds <= 0
     || !validLimit(sweep.maxDisplacement))) {
     throw invalid('autoSweep needs a positive finite periodSeconds and finite nonnegative axis caps');
   }
-  const sweepLimit = sweep ? { ...sweep.maxDisplacement } : { x: 0, y: 0 };
+  const sweepLimit = sweep ? { x: sweep.maxDisplacement.x, y: sweep.maxDisplacement.y } : { x: 0, y: 0 };
   const sweepPeriod = sweep?.periodSeconds;
-  const transitionSeconds = (options.transitionMs === undefined ? DEFAULT_TRANSITION_MS : options.transitionMs) / 1000;
-  if (!Number.isFinite(options.transitionMs ?? DEFAULT_TRANSITION_MS) || !(transitionSeconds > 0)) {
+  const transitionMs = Object.hasOwn(options, 'transitionMs') ? options.transitionMs : undefined;
+  const rawTransition = transitionMs === undefined ? DEFAULT_TRANSITION_MS : transitionMs;
+  if (typeof rawTransition !== 'number' || !Number.isFinite(rawTransition) || !(rawTransition > 0)) {
     throw invalid('transitionMs must be positive and finite');
   }
+  const transitionSeconds = rawTransition / 1000;
   return { explicit, sweepLimit, sweepPeriod, transitionSeconds };
 }
